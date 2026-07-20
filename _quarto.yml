@@ -12,6 +12,43 @@ book:
     - index.qmd
     - chapters/introduction.md
     - chapters/what-is-mlir.md
+    - part: "MLIR Terminology and Core Concepts"
+      chapters:
+        - chapters/terminology/index.md
+        - chapters/terminology/operation.md
+        - chapters/terminology/dialect.md
+        - chapters/terminology/value.md
+        - chapters/terminology/type.md
+        - chapters/terminology/attribute.md
+        - chapters/terminology/block.md
+        - chapters/terminology/region.md
+        - chapters/terminology/module.md
+        - chapters/terminology/symbol.md
+        - chapters/terminology/function.md
+        - chapters/terminology/trait.md
+        - chapters/terminology/interface.md
+        - chapters/terminology/verification.md
+        - chapters/terminology/parsing-and-printing.md
+        - chapters/terminology/custom-assembly-syntax.md
+        - chapters/terminology/pass.md
+        - chapters/terminology/analysis.md
+        - chapters/terminology/transformation.md
+        - chapters/terminology/canonicalization.md
+        - chapters/terminology/folding.md
+        - chapters/terminology/rewrite-pattern.md
+        - chapters/terminology/pattern-rewriter.md
+        - chapters/terminology/dialect-conversion.md
+        - chapters/terminology/type-conversion.md
+        - chapters/terminology/legality.md
+        - chapters/terminology/lowering.md
+        - chapters/terminology/bufferization.md
+        - chapters/terminology/shape-inference.md
+        - chapters/terminology/side-effects.md
+        - chapters/terminology/memory-effects.md
+        - chapters/terminology/symbol-table.md
+        - chapters/terminology/pass-pipeline.md
+        - chapters/terminology/tooling.md
+        - chapters/terminology/source-map.md
     - part: "Core IR Structure"
       chapters:
         - chapters/builtin.md
@@ -119,6 +156,7 @@ book:
         - chapters/iree-io_parameters.md
     - part: "Hardware and Circuit Dialects"
       chapters:
+        - chapters/circt-ecosystem.qmd
         - chapters/circt-hw.md
         - chapters/circt-comb.md
         - chapters/circt-seq.md

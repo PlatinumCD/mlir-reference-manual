@@ -18,6 +18,7 @@ StableHLO, IREE, CIRCT, IMEX, and DaCe.
 ├── _quarto.yml
 ├── index.qmd
 ├── chapters/
+│   └── terminology/
 ├── assets/images/
 ├── styles.css
 ├── README.md
@@ -26,28 +27,30 @@ StableHLO, IREE, CIRCT, IMEX, and DaCe.
 
 `_quarto.yml` defines the book metadata, chapter order, and HTML output
 settings. `index.qmd` is the opening About page. All book chapters live in
-`chapters/`.
+`chapters/`, with the terminology concept pages grouped under
+`chapters/terminology/`.
 
 ## Book Structure
 
 The book is organized into these sections:
 
 1. About, introduction, and MLIR foundations
-2. Core IR Structure
-3. Basic Computation
-4. Tensor, Shape, and Memory
-5. Structured Computation and Optimization
-6. ML and Model-Level IR
-7. Parallelism, Accelerators, and Distributed Compute
-8. Rewrite, Transform, and Metaprogramming
-9. Target and Lowering Dialects
-10. GPU Vendor and Hardware Dialects
-11. CPU and Architecture-Specific Dialects
-12. Third-Party MLIR Ecosystem
-13. Frontend and Model Dialects
-14. IREE Compiler and Runtime Dialects
-15. Hardware and Circuit Dialects
-16. Array, Data-Centric, and HPC Extensions
+2. MLIR Terminology and Core Concepts
+3. Core IR Structure
+4. Basic Computation
+5. Tensor, Shape, and Memory
+6. Structured Computation and Optimization
+7. ML and Model-Level IR
+8. Parallelism, Accelerators, and Distributed Compute
+9. Rewrite, Transform, and Metaprogramming
+10. Target and Lowering Dialects
+11. GPU Vendor and Hardware Dialects
+12. CPU and Architecture-Specific Dialects
+13. Third-Party MLIR Ecosystem
+14. Frontend and Model Dialects
+15. IREE Compiler and Runtime Dialects
+16. Hardware and Circuit Dialects
+17. Array, Data-Centric, and HPC Extensions
 
 ## Local Preview
 
