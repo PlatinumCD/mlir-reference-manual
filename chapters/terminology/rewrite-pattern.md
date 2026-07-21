@@ -1,102 +1,49 @@
 # Rewrite Pattern
 
-A rewrite pattern matches a piece of IR and replaces it with another piece of
-IR. Patterns are the building blocks of many MLIR transformations.
+A rewrite pattern is a local, declarative unit of transformation logic. It says
+how to recognize an operation shape and, when its semantic preconditions hold,
+replace it with an equivalent or deliberately converted form. Patterns are used
+for canonicalization, lowering, legalization, and target-specific optimization.
 
-The intuitive model is: **a rewrite pattern is a local compiler rule:
-"when you see this, rewrite it like that."**
+## Match Is A Proof Obligation
 
-## Supporting Concepts
+A pattern must match more than a convenient syntax. Its matcher establishes
+every condition required for the rewrite: type compatibility, attributes,
+shape information, use counts, effects, dominance, and dialect semantics where
+relevant. If the proof is incomplete, the pattern must fail to match.
 
-```text
-Rewrite Pattern
-├── Root Operation
-├── Match Logic
-├── Rewrite Logic
-├── Benefit
-├── Bounded Recursion
-├── Pattern Set
-├── Greedy Application
-├── Conversion Application
-└── Failure Diagnostics
-```
+For example, replacing add x, 0 with x requires the correct zero constant and
+integer or floating semantics that preserve the operation's flags and corner
+cases. A similar-looking floating rewrite may be invalid in the presence of NaN,
+signed zero, or constrained fast-math behavior.
 
-## Root Operation
+## Rewrite Through The Rewriter
 
-Most patterns are rooted on an operation type. The pattern driver tries the
-pattern when it sees that operation.
+PatternRewriter supplies APIs to create operations at a valid insertion point,
+replace an operation's results, erase an operation, modify it in place, and
+report changes to the driver. Build the replacement first, then atomically
+redirect uses and erase the old operation through the rewriter.
 
-For example, a pattern rooted on `arith.addi` may simplify additions with zero.
+Patterns should be small and composable. A pattern that recognizes a huge
+subgraph, performs global analysis, and mutates unrelated operations is hard to
+order and test. Put broad policy in a pass or analysis; keep the pattern focused
+on a local semantic transformation.
 
-## Match Logic
+## Benefits And Ordering
 
-Match logic checks whether the pattern applies. It may inspect operands,
-attributes, result types, users, surrounding operations, or interfaces.
+Patterns have benefits that guide greedy rewriting and legalization. Benefits
+are heuristics, not proofs of correctness. A higher-benefit pattern may run
+first, but every applied pattern still must preserve its semantic contract.
+Avoid creating cycles: two patterns that rewrite between equally valid forms can
+make a greedy driver churn until its iteration limit.
 
-A good matcher is precise. It should reject cases where the rewrite would not
-be semantics-preserving.
-
-## Rewrite Logic
-
-Rewrite logic uses a pattern rewriter to modify IR. It may replace the root
-operation, create new operations, erase operations, split blocks, or update
-regions.
-
-## Benefit
-
-Benefit tells the driver which pattern is preferred when multiple patterns
-match. Higher benefit patterns may run first.
-
-Benefit is a scheduling tool, not a correctness proof.
-
-## Bounded Recursion
-
-Some patterns can apply recursively in a controlled way. Others may accidentally
-rewrite an operation into a form that matches the same pattern forever. Pattern
-authors must avoid unbounded rewrite cycles.
-
-## Pattern Set
-
-Patterns are collected into sets. Passes populate pattern sets, then hand them
-to a rewrite driver.
-
-Many dialects expose helper functions like "populate canonicalization patterns"
-or "populate conversion patterns."
-
-## Greedy Application
-
-Greedy rewrite drivers apply patterns until no more matches exist or a limit is
-reached. This is common for canonicalization and cleanup.
-
-## Conversion Application
-
-Dialect conversion uses patterns too, but under a legality target. A conversion
-pattern is successful only if it helps make the IR legal under the conversion
-rules.
-
-## Failure Diagnostics
-
-Patterns can fail to match. In conversion, failure diagnostics are important
-because they explain why an illegal operation could not be converted.
-
-## Example
-
-```text
-match:  arith.addi %x, %zero
-rewrite: replace with %x
-```
-
-The root operation is `arith.addi`. The match checks whether one operand is a
-zero constant. The rewrite replaces the add result with the other operand.
-
-## Common Mistakes
-
-Do not mutate IR directly inside a pattern without the rewriter. Do not write
-patterns that erase operations still needed by users. Do not rely on pattern
-application order for correctness unless the driver and benefits guarantee it.
+Test a pattern with the intended match, nearby non-matches, and the cases where
+it must reject incomplete information. A good pattern test demonstrates both the
+IR change and the invariant that justified it.
 
 ## Related Concepts
 
-Rewrite patterns connect to [Pattern Rewriter](pattern-rewriter.md),
-[Canonicalization](canonicalization.md), [Dialect Conversion](dialect-conversion.md),
-[Transformation](transformation.md), and [Pass](pass.md).
+[Pattern Rewriter](pattern-rewriter.md) covers mutation APIs. [Canonicalization](canonicalization.md)
+uses greedy patterns; [Dialect Conversion](dialect-conversion.md) uses patterns
+under legality constraints.
+

@@ -1,107 +1,51 @@
 # Pattern Rewriter
 
-The pattern rewriter is the API used to modify IR during pattern application.
-It keeps the rewrite driver informed while operations, values, blocks, and
-regions change.
+PatternRewriter is the mutation API used inside MLIR rewrite patterns. It is
+more than a convenience wrapper around IR lists: it keeps operation insertion,
+replacement, erasure, listener notifications, and rewrite-driver bookkeeping
+consistent.
 
-The intuitive model is: **the pattern rewriter is the safe editing tool for IR
-rewrites**.
+## Why Direct Mutation Is Risky
 
-## Supporting Concepts
+A rewrite driver needs to know which operations changed so it can revisit local
+neighbors, maintain worklists, and avoid traversing erased objects. Directly
+splicing operations while a pattern runs can leave stale worklist entries or
+miss follow-up opportunities. PatternRewriter makes the transformation visible
+to the driver.
 
-```text
-Pattern Rewriter
-├── Insertion Point
-├── Operation Creation
-├── Operation Replacement
-├── Operation Erasure
-├── Value Replacement
-├── Block And Region Updates
-├── Listener Notifications
-├── Transaction-Like Root Updates
-└── Legality With Driver
-```
+Its core operations are conceptually simple: create a replacement at a chosen
+insertion point, replace an operation's results, erase an operation with no live
+uses, and modify an operation in place only after declaring that modification.
+Use the most specific API that reflects the semantic action.
 
-## Insertion Point
+## Replacement Is Graph Editing
 
-The insertion point controls where new operations are created. A pattern may
-insert before the root operation, after a value, at the start of a block, or at
-the end of a block.
+Replacing an operation redirects each result's use list to corresponding new
+values. The replacement values must have types accepted by every use and must
+dominate those uses. When result arity differs, a pattern needs an explicit
+mapping or a different representation; it cannot pretend one value replaces two
+unrelated results.
 
-Bad insertion points can create invalid IR, such as operations after a
-terminator or uses before definitions.
+For operations with regions, replacing the outer operation also transfers or
+recreates the region contract. Do not erase an operation merely because its
+visible result has been replaced if its nested region, symbol identity, or
+effects still need a semantic successor.
 
-## Operation Creation
+## In-Place Updates And Transactions
 
-The rewriter creates new operations through builder-like APIs. New operations
-must have valid operands, attributes, regions, result types, and locations.
+Some rewrites genuinely preserve operation identity and only update attributes
+or operands. In those cases use the rewriter's in-place modification support so
+listeners and analyses see a coherent change. If a mutation can fail midway,
+construct the replacement form first rather than exposing temporarily malformed
+IR.
 
-## Operation Replacement
-
-Replacing an operation usually means replacing its results with other values
-and erasing the old operation.
-
-```text
-replace op result %old with %new
-update all users of %old
-erase old op if safe
-```
-
-This is one of the most common rewrite actions.
-
-## Operation Erasure
-
-An operation can be erased when it has no required uses and no side effects
-that must be preserved. The rewriter notifies the driver that the operation is
-gone.
-
-## Value Replacement
-
-The rewriter can replace all uses of a value or a subset of uses. Value
-replacement must obey dominance and type rules.
-
-## Block And Region Updates
-
-Some rewrites modify control structure. They may split blocks, inline regions,
-move blocks, or replace region bodies. These edits are more delicate than local
-operation replacement because they affect dominance and terminators.
-
-## Listener Notifications
-
-Rewrite drivers and analyses may track IR changes. The rewriter provides
-notifications so the driver knows which operations were created, erased, or
-modified.
-
-## Transaction-Like Root Updates
-
-Some APIs support modifying an operation in place while notifying the driver.
-This is safer than directly mutating an operation behind the driver's back.
-
-## Legality With Driver
-
-In dialect conversion, the rewriter also cooperates with legality and type
-conversion infrastructure. It may need to replace operations with converted
-values, update block signatures, or insert materializations.
-
-## Example
-
-```text
-Pattern sees: %0 = arith.addi %x, %zero : i32
-Rewriter does:
-  replace %0 with %x
-  erase arith.addi
-```
-
-The pattern rewriter performs the actual IR edits.
-
-## Common Mistakes
-
-Do not use raw operation mutation when the rewrite driver expects rewriter
-notifications. Do not erase an operation before replacing its uses. Do not
-insert operations where their operands are not visible.
+The rewriter does not prove your transformation legal. It maintains mutation
+mechanics; the pattern supplies semantic preconditions, and verification checks
+the resulting IR.
 
 ## Related Concepts
 
-The pattern rewriter connects to [Rewrite Pattern](rewrite-pattern.md),
-[Operation](operation.md), [Value](value.md), [Block](block.md),
-[Region](region.md), and [Dialect Conversion](dialect-conversion.md).
+[Rewrite Pattern](rewrite-pattern.md) provides the matching discipline.
+[Transformation](transformation.md) explains correctness boundaries.
+[Verification](verification.md) checks postconditions.
+

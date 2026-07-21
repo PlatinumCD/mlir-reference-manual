@@ -1,111 +1,89 @@
 # Verification
 
-Verification checks that MLIR is structurally and semantically valid. It is the
-compiler's first line of defense against malformed IR.
+Verification is the mechanism that turns MLIR from a printable syntax tree into
+a trustworthy intermediate representation. Every operation is expected to
+satisfy structural and semantic invariants before analyses and lowering passes
+rely on it. Parsing proves that a string can be decoded; verification proves
+that the decoded operation means something valid in its declared dialect.
 
-The intuitive model is: **verification is the type checker plus structural
-rule checker for MLIR**.
+## What MLIR Verifies
 
-## Supporting Concepts
-
-```text
-Verification
-├── Operation Verifier
-├── Trait Verification
-├── Region Verification
-├── Type Verification
-├── Attribute Verification
-├── Symbol Verification
-├── Dominance Verification
-├── Terminator Verification
-├── Diagnostic Emission
-├── `verify-diagnostics` Tests
-└── Pass Pipeline Safety
-```
-
-## Operation Verifier
-
-An operation verifier checks operation-specific rules. For example, an
-operation may require matching operand types, a non-empty region, a valid
-symbol reference, or a particular attribute.
+Generic IR verification checks the facts shared by all operations: operands and
+results exist with well-formed types, uses respect SSA visibility, regions own
+valid blocks, successor operands agree with destination block arguments, and
+parent/child ownership is coherent. Operation-specific verification then checks
+the dialect contract.
 
 ```mlir
-%0 = arith.addi %a, %b : i32
+%out = arith.addi %lhs, %rhs : i32
 ```
 
-The verifier ensures the operands and result make sense for integer addition.
+For this small operation, the dialect verifies type and operation-specific
+constraints. For a structured loop, verification also relates the loop bounds,
+step, body arguments, yield operands, and result types. For an operation with
+an axis attribute, it may check that the axis is in range for the input rank.
+These cross-field facts cannot be recovered from grammar alone.
 
-## Trait Verification
+## Verification Is Layered
 
-Traits can generate or contribute verification. If an operation declares that
-all operands and results must have the same type, trait verification enforces
-that.
+An operation definition can express simple invariants declaratively in ODS:
+operand classes, result counts, traits, region counts, attribute kinds, and
+type relationships. MLIR generates checks for these constraints. A handwritten
+verifier handles conditions that require inspecting several fields or nested
+IR: uniqueness of an axis list, agreement between a function signature and all
+returns, dominance-sensitive region rules, or semantic restrictions on a
+dialect attribute.
 
-This keeps common rules reusable.
+This division matters for dialect authors. Put stable, local facts in the
+declaration so builders and documentation share them. Put nonlocal semantic
+conditions in a verifier with a clear diagnostic. Do not defer a simple type
+constraint to a later optimization pass; malformed input should fail at the
+boundary where it is created or parsed.
 
-## Region And Terminator Verification
+## A Verifier Is Not An Optimizer
 
-Regions have structural rules. A function body must end correctly. An `scf.for`
-body must yield the right values. A block in a CFG region must have an
-appropriate terminator.
+Verification rejects IR that violates the dialect's contract. It does not prove
+that the program is fast, free of undefined source-language behavior, or
+globally optimal. It also does not establish every property a specialized
+analysis may need. For example, a verifier can establish that a memref load has
+well-typed indices, but it cannot generally prove at compile time that a dynamic
+index is within bounds.
 
-Terminator verification is especially important because invalid control flow
-can make later passes unsafe.
+Likewise, a verifier must not silently repair malformed IR. A transformation
+that sees an invalid attribute should diagnose or fail, rather than normalize it
+without recording the semantic decision. Repair belongs in an explicit
+canonicalization or legalization pass with documented preconditions.
 
-## Type And Attribute Verification
+## Verification During Transformations
 
-Custom types and attributes verify their parameters. A type might require a
-positive width. An attribute might require a known enum value or consistent
-shape metadata.
+Run verification after constructing nontrivial IR and after structural rewrites,
+especially while developing a pass. The most useful workflow is to verify close
+to the mutation that caused an error. A bad rewrite can otherwise survive until
+a later lowering pass fails with an apparently unrelated type or dominance
+diagnostic.
 
-This means invalid metadata can be rejected before it corrupts later compiler
-logic.
+Patterns should return failure when their preconditions are not met. They should
+not create a partially rewritten operation and hope a verifier catches it.
+Within a PatternRewriter, build replacement operations first, replace uses only
+when the new form is valid, then erase dead old operations. For CFG edits,
+update branch operands and block arguments as one conceptual change.
 
-## Symbol Verification
+## Reading Diagnostics
 
-Symbol verification checks symbol names, symbol table structure, and symbol
-references. If an operation references `@callee`, the referenced symbol must
-exist in the correct symbol table and often must have the expected kind.
+A good MLIR verifier diagnostic identifies the offending operation and field,
+then explains the required relationship. When debugging, print generic form if
+custom assembly hides an attribute or result type; run the verifier on a reduced
+test case; and inspect the operation definition rather than guessing from the
+printed form. The location attached to an operation helps connect generated IR
+back to source or a transformation stage.
 
-## Dominance Verification
-
-Dominance verification checks value visibility. A value cannot be used where it
-is not defined or does not dominate the use.
-
-```mlir
-// Invalid in ordinary SSA: using a value before it is defined.
-%1 = arith.addi %0, %0 : i32
-%0 = arith.constant 1 : i32
-```
-
-MLIR's real dominance rules are more subtle because of regions and control
-flow, but the principle is the same.
-
-## Diagnostic Emission
-
-Verifiers emit diagnostics explaining what is wrong. Good diagnostics are
-important because MLIR is often developed through small failing test cases.
-
-## `verify-diagnostics` Tests
-
-MLIR tests often intentionally contain invalid IR and use `verify-diagnostics`
-to check that the compiler reports the expected error. This tests verifier
-behavior directly.
-
-## Pass Pipeline Safety
-
-Passes usually run with verification before or after transformations. A pass
-that produces invalid IR can break later passes in confusing ways. Verification
-localizes the problem.
-
-## Common Mistakes
-
-Do not treat verification as optional documentation. It defines what IR is
-legal. Do not assume a successful parse means valid IR; parsing and
-verification are related but separate steps.
+Verification failures are design feedback. If a pass frequently needs to bypass
+a rule, either its rewrite is incomplete or the dialect's stated contract no
+longer models valid programs. Do not weaken verification simply to make a test
+pass: downstream analyses depend on those invariants.
 
 ## Related Concepts
 
-Verification connects to [Operation](operation.md), [Trait](trait.md),
-[Type](type.md), [Attribute](attribute.md), [Region](region.md),
-[Symbol](symbol.md), and [Pass Pipeline](pass-pipeline.md).
+[Operation](operation.md) describes operation invariants. [Trait](trait.md) and
+[Interface](interface.md) describe reusable contracts. [Dialect Conversion](dialect-conversion.md)
+uses verification to ensure a partially converted program is legal.

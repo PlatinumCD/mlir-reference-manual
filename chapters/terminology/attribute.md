@@ -1,124 +1,136 @@
 # Attribute
 
-An attribute is immutable compile-time data stored in MLIR. Attributes are used
-on operations, types, functions, arguments, results, and symbol references.
-
-The intuitive model is: **an attribute is metadata that the compiler knows now,
-not a runtime SSA value computed later**.
-
-## Supporting Concepts
-
-```text
-Attribute
-├── Syntax
-├── Storage And Uniquing
-├── Parameters
-├── Parser
-├── Printer
-├── Verifier
-├── Builtin Attributes
-├── Dialect Attributes
-├── Dictionary Attributes
-├── Array Attributes
-├── Symbol References
-├── Dense Elements
-├── Attribute Interfaces
-├── Constant Materialization
-└── C++ AttrDef
-```
-
-## Syntax
-
-Attributes appear in several places:
-
-```mlir
-%0 = arith.constant 42 : i32
-func.func @main() attributes {sym_visibility = "public"} {
-  return
-}
-```
-
-The integer `42` is represented as an attribute on the constant operation. The
-function visibility is a string attribute in the function's attribute
-dictionary.
-
-## Storage, Uniquing, And Parameters
-
-Like types, attributes are uniqued in an MLIR context. Attribute parameters are
-the data that define the attribute. A string attribute stores a string. An
-integer attribute stores a value and type. A dense elements attribute stores a
-shaped literal payload.
-
-Dialect attributes can have custom parameters, parsers, printers, and
-verification rules.
-
-## Builtin And Dialect Attributes
-
-Builtin attributes include integers, floats, strings, arrays, dictionaries,
-symbols, affine maps, locations, and dense elements. Dialects add attributes
-for domain-specific metadata such as fast-math flags, memory spaces, layouts,
-hardware annotations, GPU target information, or runtime configuration.
-
-## Dictionary And Array Attributes
-
-A dictionary attribute maps names to attributes. Operation attribute lists are
-often represented as dictionaries.
-
-An array attribute stores an ordered list of attributes. Arrays are useful for
-lists of dimensions, symbol references, flags, or nested metadata.
-
-## Symbol References
-
-Symbol reference attributes point to symbols by name:
-
-```mlir
-func.call @callee() : () -> ()
-```
-
-The callee name is represented as a symbol reference. Symbol references are not
-SSA values. They are looked up through symbol tables.
-
-## Dense Elements
-
-Dense elements attributes store literal tensor or vector data:
+Attributes are immutable, compiler-time data attached to operations, types, or
+other attributes. They carry facts that shape IR meaning without becoming SSA
+dataflow. An attribute may encode a constant payload, a symbol name, a
+comparison predicate, a layout, an affine map, a target property, or a dialect
+specific configuration object.
 
 ```mlir
 %c = arith.constant dense<[1.0, 2.0]> : tensor<2xf32>
+%p = arith.cmpi sgt, %x, %y : i32
 ```
 
-The tensor value is not computed by a loop. It is embedded in the IR as
-compile-time data.
+The dense array is an attribute belonging to `arith.constant`; `sgt` is an
+attribute selecting the meaning of `arith.cmpi`. Neither is an operand defined
+by an earlier operation. That is the first distinction to make when reading
+MLIR: operands are runtime or symbolic SSA inputs; attributes are fixed IR
+metadata known when the operation is constructed.
 
-## Attribute Interfaces
+## Why Attributes Are Not Values
 
-Attributes can implement interfaces. This lets generic code ask questions about
-an attribute without knowing its concrete class. For example, a target
-configuration attribute might expose methods for retrieving target properties.
-
-## Constant Materialization
-
-Attributes often become constants. A dialect can define how to materialize an
-attribute as an operation. This is important when folding produces an attribute
-result that must become an SSA value.
-
-## Example
+An SSA value has a type, definition, uses, scope, and usually a runtime
+interpretation. An attribute is self-contained immutable data. It has no uses,
+cannot be replaced by a branch argument, and does not participate in dominance.
+If a threshold is selected by a user at runtime, it must be a value. If a
+comparison operation is permanently configured to use signed-greater-than, a
+predicate attribute is the correct representation.
 
 ```mlir
-%0 = arith.constant dense<[[1, 2], [3, 4]]> : tensor<2x2xi32>
+// The value %limit may differ on every execution.
+%predicate = arith.cmpi sgt, %x, %limit : i32
+
+// The comparison interpretation is part of the operation definition.
+%other = arith.cmpi sgt, %x, %y : i32
 ```
 
-The operation is `arith.constant`. The literal matrix is a dense elements
-attribute. The result value has type `tensor<2x2xi32>`.
+The same printed token can be misleadingly familiar: a constant operation
+*produces* a value, but its payload is stored as an attribute. This makes
+constant data available to folding and serialization without requiring a
+separate computation to construct it.
 
-## Common Mistakes
+## Common Attribute Families
 
-Do not confuse attributes with operands. Operands are SSA values. Attributes
-are compile-time data. Do not put runtime-changing data in attributes. If the
-value changes during execution, it should usually be an SSA value or memory
-state, not an attribute.
+Builtin attributes include integer, floating-point, boolean, string, type,
+array, dictionary, symbol-reference, affine-map, and dense-elements forms.
+Dialect attributes add concepts that do not fit those generic containers. A
+few important patterns are:
+
+- `IntegerAttr` pairs an arbitrary-precision integer with its type.
+- `StringAttr` stores an identifier or textual payload.
+- `TypeAttr` lets an operation or attribute carry a type as metadata.
+- `ArrayAttr` and `DictionaryAttr` aggregate attributes structurally.
+- `DenseElementsAttr` compactly represents dense constant tensors/vectors.
+- `FlatSymbolRefAttr` and `SymbolRefAttr` name a symbol rather than directly
+  pointing to an in-memory operation.
+
+Attributes are structurally uniqued in an MLIR context, like types. They are
+cheap handles to immutable storage and can safely be shared. Their immutability
+is what lets analyses retain and compare them without defensive copying.
+
+## Attribute Dictionaries And Inherent Data
+
+Most operations have a dictionary of named attributes. In generic syntax it is
+visible after the operands; custom syntax may present selected entries as
+keywords or omit derived information.
+
+```mlir
+"func.func"() <{function_type = (i32) -> i32, sym_name = "increment"}> ({
+^bb0(%arg0: i32):
+  func.return %arg0 : i32
+}) : () -> ()
+```
+
+An operation definition can distinguish between inherent attributes that are
+part of its essential representation and discardable attributes that tools may
+attach without changing the operation’s primary semantics. Newer MLIR also has
+properties for structured inherent data. In beginner terms, both attributes and
+properties are static configuration, but they differ in storage and generated
+C++ API. Follow the operation definition when deciding where new data belongs;
+placing semantically essential data in an arbitrary discardable dictionary
+attribute makes verification and transformations less reliable.
+
+## Dense Constants And The Difference Between Data And IR
+
+`DenseElementsAttr` is especially important for tensor code. It stores a
+compile-time collection of element values with a shaped type, often in a compact
+binary representation. It is a payload, not a sequence of thousands of scalar
+operations.
+
+```mlir
+%weights = arith.constant dense<[[1.0, 0.0], [0.0, 1.0]]> : tensor<2x2xf32>
+```
+
+This lets a compiler inspect, fold, serialize, or place model weights without
+exploding the IR. But large constants still have cost: they increase serialized
+IR size and may need special handling by code generation or external-resource
+mechanisms. A transformation that duplicates a constant should consider whether
+it duplicates an enormous payload or merely another handle to a uniqued
+attribute.
+
+## Attributes In Dialect And Type Design
+
+Attributes are not limited to operations. Dialect types often carry attributes
+for layouts, encodings, address spaces, or domain-specific constraints. An
+attribute can itself contain types and nested attributes, allowing a precise
+declarative description of static structure. For example, affine maps use
+attributes because the map is compile-time indexing logic, while the dimensions
+fed into an affine apply are values because they vary at runtime.
+
+When designing a dialect, use an attribute for information that is immutable
+for one operation instance, affects verification or lowering, and does not need
+SSA dataflow. Do not put a mutable runtime state into an attribute just because
+it is convenient to print. Doing so prevents normal dependence analysis and
+usually makes the IR unsound.
+
+## Verification And Rewrites
+
+An operation verifier should check that required attributes exist, have the
+right class, and agree with operands, results, regions, and one another. For
+example, a dimension attribute must be in range; an axis list may need to be
+sorted and unique; a symbol reference must use an allowed form. Parsing only
+proves that text can be decoded, not that all cross-field semantic conditions
+hold.
+
+Rewrites should preserve attributes deliberately. Rebuilding an operation from
+only operands and result types can silently discard location-sensitive flags,
+fast-math information, layouts, or dialect configuration. Generated builders
+and `OperationState` APIs make this explicit; use an attribute filter only when
+you can name the attributes that are intentionally removed or recomputed.
 
 ## Related Concepts
 
-Attributes connect to [Operation](operation.md), [Type](type.md),
-[Symbol](symbol.md), [Parsing And Printing](parsing-and-printing.md), and
-[Folding](folding.md).
+[Operation](operation.md) shows where attributes live. [Type](type.md)
+explains types as value contracts. [Symbol](symbol.md) covers symbolic
+attributes, and [Verification](verification.md) explains the invariants that
+attribute values must satisfy.

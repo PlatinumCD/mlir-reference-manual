@@ -1,97 +1,68 @@
 # Trait
 
-A trait is a reusable static property attached to an operation. Traits express
-common constraints or behavior without requiring every operation to implement
-the same logic from scratch.
+A trait is reusable behavior or an invariant attached to an operation definition.
+It lets a dialect state that several operation classes share a structural fact
+without copying the same verification and API machinery into every class.
 
-The intuitive model is: **a trait is a label with compiler meaning**.
+Traits are declared in ODS/TableGen and become part of an operation's static
+contract. Typical examples identify terminators, require all operands and
+results to have the same type, establish symbol identity, or constrain region
+shape.
 
-## Supporting Concepts
+## Traits Express Facts The Framework Can Reuse
 
-```text
-Trait
-├── Structural Constraint
-├── Semantic Marker
-├── Verification Hook
-├── Parser Or Printer Implication
-├── Examples
-│   ├── NoSideEffect
-│   ├── SameOperandsAndResultType
-│   ├── IsTerminator
-│   └── IsolatedFromAbove
-└── Generic Pass Visibility
-```
+A branch terminator and a return terminator have different meanings, but both
+must end their parent block. The terminator trait lets generic block and region
+verification enforce that sequencing rule without a hard-coded list of
+dialect operation names. Likewise, a same-type trait can share a routine
+constraint across a family of arithmetic operations.
 
-## Structural Constraint
+Traits make invariants visible in the operation definition. A reader can learn
+part of an operation's contract before reading handwritten C++, and a generic
+utility can query a trait rather than know every concrete operation class.
 
-Some traits describe operation shape. An operation may have one region, zero
-results, a required terminator role, or matching operand and result types.
+## Structural And Semantic Traits
 
-Traits can generate verification code. For example, a trait may require that
-all operands and results have the same type.
+Many traits are structural: zero regions, one region, single-block region,
+terminator, or same operand/result type. Others establish semantic conventions,
+such as symbol-like identity or isolation from values above a region. Neither
+category is a casual annotation. A single-block operation cannot safely be
+given a second block by a generic CFG pass; an isolated operation changes which
+SSA captures are legal and can therefore be cloned or processed independently.
 
-## Semantic Marker
+A trait does not express every related rule. A terminator trait says that an
+operation ends a block; it does not itself specify which values may be returned
+or which successor arguments are valid. The parent operation and dialect
+verifier provide those additional constraints.
 
-Some traits mark semantic behavior. A side-effect-free operation can be moved
-or deleted more freely than an operation with unknown side effects. A terminator
-operation must appear at the end of a block.
+## Traits And Interfaces Are Different Tools
 
-Traits do not always tell the whole story, but they give generic
-infrastructure useful facts.
+A trait is generally a static, declarative property applied to every instance
+of an operation class. An interface is a callable API with operation-specific
+implementation. Traits can add methods and verifiers, but they do not replace
+an interface when generic code needs a dynamic question such as which
+resources an operation reads or writes.
 
-## Verification Hook
+Use a trait when the property is inherent in the class and shared declaratively.
+Use an interface when generic infrastructure must ask for behavior or data.
+Well-designed operations often use both: a region trait may establish shape
+while a loop or memory-effect interface explains semantic behavior.
 
-Traits can participate in verification. If an operation declares a trait and
-does not satisfy it, the verifier can reject the operation.
+## Composition And Design
 
-This means traits are not only documentation. They are part of the operation's
-validity contract.
+Traits compose, so an operation may simultaneously be a terminator, have no
+results, and impose a region constraint. That reduces boilerplate, but
+incompatible traits can also describe an impossible operation. Check generated
+documentation and verification tests whenever adding a trait: its effects may
+extend to parsing, builders, canonicalizers, and generic passes.
 
-## Parser Or Printer Implication
-
-Some traits imply structural facts that affect parsing or printing. For
-example, an operation with a known number of regions or operands can use a more
-compact declarative assembly format.
-
-## Common Examples
-
-`IsTerminator` means an operation terminates a block. `IsolatedFromAbove` means
-nested operations cannot freely capture values from outside. Type-matching
-traits express repeated type constraints. Side-effect traits help
-canonicalization and dead code elimination.
-
-## Generic Pass Visibility
-
-Generic passes use traits to avoid operation-specific special cases. Dead code
-elimination, inlining, canonicalization, and region simplification all benefit
-from traits.
-
-## Example
-
-```mlir
-func.func @f() {
-  return
-}
-```
-
-`func.return` is a terminator. Its terminator-like behavior is understood by
-region and block verification.
-
-## Trait Versus Interface
-
-A trait is mostly static: it says the operation has a property. An interface is
-an API: it lets the compiler call methods on the operation. If the compiler
-needs detailed dynamic answers, use an interface. If it needs a simple
-structural marker, a trait may be enough.
-
-## Common Mistakes
-
-Do not treat traits as comments. They affect verification and transformations.
-Do not assume a trait can express every behavior. Complex behavior usually
-belongs in an interface or custom verifier.
+Do not use a trait as a label for behavior that has no enforced meaning. If a
+pass must rely on a property, give it a verifier-backed representation or an
+interface. A comment calling an operation loop-like is much less useful than
+a real loop interface and a defined body/terminator contract.
 
 ## Related Concepts
 
-Traits connect to [Operation](operation.md), [Interface](interface.md),
-[Verification](verification.md), [Canonicalization](canonicalization.md), and
-[Side Effects](side-effects.md).
+[Interface](interface.md) describes queryable behavior. [Verification](verification.md)
+explains trait-provided checks. [Operation](operation.md) places traits within
+the complete operation contract.

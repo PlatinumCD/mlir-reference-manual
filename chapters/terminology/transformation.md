@@ -1,106 +1,75 @@
 # Transformation
 
-A transformation changes IR. It may simplify IR, restructure it, prepare it for
-conversion, optimize it, or make implicit structure explicit.
+A transformation changes MLIR while preserving a stated semantic contract. The
+word includes local simplification, loop tiling, bufferization, dialect lowering,
+inlining, outlining, and target legalization. The important question is not
+whether the printed IR changed; it is what behavior and invariants the new IR
+must preserve.
 
-The intuitive model is: **a transformation changes how the program is written
-without necessarily changing what the program means**.
+## Start With Preconditions And Postconditions
 
-## Supporting Concepts
+Every transformation needs an input contract and an output contract. A pattern
+that folds add x, 0 requires an operation whose arithmetic semantics permit the
+identity. A bufferization pass requires a defined ownership and aliasing model.
+A lowering pass requires a target dialect and type conversion that can represent
+the original values.
 
-```text
-Transformation
-├── Input IR
-├── Output IR
-├── Rewrite Rules
-├── Preconditions
-├── Postconditions
-├── Canonicalization
-├── Simplification
-├── Tiling
-├── Fusion
-├── Normalization
-├── Decomposition
-└── Tests And Fixed-Point Behavior
-```
+The postcondition is equally important. A lowering from a high-level dialect
+may promise that no illegal operations remain. A canonicalization pass may
+promise a simpler equivalent form but not a globally minimal program. Stating
+these boundaries prevents a pass from accidentally becoming responsible for
+unrelated cleanup.
 
-## Input And Output IR
+## Preserve More Than Result Values
 
-Every transformation has an input shape and an output shape. Sometimes the
-dialects stay the same. Sometimes a transformation introduces helper dialects
-or prepares for lowering.
+Correctness includes types, control flow, effects, symbol references, locations,
+attributes, regions, and any dialect-specific invariants. Replacing a result
+with an equivalent value is insufficient if the old operation allocated memory,
+wrote a resource, carried fast-math flags, or owned a region with required
+terminators.
 
-For example, tiling a `linalg` operation may still leave `linalg` operations in
-the IR, but with loops and smaller computation tiles around them.
+For a structured loop, changing an iterated value requires synchronized edits to
+the loop operands, body block arguments, yield operands, and operation results.
+For a branch, adding a destination argument requires every predecessor to pass
+one. These are graph transformations with consistency conditions, not line
+edits.
 
-## Rewrite Rules
+## Use The Rewriter At The Right Level
 
-Transformations may be implemented with rewrite patterns, direct C++ mutation,
-interfaces, or larger algorithms. Pattern-based transformations are common
-because many local rewrites compose well.
+Rewrite patterns use PatternRewriter so insertion, replacement, erasure, and
+listener notifications stay coherent. Larger passes can use IR rewriters and
+CFG utilities. Direct list manipulation is appropriate only when the pass owns
+all resulting bookkeeping, including analysis invalidation and dominance.
 
-## Preconditions And Postconditions
+Build the replacement before erasing the original. Redirect uses through the
+rewriter, then erase only when no live results or required nested ownership
+remain. This ordering keeps diagnostics local and avoids transient dangling IR.
 
-A transformation may require certain IR conditions. It might expect ranked
-tensors, normalized loops, legal types, or known shape information.
+## Legality And Profitability Are Different
 
-Postconditions describe what the transformation guarantees. A pass may promise
-that certain operations are gone, loops are normalized, or values have legal
-types.
+A legal transformation preserves semantics. A profitable transformation also
+improves a chosen goal such as runtime, memory traffic, code size, or later
+lowering opportunity. Many legal rewrites are not universally profitable:
+unrolling can expose vectorization but increase code size; fusion can reduce
+memory traffic but raise register pressure.
 
-## Canonicalization And Simplification
+Keep these decisions separate. A conversion target decides what must be
+rewritten to reach a dialect boundary. A cost model decides which of several
+legal forms is preferable. Confusing them makes pipelines brittle and hard to
+tune.
 
-Canonicalization is a common transformation that rewrites IR into a preferred
-form. Simplification removes unnecessary operations or collapses known cases.
+## Verification Is The Feedback Loop
 
-```text
-x + 0 -> x
-reshape(reshape(x)) -> reshape(x)
-```
-
-## Tiling, Fusion, Normalization, And Decomposition
-
-Tiling breaks work into smaller pieces. Fusion combines operations to reduce
-intermediate data or improve locality. Normalization rewrites structure into a
-standard form. Decomposition lowers one complex operation into simpler
-operations at roughly the same abstraction level.
-
-## Tests And Fixed-Point Behavior
-
-Transformations need tests because small changes can alter IR structure in
-subtle ways. Greedy transformations may run to a fixed point, meaning they keep
-applying until no more patterns match.
-
-## Example
-
-Before:
-
-```mlir
-%0 = arith.addi %x, %c0 : i32
-```
-
-After simplification:
-
-```mlir
-// %0 is replaced by %x
-```
-
-The operation disappears because adding zero changes nothing.
-
-## Transformation Versus Lowering
-
-Lowering usually moves to a lower-level representation. A transformation may
-stay at the same level. Tiling, fusion, and canonicalization are often
-transformations rather than full lowerings.
-
-## Common Mistakes
-
-Do not assume every pass is a lowering pass. Do not assume a transformation is
-safe just because it produces valid IR; it must preserve semantics under its
-preconditions.
+Verify after new transformations, minimize failing IR, and test both matching
+and non-matching cases. A transformation test should show the intended before
+and after form, plus boundary cases where it must decline to rewrite. Tests for
+incorrect use counts, dynamic shapes, multiple blocks, unknown effects, and
+symbol visibility are usually more valuable than another happy-path example.
 
 ## Related Concepts
 
-Transformations connect to [Pass](pass.md), [Rewrite Pattern](rewrite-pattern.md),
-[Pattern Rewriter](pattern-rewriter.md), [Canonicalization](canonicalization.md),
-[Folding](folding.md), and [Lowering](lowering.md).
+[Rewrite Pattern](rewrite-pattern.md), [Pattern Rewriter](pattern-rewriter.md),
+and [Dialect Conversion](dialect-conversion.md) cover common mechanisms.
+[Analysis](analysis.md) supplies proof obligations; [Verification](verification.md)
+checks the resulting IR.
+

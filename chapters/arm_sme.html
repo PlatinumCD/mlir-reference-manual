@@ -1,0 +1,2930 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en"><head>
+
+<meta charset="utf-8">
+<meta name="generator" content="quarto-1.9.38">
+
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+
+
+<title>85&nbsp; arm_sme Dialect – MLIR Reference Manual</title>
+<style>
+/* Default styles provided by pandoc.
+** See https://pandoc.org/MANUAL.html#variables-for-html for config info.
+*/
+code{white-space: pre-wrap;}
+span.smallcaps{font-variant: small-caps;}
+div.columns{display: flex; gap: min(4vw, 1.5em);}
+div.column{flex: auto; overflow-x: auto;}
+div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
+ul.task-list{list-style: none;}
+ul.task-list li input[type="checkbox"] {
+  width: 0.8em;
+  margin: 0 0.8em 0.2em -1em; /* quarto-specific, see https://github.com/quarto-dev/quarto-cli/issues/4556 */ 
+  vertical-align: middle;
+}
+</style>
+
+
+<script src="../site_libs/quarto-nav/quarto-nav.js"></script>
+<script src="../site_libs/quarto-nav/headroom.min.js"></script>
+<script src="../site_libs/clipboard/clipboard.min.js"></script>
+<script src="../site_libs/quarto-search/autocomplete.umd.js"></script>
+<script src="../site_libs/quarto-search/fuse.min.js"></script>
+<script src="../site_libs/quarto-search/quarto-search.js"></script>
+<meta name="quarto:offset" content="../">
+<link href="../chapters/external-ecosystem.html" rel="next">
+<link href="../chapters/arm_sve.html" rel="prev">
+<script src="../site_libs/quarto-html/quarto.js" type="module"></script>
+<script src="../site_libs/quarto-html/tabsets/tabsets.js" type="module"></script>
+<script src="../site_libs/quarto-html/popper.min.js"></script>
+<script src="../site_libs/quarto-html/tippy.umd.min.js"></script>
+<script src="../site_libs/quarto-html/anchor.min.js"></script>
+<link href="../site_libs/quarto-html/tippy.css" rel="stylesheet">
+<link href="../site_libs/quarto-html/quarto-syntax-highlighting-15634bcf2e68342d4ad2dfa704d543f6.css" rel="stylesheet" class="quarto-color-scheme" id="quarto-text-highlighting-styles">
+<link href="../site_libs/quarto-html/quarto-syntax-highlighting-dark-0a6b7249c26820e032cb0bd839ff02b1.css" rel="stylesheet" class="quarto-color-scheme quarto-color-alternate" id="quarto-text-highlighting-styles">
+<link href="../site_libs/quarto-html/quarto-syntax-highlighting-15634bcf2e68342d4ad2dfa704d543f6.css" rel="stylesheet" class="quarto-color-scheme-extra" id="quarto-text-highlighting-styles">
+<script src="../site_libs/bootstrap/bootstrap.min.js"></script>
+<link href="../site_libs/bootstrap/bootstrap-icons.css" rel="stylesheet">
+<link href="../site_libs/bootstrap/bootstrap-caa6a88ac83d103c470da4acdc0fc927.min.css" rel="stylesheet" append-hash="true" class="quarto-color-scheme" id="quarto-bootstrap" data-mode="light">
+<link href="../site_libs/bootstrap/bootstrap-dark-483a28be6cf0d157383672e409ad0049.min.css" rel="stylesheet" append-hash="true" class="quarto-color-scheme quarto-color-alternate" id="quarto-bootstrap" data-mode="dark">
+<link href="../site_libs/bootstrap/bootstrap-caa6a88ac83d103c470da4acdc0fc927.min.css" rel="stylesheet" append-hash="true" class="quarto-color-scheme-extra" id="quarto-bootstrap" data-mode="light">
+<script id="quarto-search-options" type="application/json">{
+  "location": "sidebar",
+  "copy-button": false,
+  "collapse-after": 3,
+  "panel-placement": "start",
+  "type": "textbox",
+  "limit": 50,
+  "keyboard-shortcut": [
+    "f",
+    "/",
+    "s"
+  ],
+  "show-item-context": false,
+  "language": {
+    "search-no-results-text": "No results",
+    "search-matching-documents-text": "matching documents",
+    "search-copy-link-title": "Copy link to search",
+    "search-hide-matches-text": "Hide additional matches",
+    "search-more-match-text": "more match in this document",
+    "search-more-matches-text": "more matches in this document",
+    "search-clear-button-title": "Clear",
+    "search-text-placeholder": "",
+    "search-detached-cancel-button-title": "Cancel",
+    "search-submit-button-title": "Submit",
+    "search-label": "Search"
+  }
+}</script>
+
+
+<link rel="stylesheet" href="../styles.css">
+</head>
+
+<body class="nav-sidebar floating quarto-light"><script id="quarto-html-before-body" type="application/javascript">
+    const toggleBodyColorMode = (bsSheetEl) => {
+      const mode = bsSheetEl.getAttribute("data-mode");
+      const bodyEl = window.document.querySelector("body");
+      if (mode === "dark") {
+        bodyEl.classList.add("quarto-dark");
+        bodyEl.classList.remove("quarto-light");
+      } else {
+        bodyEl.classList.add("quarto-light");
+        bodyEl.classList.remove("quarto-dark");
+      }
+    }
+    const toggleBodyColorPrimary = () => {
+      const bsSheetEl = window.document.querySelector("link#quarto-bootstrap:not([rel=disabled-stylesheet])");
+      if (bsSheetEl) {
+        toggleBodyColorMode(bsSheetEl);
+      }
+    }
+    const setColorSchemeToggle = (alternate) => {
+      const toggles = window.document.querySelectorAll('.quarto-color-scheme-toggle');
+      for (let i=0; i < toggles.length; i++) {
+        const toggle = toggles[i];
+        if (toggle) {
+          if (alternate) {
+            toggle.classList.add("alternate");
+          } else {
+            toggle.classList.remove("alternate");
+          }
+        }
+      }
+    };
+    const toggleColorMode = (alternate) => {
+      // Switch the stylesheets
+      const primaryStylesheets = window.document.querySelectorAll('link.quarto-color-scheme:not(.quarto-color-alternate)');
+      const alternateStylesheets = window.document.querySelectorAll('link.quarto-color-scheme.quarto-color-alternate');
+      manageTransitions('#quarto-margin-sidebar .nav-link', false);
+      if (alternate) {
+        // note: dark is layered on light, we don't disable primary!
+        enableStylesheet(alternateStylesheets);
+        for (const sheetNode of alternateStylesheets) {
+          if (sheetNode.id === "quarto-bootstrap") {
+            toggleBodyColorMode(sheetNode);
+          }
+        }
+      } else {
+        disableStylesheet(alternateStylesheets);
+        enableStylesheet(primaryStylesheets)
+        toggleBodyColorPrimary();
+      }
+      manageTransitions('#quarto-margin-sidebar .nav-link', true);
+      // Switch the toggles
+      setColorSchemeToggle(alternate)
+      // Hack to workaround the fact that safari doesn't
+      // properly recolor the scrollbar when toggling (#1455)
+      if (navigator.userAgent.indexOf('Safari') > 0 && navigator.userAgent.indexOf('Chrome') == -1) {
+        manageTransitions("body", false);
+        window.scrollTo(0, 1);
+        setTimeout(() => {
+          window.scrollTo(0, 0);
+          manageTransitions("body", true);
+        }, 40);
+      }
+    }
+    const disableStylesheet = (stylesheets) => {
+      for (let i=0; i < stylesheets.length; i++) {
+        const stylesheet = stylesheets[i];
+        stylesheet.rel = 'disabled-stylesheet';
+      }
+    }
+    const enableStylesheet = (stylesheets) => {
+      for (let i=0; i < stylesheets.length; i++) {
+        const stylesheet = stylesheets[i];
+        if(stylesheet.rel !== 'stylesheet') { // for Chrome, which will still FOUC without this check
+          stylesheet.rel = 'stylesheet';
+        }
+      }
+    }
+    const manageTransitions = (selector, allowTransitions) => {
+      const els = window.document.querySelectorAll(selector);
+      for (let i=0; i < els.length; i++) {
+        const el = els[i];
+        if (allowTransitions) {
+          el.classList.remove('notransition');
+        } else {
+          el.classList.add('notransition');
+        }
+      }
+    }
+    const isFileUrl = () => {
+      return window.location.protocol === 'file:';
+    }
+    const hasAlternateSentinel = () => {
+      let styleSentinel = getColorSchemeSentinel();
+      if (styleSentinel !== null) {
+        return styleSentinel === "alternate";
+      } else {
+        return false;
+      }
+    }
+    const setStyleSentinel = (alternate) => {
+      const value = alternate ? "alternate" : "default";
+      if (!isFileUrl()) {
+        window.localStorage.setItem("quarto-color-scheme", value);
+      } else {
+        localAlternateSentinel = value;
+      }
+    }
+    const getColorSchemeSentinel = () => {
+      if (!isFileUrl()) {
+        const storageValue = window.localStorage.getItem("quarto-color-scheme");
+        return storageValue != null ? storageValue : localAlternateSentinel;
+      } else {
+        return localAlternateSentinel;
+      }
+    }
+    const toggleGiscusIfUsed = (isAlternate, darkModeDefault) => {
+      const baseTheme = document.querySelector('#giscus-base-theme')?.value ?? 'light';
+      const alternateTheme = document.querySelector('#giscus-alt-theme')?.value ?? 'dark';
+      let newTheme = '';
+      if(authorPrefersDark) {
+        newTheme = isAlternate ? baseTheme : alternateTheme;
+      } else {
+        newTheme = isAlternate ? alternateTheme : baseTheme;
+      }
+      const changeGiscusTheme = () => {
+        // From: https://github.com/giscus/giscus/issues/336
+        const sendMessage = (message) => {
+          const iframe = document.querySelector('iframe.giscus-frame');
+          if (!iframe) return;
+          iframe.contentWindow.postMessage({ giscus: message }, 'https://giscus.app');
+        }
+        sendMessage({
+          setConfig: {
+            theme: newTheme
+          }
+        });
+      }
+      const isGiscussLoaded = window.document.querySelector('iframe.giscus-frame') !== null;
+      if (isGiscussLoaded) {
+        changeGiscusTheme();
+      }
+    };
+    const authorPrefersDark = false;
+    const darkModeDefault = authorPrefersDark;
+      document.querySelector('link#quarto-text-highlighting-styles.quarto-color-scheme-extra').rel = 'disabled-stylesheet';
+      document.querySelector('link#quarto-bootstrap.quarto-color-scheme-extra').rel = 'disabled-stylesheet';
+    let localAlternateSentinel = darkModeDefault ? 'alternate' : 'default';
+    // Dark / light mode switch
+    window.quartoToggleColorScheme = () => {
+      // Read the current dark / light value
+      let toAlternate = !hasAlternateSentinel();
+      toggleColorMode(toAlternate);
+      setStyleSentinel(toAlternate);
+      toggleGiscusIfUsed(toAlternate, darkModeDefault);
+      window.dispatchEvent(new Event('resize'));
+    };
+    // Switch to dark mode if need be
+    if (hasAlternateSentinel()) {
+      toggleColorMode(true);
+    } else {
+      toggleColorMode(false);
+    }
+  </script>
+
+<div id="quarto-search-results"></div>
+  <header id="quarto-header" class="headroom fixed-top">
+  <nav class="quarto-secondary-nav">
+    <div class="container-fluid d-flex">
+      <button type="button" class="quarto-btn-toggle btn" data-bs-toggle="collapse" role="button" data-bs-target=".quarto-sidebar-collapse-item" aria-controls="quarto-sidebar" aria-expanded="false" aria-label="Toggle sidebar navigation" onclick="if (window.quartoToggleHeadroom) { window.quartoToggleHeadroom(); }">
+        <i class="bi bi-layout-text-sidebar-reverse"></i>
+      </button>
+        <nav class="quarto-page-breadcrumbs" aria-label="breadcrumb"><ol class="breadcrumb"><li class="breadcrumb-item"><a href="../chapters/x86.html">CPU and Architecture-Specific Dialects</a></li><li class="breadcrumb-item"><a href="../chapters/arm_sme.html"><span class="chapter-number">85</span>&nbsp; <span class="chapter-title"><code>arm_sme</code> Dialect</span></a></li></ol></nav>
+        <a class="flex-grow-1" role="navigation" data-bs-toggle="collapse" data-bs-target=".quarto-sidebar-collapse-item" aria-controls="quarto-sidebar" aria-expanded="false" aria-label="Toggle sidebar navigation" onclick="if (window.quartoToggleHeadroom) { window.quartoToggleHeadroom(); }">      
+        </a>
+      <button type="button" class="btn quarto-search-button" aria-label="Search" onclick="window.quartoOpenSearch();">
+        <i class="bi bi-search"></i>
+      </button>
+    </div>
+  </nav>
+</header>
+<!-- content -->
+<div id="quarto-content" class="quarto-container page-columns page-rows-contents page-layout-article">
+<!-- sidebar -->
+  <nav id="quarto-sidebar" class="sidebar collapse collapse-horizontal quarto-sidebar-collapse-item sidebar-navigation floating overflow-auto">
+    <div class="pt-lg-2 mt-2 text-left sidebar-header">
+    <div class="sidebar-title mb-0 py-0">
+      <a href="../">MLIR Reference Manual</a> 
+        <div class="sidebar-tools-main">
+  <a href="" class="quarto-color-scheme-toggle quarto-navigation-tool  px-1" onclick="window.quartoToggleColorScheme(); return false;" title="Toggle dark mode"><i class="bi"></i></a>
+</div>
+    </div>
+      </div>
+        <div class="mt-2 flex-shrink-0 align-items-center">
+        <div class="sidebar-search">
+        <div id="quarto-search" class="" title="Search"></div>
+        </div>
+        </div>
+    <div class="sidebar-menu-container"> 
+    <ul class="list-unstyled mt-1">
+        <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../index.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">1</span>&nbsp; <span class="chapter-title">About</span></span></a>
+  </div>
+</li>
+        <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/introduction.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">2</span>&nbsp; <span class="chapter-title">Introduction</span></span></a>
+  </div>
+</li>
+        <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/what-is-mlir.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">3</span>&nbsp; <span class="chapter-title">What Is MLIR?</span></span></a>
+  </div>
+</li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-1" role="navigation" aria-expanded="true">
+ <span class="menu-text">MLIR Terminology and Core Concepts</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-1" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-1" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/index.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">4</span>&nbsp; <span class="chapter-title">MLIR Terminology And Core Concepts</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/operation.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">5</span>&nbsp; <span class="chapter-title">Operation</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/dialect.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">6</span>&nbsp; <span class="chapter-title">Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/value.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">7</span>&nbsp; <span class="chapter-title">Value</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/type.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">8</span>&nbsp; <span class="chapter-title">Type</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/attribute.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">9</span>&nbsp; <span class="chapter-title">Attribute</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/block.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">10</span>&nbsp; <span class="chapter-title">Block</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/region.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">11</span>&nbsp; <span class="chapter-title">Region</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/module.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">12</span>&nbsp; <span class="chapter-title">Module</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/symbol.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">13</span>&nbsp; <span class="chapter-title">Symbol</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/function.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">14</span>&nbsp; <span class="chapter-title">Function</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/trait.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">15</span>&nbsp; <span class="chapter-title">Trait</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/interface.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">16</span>&nbsp; <span class="chapter-title">Interface</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/verification.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">17</span>&nbsp; <span class="chapter-title">Verification</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/parsing-and-printing.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">18</span>&nbsp; <span class="chapter-title">Parsing And Printing</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/custom-assembly-syntax.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">19</span>&nbsp; <span class="chapter-title">Custom Assembly Syntax</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/pass.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">20</span>&nbsp; <span class="chapter-title">Pass</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/analysis.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">21</span>&nbsp; <span class="chapter-title">Analysis</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/transformation.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">22</span>&nbsp; <span class="chapter-title">Transformation</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/canonicalization.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">23</span>&nbsp; <span class="chapter-title">Canonicalization</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/folding.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">24</span>&nbsp; <span class="chapter-title">Folding</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/rewrite-pattern.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">25</span>&nbsp; <span class="chapter-title">Rewrite Pattern</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/pattern-rewriter.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">26</span>&nbsp; <span class="chapter-title">Pattern Rewriter</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/dialect-conversion.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">27</span>&nbsp; <span class="chapter-title">Dialect Conversion</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/type-conversion.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">28</span>&nbsp; <span class="chapter-title">Type Conversion</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/legality.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">29</span>&nbsp; <span class="chapter-title">Legality</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/lowering.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">30</span>&nbsp; <span class="chapter-title">Lowering</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/bufferization.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">31</span>&nbsp; <span class="chapter-title">Bufferization</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/shape-inference.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">32</span>&nbsp; <span class="chapter-title">Shape Inference</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/side-effects.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">33</span>&nbsp; <span class="chapter-title">Side Effects</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/memory-effects.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">34</span>&nbsp; <span class="chapter-title">Memory Effects</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/symbol-table.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">35</span>&nbsp; <span class="chapter-title">Symbol Table</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/pass-pipeline.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">36</span>&nbsp; <span class="chapter-title">Pass Pipeline</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/tooling.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">37</span>&nbsp; <span class="chapter-title">Tooling</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/source-map.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">38</span>&nbsp; <span class="chapter-title">Source Location And Source Maps</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-2" role="navigation" aria-expanded="true">
+ <span class="menu-text">Core IR Structure</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-2" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-2" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/builtin.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">39</span>&nbsp; <span class="chapter-title"><code>builtin</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/func.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">40</span>&nbsp; <span class="chapter-title"><code>func</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/cf.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">41</span>&nbsp; <span class="chapter-title"><code>cf</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/scf.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">42</span>&nbsp; <span class="chapter-title"><code>scf</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/index-dialect.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">43</span>&nbsp; <span class="chapter-title"><code>index</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-3" role="navigation" aria-expanded="true">
+ <span class="menu-text">Basic Computation</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-3" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-3" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/arith.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">44</span>&nbsp; <span class="chapter-title"><code>arith</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/math.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">45</span>&nbsp; <span class="chapter-title"><code>math</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/complex.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">46</span>&nbsp; <span class="chapter-title"><code>complex</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/ub.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">47</span>&nbsp; <span class="chapter-title"><code>ub</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-4" role="navigation" aria-expanded="true">
+ <span class="menu-text">Tensor, Shape, and Memory</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-4" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-4" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/tensor.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">48</span>&nbsp; <span class="chapter-title"><code>tensor</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/memref.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">49</span>&nbsp; <span class="chapter-title"><code>memref</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/bufferization.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">50</span>&nbsp; <span class="chapter-title"><code>bufferization</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/shape.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">51</span>&nbsp; <span class="chapter-title"><code>shape</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/sparse_tensor.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">52</span>&nbsp; <span class="chapter-title"><code>sparse_tensor</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/quant.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">53</span>&nbsp; <span class="chapter-title"><code>quant</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/ptr.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">54</span>&nbsp; <span class="chapter-title"><code>ptr</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/dlti.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">55</span>&nbsp; <span class="chapter-title"><code>dlti</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-5" role="navigation" aria-expanded="true">
+ <span class="menu-text">Structured Computation and Optimization</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-5" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-5" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/affine.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">56</span>&nbsp; <span class="chapter-title"><code>affine</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/linalg.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">57</span>&nbsp; <span class="chapter-title"><code>linalg</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/vector.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">58</span>&nbsp; <span class="chapter-title"><code>vector</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-6" role="navigation" aria-expanded="true">
+ <span class="menu-text">ML and Model-Level IR</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-6" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-6" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/tosa.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">59</span>&nbsp; <span class="chapter-title"><code>tosa</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/ml_program.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">60</span>&nbsp; <span class="chapter-title"><code>ml_program</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-7" role="navigation" aria-expanded="true">
+ <span class="menu-text">Parallelism, Accelerators, and Distributed Compute</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-7" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-7" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/async.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">61</span>&nbsp; <span class="chapter-title"><code>async</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/gpu.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">62</span>&nbsp; <span class="chapter-title"><code>gpu</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/acc.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">63</span>&nbsp; <span class="chapter-title"><code>acc</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/omp.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">64</span>&nbsp; <span class="chapter-title"><code>omp</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/mpi.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">65</span>&nbsp; <span class="chapter-title"><code>mpi</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/shard.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">66</span>&nbsp; <span class="chapter-title"><code>shard</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-8" role="navigation" aria-expanded="true">
+ <span class="menu-text">Rewrite, Transform, and Metaprogramming</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-8" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-8" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/transform.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">67</span>&nbsp; <span class="chapter-title"><code>transform</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/pdl.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">68</span>&nbsp; <span class="chapter-title"><code>pdl</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/pdl_interp.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">69</span>&nbsp; <span class="chapter-title"><code>pdl_interp</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/irdl.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">70</span>&nbsp; <span class="chapter-title"><code>irdl</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/smt.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">71</span>&nbsp; <span class="chapter-title"><code>smt</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-9" role="navigation" aria-expanded="true">
+ <span class="menu-text">Target and Lowering Dialects</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-9" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-9" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/llvm.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">72</span>&nbsp; <span class="chapter-title"><code>llvm</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/spirv.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">73</span>&nbsp; <span class="chapter-title"><code>spirv</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/emitc.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">74</span>&nbsp; <span class="chapter-title"><code>emitc</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/wasmssa.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">75</span>&nbsp; <span class="chapter-title"><code>wasmssa</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-10" role="navigation" aria-expanded="true">
+ <span class="menu-text">GPU Vendor and Hardware Dialects</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-10" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-10" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/nvgpu.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">76</span>&nbsp; <span class="chapter-title"><code>nvgpu</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/nvvm.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">77</span>&nbsp; <span class="chapter-title"><code>nvvm</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/amdgpu.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">78</span>&nbsp; <span class="chapter-title"><code>amdgpu</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/rocdl.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">79</span>&nbsp; <span class="chapter-title"><code>rocdl</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/xegpu.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">80</span>&nbsp; <span class="chapter-title"><code>xegpu</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/xevm.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">81</span>&nbsp; <span class="chapter-title"><code>xevm</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-11" role="navigation" aria-expanded="true">
+ <span class="menu-text">CPU and Architecture-Specific Dialects</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-11" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-11" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/x86.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">82</span>&nbsp; <span class="chapter-title"><code>x86</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/arm_neon.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">83</span>&nbsp; <span class="chapter-title"><code>arm_neon</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/arm_sve.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">84</span>&nbsp; <span class="chapter-title"><code>arm_sve</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/arm_sme.html" class="sidebar-item-text sidebar-link active">
+ <span class="menu-text"><span class="chapter-number">85</span>&nbsp; <span class="chapter-title"><code>arm_sme</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-12" role="navigation" aria-expanded="true">
+ <span class="menu-text">Third-Party MLIR Ecosystem</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-12" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-12" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/external-ecosystem.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">86</span>&nbsp; <span class="chapter-title">The External MLIR Ecosystem</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-13" role="navigation" aria-expanded="true">
+ <span class="menu-text">Frontend and Model Dialects</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-13" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-13" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/onnx-mlir-onnx.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">87</span>&nbsp; <span class="chapter-title">ONNX-MLIR <code>onnx</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/onnx-mlir-krnl.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">88</span>&nbsp; <span class="chapter-title">ONNX-MLIR <code>krnl</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/onnx-mlir-zhigh.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">89</span>&nbsp; <span class="chapter-title">ONNX-MLIR <code>zhigh</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/onnx-mlir-zlow.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">90</span>&nbsp; <span class="chapter-title">ONNX-MLIR <code>zlow</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/torch-mlir-torch.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">91</span>&nbsp; <span class="chapter-title">torch-mlir <code>torch</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/torch-mlir-torch_c.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">92</span>&nbsp; <span class="chapter-title">torch-mlir <code>torch_c</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/torch-mlir-tm_tensor.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">93</span>&nbsp; <span class="chapter-title">torch-mlir <code>tm_tensor</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/stablehlo-stablehlo.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">94</span>&nbsp; <span class="chapter-title">StableHLO <code>stablehlo</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/stablehlo-chlo.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">95</span>&nbsp; <span class="chapter-title">StableHLO <code>chlo</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/stablehlo-vhlo.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">96</span>&nbsp; <span class="chapter-title">StableHLO <code>vhlo</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/stablehlo-interpreter.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">97</span>&nbsp; <span class="chapter-title">StableHLO <code>interpreter</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-14" role="navigation" aria-expanded="true">
+ <span class="menu-text">IREE Compiler and Runtime Dialects</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-14" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-14" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-flow.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">98</span>&nbsp; <span class="chapter-title">IREE <code>flow</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-stream.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">99</span>&nbsp; <span class="chapter-title">IREE <code>stream</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-hal.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">100</span>&nbsp; <span class="chapter-title">IREE <code>hal</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-vm.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">101</span>&nbsp; <span class="chapter-title">IREE <code>vm</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-util.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">102</span>&nbsp; <span class="chapter-title">IREE <code>util</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-iree_codegen.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">103</span>&nbsp; <span class="chapter-title">IREE <code>iree_codegen</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-iree_gpu.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">104</span>&nbsp; <span class="chapter-title">IREE <code>iree_gpu</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-iree_cpu.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">105</span>&nbsp; <span class="chapter-title">IREE <code>iree_cpu</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-iree_encoding.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">106</span>&nbsp; <span class="chapter-title">IREE <code>iree_encoding</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-iree_linalg_ext.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">107</span>&nbsp; <span class="chapter-title">IREE <code>iree_linalg_ext</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-iree_tensor_ext.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">108</span>&nbsp; <span class="chapter-title">IREE <code>iree_tensor_ext</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-iree_vector_ext.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">109</span>&nbsp; <span class="chapter-title">IREE <code>iree_vector_ext</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-iree_map.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">110</span>&nbsp; <span class="chapter-title">IREE <code>iree_map</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-rocm.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">111</span>&nbsp; <span class="chapter-title">IREE <code>rocm</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-vmvx.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">112</span>&nbsp; <span class="chapter-title">IREE <code>vmvx</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-pcf.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">113</span>&nbsp; <span class="chapter-title">IREE <code>pcf</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-check.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">114</span>&nbsp; <span class="chapter-title">IREE <code>check</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-hal_inline.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">115</span>&nbsp; <span class="chapter-title">IREE <code>hal_inline</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-hal_loader.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">116</span>&nbsp; <span class="chapter-title">IREE <code>hal_loader</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-io_parameters.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">117</span>&nbsp; <span class="chapter-title">IREE <code>io_parameters</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-15" role="navigation" aria-expanded="true">
+ <span class="menu-text">Hardware and Circuit Dialects</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-15" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-15" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-ecosystem.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">118</span>&nbsp; <span class="chapter-title">The CIRCT Dialect Ecosystem</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-hw.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">119</span>&nbsp; <span class="chapter-title">CIRCT <code>hw</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-comb.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">120</span>&nbsp; <span class="chapter-title">CIRCT <code>comb</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-seq.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">121</span>&nbsp; <span class="chapter-title">CIRCT <code>seq</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-sv.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">122</span>&nbsp; <span class="chapter-title">CIRCT <code>sv</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-firrtl.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">123</span>&nbsp; <span class="chapter-title">CIRCT <code>firrtl</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-chirrtl.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">124</span>&nbsp; <span class="chapter-title">CIRCT <code>chirrtl</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-moore.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">125</span>&nbsp; <span class="chapter-title">CIRCT <code>moore</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-llhd.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">126</span>&nbsp; <span class="chapter-title">CIRCT <code>llhd</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-calyx.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">127</span>&nbsp; <span class="chapter-title">CIRCT <code>calyx</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-handshake.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">128</span>&nbsp; <span class="chapter-title">CIRCT <code>handshake</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-pipeline.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">129</span>&nbsp; <span class="chapter-title">CIRCT <code>pipeline</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-datapath.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">130</span>&nbsp; <span class="chapter-title">CIRCT <code>datapath</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-fsm.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">131</span>&nbsp; <span class="chapter-title">CIRCT <code>fsm</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-verif.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">132</span>&nbsp; <span class="chapter-title">CIRCT <code>verif</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-sim.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">133</span>&nbsp; <span class="chapter-title">CIRCT <code>sim</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-interop.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">134</span>&nbsp; <span class="chapter-title">CIRCT <code>interop</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-systemc.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">135</span>&nbsp; <span class="chapter-title">CIRCT <code>systemc</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-esi.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">136</span>&nbsp; <span class="chapter-title">CIRCT <code>esi</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-msft.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">137</span>&nbsp; <span class="chapter-title">CIRCT <code>msft</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-om.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">138</span>&nbsp; <span class="chapter-title">CIRCT <code>om</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-dc.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">139</span>&nbsp; <span class="chapter-title">CIRCT <code>dc</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-dbg.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">140</span>&nbsp; <span class="chapter-title">CIRCT <code>dbg</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-arc.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">141</span>&nbsp; <span class="chapter-title">CIRCT <code>arc</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-ltl.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">142</span>&nbsp; <span class="chapter-title">CIRCT <code>ltl</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-rtg.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">143</span>&nbsp; <span class="chapter-title">CIRCT <code>rtg</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-ssp.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">144</span>&nbsp; <span class="chapter-title">CIRCT <code>ssp</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-synth.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">145</span>&nbsp; <span class="chapter-title">CIRCT <code>synth</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-emit.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">146</span>&nbsp; <span class="chapter-title">CIRCT <code>emit</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-hwarith.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">147</span>&nbsp; <span class="chapter-title">CIRCT <code>hwarith</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-kanagawa.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">148</span>&nbsp; <span class="chapter-title">CIRCT <code>kanagawa</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-loopschedule.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">149</span>&nbsp; <span class="chapter-title">CIRCT <code>loopschedule</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-16" role="navigation" aria-expanded="true">
+ <span class="menu-text">Array, Data-Centric, and HPC Extensions</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-16" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-16" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/imex-ndarray.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">150</span>&nbsp; <span class="chapter-title">Intel IMEX <code>ndarray</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/imex-region.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">151</span>&nbsp; <span class="chapter-title">Intel IMEX <code>region</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/imex-distruntime.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">152</span>&nbsp; <span class="chapter-title">Intel IMEX <code>distruntime</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/imex-gpux.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">153</span>&nbsp; <span class="chapter-title">Intel IMEX <code>gpux</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/mlir-dace-sdfg.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">154</span>&nbsp; <span class="chapter-title">MLIR-DaCe <code>sdfg</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+    </ul>
+    </div>
+</nav>
+<div id="quarto-sidebar-glass" class="quarto-sidebar-collapse-item" data-bs-toggle="collapse" data-bs-target=".quarto-sidebar-collapse-item"></div>
+<!-- margin-sidebar -->
+    <div id="quarto-margin-sidebar" class="sidebar margin-sidebar">
+        <nav id="TOC" role="doc-toc" class="toc-active">
+    <h2 id="toc-title">Table of contents</h2>
+   
+  <ul>
+  <li><a href="#beginner-summary" id="toc-beginner-summary" class="nav-link active" data-scroll-target="#beginner-summary"><span class="header-section-number">85.1</span> Beginner Summary</a></li>
+  <li><a href="#why-this-dialect-exists" id="toc-why-this-dialect-exists" class="nav-link" data-scroll-target="#why-this-dialect-exists"><span class="header-section-number">85.2</span> Why This Dialect Exists</a></li>
+  <li><a href="#when-it-matters" id="toc-when-it-matters" class="nav-link" data-scroll-target="#when-it-matters"><span class="header-section-number">85.3</span> When It Matters</a></li>
+  <li><a href="#when-to-use-it" id="toc-when-to-use-it" class="nav-link" data-scroll-target="#when-to-use-it"><span class="header-section-number">85.4</span> When To Use It</a></li>
+  <li><a href="#core-concepts" id="toc-core-concepts" class="nav-link" data-scroll-target="#core-concepts"><span class="header-section-number">85.5</span> Core Concepts</a>
+  <ul class="collapse">
+  <li><a href="#sme-is-about-scalable-matrix-tiles" id="toc-sme-is-about-scalable-matrix-tiles" class="nav-link" data-scroll-target="#sme-is-about-scalable-matrix-tiles"><span class="header-section-number">85.5.1</span> SME Is About Scalable Matrix Tiles</a></li>
+  <li><a href="#sve-vectors-feed-sme-tiles" id="toc-sve-vectors-feed-sme-tiles" class="nav-link" data-scroll-target="#sve-vectors-feed-sme-tiles"><span class="header-section-number">85.5.2</span> SVE Vectors Feed SME Tiles</a></li>
+  <li><a href="#virtual-tiles-and-tile-ids" id="toc-virtual-tiles-and-tile-ids" class="nav-link" data-scroll-target="#virtual-tiles-and-tile-ids"><span class="header-section-number">85.5.3</span> Virtual Tiles And Tile IDs</a></li>
+  <li><a href="#tile-slices" id="toc-tile-slices" class="nav-link" data-scroll-target="#tile-slices"><span class="header-section-number">85.5.4</span> Tile Slices</a></li>
+  <li><a href="#outer-products" id="toc-outer-products" class="nav-link" data-scroll-target="#outer-products"><span class="header-section-number">85.5.5</span> Outer Products</a></li>
+  <li><a href="#streaming-mode-and-za-mode" id="toc-streaming-mode-and-za-mode" class="nav-link" data-scroll-target="#streaming-mode-and-za-mode"><span class="header-section-number">85.5.6</span> Streaming Mode And ZA Mode</a></li>
+  </ul></li>
+  <li><a href="#operations" id="toc-operations" class="nav-link" data-scroll-target="#operations"><span class="header-section-number">85.6</span> Operations</a>
+  <ul class="collapse">
+  <li><a href="#tile-state-operations" id="toc-tile-state-operations" class="nav-link" data-scroll-target="#tile-state-operations"><span class="header-section-number">85.6.1</span> Tile State Operations</a></li>
+  <li><a href="#full-tile-memory-operations" id="toc-full-tile-memory-operations" class="nav-link" data-scroll-target="#full-tile-memory-operations"><span class="header-section-number">85.6.2</span> Full Tile Memory Operations</a></li>
+  <li><a href="#tile-slice-operations" id="toc-tile-slice-operations" class="nav-link" data-scroll-target="#tile-slice-operations"><span class="header-section-number">85.6.3</span> Tile Slice Operations</a></li>
+  <li><a href="#generic-outer-product" id="toc-generic-outer-product" class="nav-link" data-scroll-target="#generic-outer-product"><span class="header-section-number">85.6.4</span> Generic Outer Product</a></li>
+  <li><a href="#fused-widening-outer-product-operations" id="toc-fused-widening-outer-product-operations" class="nav-link" data-scroll-target="#fused-widening-outer-product-operations"><span class="header-section-number">85.6.5</span> Fused Widening Outer Product Operations</a></li>
+  <li><a href="#llvm-intrinsic-wrapper-operations" id="toc-llvm-intrinsic-wrapper-operations" class="nav-link" data-scroll-target="#llvm-intrinsic-wrapper-operations"><span class="header-section-number">85.6.6</span> LLVM Intrinsic Wrapper Operations</a></li>
+  </ul></li>
+  <li><a href="#transformations" id="toc-transformations" class="nav-link" data-scroll-target="#transformations"><span class="header-section-number">85.7</span> Transformations</a>
+  <ul class="collapse">
+  <li><a href="#enable-arm-streaming" id="toc-enable-arm-streaming" class="nav-link" data-scroll-target="#enable-arm-streaming"><span class="header-section-number">85.7.1</span> <code>enable-arm-streaming</code></a></li>
+  <li><a href="#arm-sme-outer-product-fusion" id="toc-arm-sme-outer-product-fusion" class="nav-link" data-scroll-target="#arm-sme-outer-product-fusion"><span class="header-section-number">85.7.2</span> <code>arm-sme-outer-product-fusion</code></a></li>
+  <li><a href="#arm-sme-vector-legalization" id="toc-arm-sme-vector-legalization" class="nav-link" data-scroll-target="#arm-sme-vector-legalization"><span class="header-section-number">85.7.3</span> <code>arm-sme-vector-legalization</code></a></li>
+  <li><a href="#tile-allocation" id="toc-tile-allocation" class="nav-link" data-scroll-target="#tile-allocation"><span class="header-section-number">85.7.4</span> Tile Allocation</a></li>
+  <li><a href="#canonicalization" id="toc-canonicalization" class="nav-link" data-scroll-target="#canonicalization"><span class="header-section-number">85.7.5</span> Canonicalization</a></li>
+  </ul></li>
+  <li><a href="#conversions-lowering-paths" id="toc-conversions-lowering-paths" class="nav-link" data-scroll-target="#conversions-lowering-paths"><span class="header-section-number">85.8</span> Conversions / Lowering Paths</a>
+  <ul class="collapse">
+  <li><a href="#convert-arith-to-arm-sme" id="toc-convert-arith-to-arm-sme" class="nav-link" data-scroll-target="#convert-arith-to-arm-sme"><span class="header-section-number">85.8.1</span> <code>convert-arith-to-arm-sme</code></a></li>
+  <li><a href="#convert-vector-to-arm-sme" id="toc-convert-vector-to-arm-sme" class="nav-link" data-scroll-target="#convert-vector-to-arm-sme"><span class="header-section-number">85.8.2</span> <code>convert-vector-to-arm-sme</code></a></li>
+  <li><a href="#convert-arm-sme-to-scf" id="toc-convert-arm-sme-to-scf" class="nav-link" data-scroll-target="#convert-arm-sme-to-scf"><span class="header-section-number">85.8.3</span> <code>convert-arm-sme-to-scf</code></a></li>
+  <li><a href="#convert-arm-sme-to-llvm" id="toc-convert-arm-sme-to-llvm" class="nav-link" data-scroll-target="#convert-arm-sme-to-llvm"><span class="header-section-number">85.8.4</span> <code>convert-arm-sme-to-llvm</code></a></li>
+  <li><a href="#common-pipeline-shape" id="toc-common-pipeline-shape" class="nav-link" data-scroll-target="#common-pipeline-shape"><span class="header-section-number">85.8.5</span> Common Pipeline Shape</a></li>
+  </ul></li>
+  <li><a href="#example-ir" id="toc-example-ir" class="nav-link" data-scroll-target="#example-ir"><span class="header-section-number">85.9</span> Example IR</a>
+  <ul class="collapse">
+  <li><a href="#zero-a-tile" id="toc-zero-a-tile" class="nav-link" data-scroll-target="#zero-a-tile"><span class="header-section-number">85.9.1</span> Zero A Tile</a></li>
+  <li><a href="#load-and-store-a-tile" id="toc-load-and-store-a-tile" class="nav-link" data-scroll-target="#load-and-store-a-tile"><span class="header-section-number">85.9.2</span> Load And Store A Tile</a></li>
+  <li><a href="#compute-an-outer-product" id="toc-compute-an-outer-product" class="nav-link" data-scroll-target="#compute-an-outer-product"><span class="header-section-number">85.9.3</span> Compute An Outer Product</a></li>
+  <li><a href="#use-a-fused-widening-outer-product" id="toc-use-a-fused-widening-outer-product" class="nav-link" data-scroll-target="#use-a-fused-widening-outer-product"><span class="header-section-number">85.9.4</span> Use A Fused Widening Outer Product</a></li>
+  <li><a href="#query-streaming-vector-length" id="toc-query-streaming-vector-length" class="nav-link" data-scroll-target="#query-streaming-vector-length"><span class="header-section-number">85.9.5</span> Query Streaming Vector Length</a></li>
+  </ul></li>
+  <li><a href="#mental-model" id="toc-mental-model" class="nav-link" data-scroll-target="#mental-model"><span class="header-section-number">85.10</span> Mental Model</a></li>
+  <li><a href="#gotchas" id="toc-gotchas" class="nav-link" data-scroll-target="#gotchas"><span class="header-section-number">85.11</span> Gotchas</a></li>
+  <li><a href="#source-map" id="toc-source-map" class="nav-link" data-scroll-target="#source-map"><span class="header-section-number">85.12</span> Source Map</a></li>
+  </ul>
+</nav>
+    </div>
+<!-- main -->
+<main class="content" id="quarto-document-content">
+
+
+<header id="title-block-header" class="quarto-title-block default"><nav class="quarto-page-breadcrumbs quarto-title-breadcrumbs d-none d-lg-block" aria-label="breadcrumb"><ol class="breadcrumb"><li class="breadcrumb-item"><a href="../chapters/x86.html">CPU and Architecture-Specific Dialects</a></li><li class="breadcrumb-item"><a href="../chapters/arm_sme.html"><span class="chapter-number">85</span>&nbsp; <span class="chapter-title"><code>arm_sme</code> Dialect</span></a></li></ol></nav>
+<div class="quarto-title">
+<h1 class="title"><span class="chapter-number">85</span>&nbsp; <span class="chapter-title"><code>arm_sme</code> Dialect</span></h1>
+</div>
+
+
+
+<div class="quarto-title-meta">
+
+    
+  
+    
+  </div>
+  
+
+
+</header>
+
+
+<section id="beginner-summary" class="level2" data-number="85.1">
+<h2 data-number="85.1" class="anchored" data-anchor-id="beginner-summary"><span class="header-section-number">85.1</span> Beginner Summary</h2>
+<p><code>arm_sme</code> is an Arm CPU target dialect for the Arm Scalable Matrix Extension and its ZA matrix storage.</p>
+<p>The dialect is used when a compiler wants to represent operations that fit the Arm SME programming model: scalable vectors, scalable matrix tiles, tile slices, and matrix outer-product instructions. It is more target-specific than <code>linalg</code> or <code>vector</code>, but more structured than raw LLVM IR intrinsics.</p>
+<p>You normally do not start a program in <code>arm_sme</code>. A typical path starts with portable IR such as <code>linalg</code>, <code>vector</code>, <code>memref</code>, <code>scf</code>, and <code>arith</code>, then lowers matching vector operations to <code>arm_sme</code> once the compiler knows it is targeting an Arm CPU with SME support.</p>
+<p>The important idea is simple: <code>arm_sme</code> is the bridge from portable matrix and vector IR to Arm SME hardware tiles and AArch64 SME intrinsics.</p>
+</section>
+<section id="why-this-dialect-exists" class="level2" data-number="85.2">
+<h2 data-number="85.2" class="anchored" data-anchor-id="why-this-dialect-exists"><span class="header-section-number">85.2</span> Why This Dialect Exists</h2>
+<p>Generic MLIR dialects intentionally avoid committing to one hardware target. That is useful for optimization, but Arm SME has concepts that generic IR cannot name precisely:</p>
+<ul>
+<li>ZA, the architectural matrix tile storage used by SME.</li>
+<li>Streaming SVE mode, controlled by the processor state bit <code>PSTATE.SM</code>.</li>
+<li>Scalable 2-D tile values such as <code>vector&lt;[4]x[4]xf32&gt;</code>.</li>
+<li>Horizontal and vertical tile slices.</li>
+<li>Matrix outer-product instructions such as MOPA and MOPS.</li>
+<li>Tile allocation, where virtual tile SSA values are assigned hardware tile IDs before lowering to intrinsics.</li>
+</ul>
+<p>The <code>arm_sme</code> dialect makes those concepts explicit. That lets MLIR optimize and verify SME-shaped code before the final conversion to LLVM-compatible intrinsic operations.</p>
+</section>
+<section id="when-it-matters" class="level2" data-number="85.3">
+<h2 data-number="85.3" class="anchored" data-anchor-id="when-it-matters"><span class="header-section-number">85.3</span> When It Matters</h2>
+<p><code>arm_sme</code> matters when a compiler is lowering matrix or vector code for Arm SME-capable AArch64 targets.</p>
+<p>You are likely to see it when:</p>
+<ul>
+<li>lowering <code>linalg.matmul</code> or <code>vector.outerproduct</code> toward Arm SME outer product instructions;</li>
+<li>converting <code>vector.transfer_read</code>, <code>vector.transfer_write</code>, <code>vector.load</code>, or <code>vector.store</code> on SME-sized scalable tiles;</li>
+<li>legalizing scalable vectors that are larger than one SME tile;</li>
+<li>lowering full tile loads and stores into loops over tile slices;</li>
+<li>attaching function attributes that describe streaming mode and ZA usage;</li>
+<li>translating to LLVM IR that contains AArch64 SME intrinsics.</li>
+</ul>
+<p>It is not a general matrix dialect. Use <code>linalg</code> for target-independent matrix algorithms and <code>vector</code> for target-independent vectorization. Use <code>arm_sme</code> when you have crossed into the Arm SME lowering path.</p>
+</section>
+<section id="when-to-use-it" class="level2" data-number="85.4">
+<h2 data-number="85.4" class="anchored" data-anchor-id="when-to-use-it"><span class="header-section-number">85.4</span> When To Use It</h2>
+<p>Use <code>arm_sme</code> when all of these are true:</p>
+<ul>
+<li>the target is AArch64 with the required SME feature set;</li>
+<li>the computation maps naturally to SME tiles, tile slices, or outer products;</li>
+<li>the IR is late enough in the pipeline for target-specific choices;</li>
+<li>you want the final lowering to use Arm SME LLVM intrinsic operations.</li>
+</ul>
+<p>Avoid using it as an early frontend dialect. Early IR should usually preserve portable structure in <code>linalg</code>, <code>tensor</code>, <code>memref</code>, <code>scf</code>, <code>arith</code>, and <code>vector</code> so generic transformations still apply.</p>
+</section>
+<section id="core-concepts" class="level2" data-number="85.5">
+<h2 data-number="85.5" class="anchored" data-anchor-id="core-concepts"><span class="header-section-number">85.5</span> Core Concepts</h2>
+<section id="sme-is-about-scalable-matrix-tiles" class="level3" data-number="85.5.1">
+<h3 data-number="85.5.1" class="anchored" data-anchor-id="sme-is-about-scalable-matrix-tiles"><span class="header-section-number">85.5.1</span> SME Is About Scalable Matrix Tiles</h3>
+<p>Arm SME extends the Arm scalable-vector model with matrix-oriented storage and instructions. The key storage is ZA, which can be viewed as a collection of hardware tiles. In MLIR, <code>arm_sme</code> models these tiles with 2-D scalable vector types:</p>
+<pre class="mlir"><code>vector&lt;[16]x[16]xi8&gt;
+vector&lt;[8]x[8]xi16&gt;
+vector&lt;[4]x[4]xi32&gt;
+vector&lt;[2]x[2]xi64&gt;
+vector&lt;[1]x[1]xi128&gt;
+vector&lt;[8]x[8]xf16&gt;
+vector&lt;[8]x[8]xbf16&gt;
+vector&lt;[4]x[4]xf32&gt;
+vector&lt;[2]x[2]xf64&gt;</code></pre>
+<p>The square brackets mean the dimensions are scalable. The physical number of lanes depends on the runtime vector length, not a fixed compile-time width.</p>
+</section>
+<section id="sve-vectors-feed-sme-tiles" class="level3" data-number="85.5.2">
+<h3 data-number="85.5.2" class="anchored" data-anchor-id="sve-vectors-feed-sme-tiles"><span class="header-section-number">85.5.2</span> SVE Vectors Feed SME Tiles</h3>
+<p>Many <code>arm_sme</code> operations take 1-D scalable vectors:</p>
+<pre class="mlir"><code>vector&lt;[16]xi8&gt;
+vector&lt;[8]xi16&gt;
+vector&lt;[4]xi32&gt;
+vector&lt;[2]xi64&gt;
+vector&lt;[1]xi128&gt;
+vector&lt;[8]xf16&gt;
+vector&lt;[8]xbf16&gt;
+vector&lt;[4]xf32&gt;
+vector&lt;[2]xf64&gt;</code></pre>
+<p>Predicate operands use matching scalable <code>i1</code> vectors:</p>
+<pre class="mlir"><code>vector&lt;[16]xi1&gt;
+vector&lt;[8]xi1&gt;
+vector&lt;[4]xi1&gt;
+vector&lt;[2]xi1&gt;
+vector&lt;[1]xi1&gt;</code></pre>
+<p>This is why <code>arm_sme</code> sits near <code>vector</code> and <code>arm_sve</code> in lowering pipelines: SME tile operations are built out of scalable-vector rows, columns, masks, and outer products.</p>
+</section>
+<section id="virtual-tiles-and-tile-ids" class="level3" data-number="85.5.3">
+<h3 data-number="85.5.3" class="anchored" data-anchor-id="virtual-tiles-and-tile-ids"><span class="header-section-number">85.5.3</span> Virtual Tiles And Tile IDs</h3>
+<p>Most high-level <code>arm_sme</code> tile operations implement <code>ArmSMETileOpInterface</code>. They operate on virtual tile SSA values first. Later, tile allocation assigns a <code>tile_id</code> attribute that selects which ZA tile the operation uses.</p>
+<p>Tile ID availability depends on element width:</p>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 50%">
+<col style="width: 50%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Tile type</th>
+<th>Possible tile IDs</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>vector&lt;[16]x[16]xi8&gt;</code></td>
+<td><code>0</code></td>
+</tr>
+<tr class="even">
+<td><code>vector&lt;[8]x[8]xi16&gt;</code>, <code>vector&lt;[8]x[8]xf16&gt;</code>, <code>vector&lt;[8]x[8]xbf16&gt;</code></td>
+<td><code>0</code>, <code>1</code></td>
+</tr>
+<tr class="odd">
+<td><code>vector&lt;[4]x[4]xi32&gt;</code>, <code>vector&lt;[4]x[4]xf32&gt;</code></td>
+<td><code>0</code> through <code>3</code></td>
+</tr>
+<tr class="even">
+<td><code>vector&lt;[2]x[2]xi64&gt;</code>, <code>vector&lt;[2]x[2]xf64&gt;</code></td>
+<td><code>0</code> through <code>7</code></td>
+</tr>
+<tr class="odd">
+<td><code>vector&lt;[1]x[1]xi128&gt;</code></td>
+<td><code>0</code> through <code>15</code></td>
+</tr>
+</tbody>
+</table>
+<p>The programmer usually does not write <code>tile_id</code> by hand. The <code>convert-arm-sme-to-llvm</code> pass runs tile allocation before lowering tile ops to intrinsic ops.</p>
+</section>
+<section id="tile-slices" class="level3" data-number="85.5.4">
+<h3 data-number="85.5.4" class="anchored" data-anchor-id="tile-slices"><span class="header-section-number">85.5.4</span> Tile Slices</h3>
+<p>SME tiles can be accessed one scalable vector slice at a time. A slice can be horizontal or vertical:</p>
+<pre class="mlir"><code>layout&lt;horizontal&gt;
+layout&lt;vertical&gt;</code></pre>
+<p>The default is horizontal. Full tile loads and stores can be lowered into loops over slice loads and stores.</p>
+</section>
+<section id="outer-products" class="level3" data-number="85.5.5">
+<h3 data-number="85.5.5" class="anchored" data-anchor-id="outer-products"><span class="header-section-number">85.5.5</span> Outer Products</h3>
+<p>The central compute operation is an outer product. <code>arm_sme.outerproduct</code> is the generic form. It consumes two 1-D scalable vectors and produces a 2-D SME tile. It can optionally accumulate into an existing tile and optionally use operand masks.</p>
+<p>SME also has fused widening outer-product instructions. The dialect represents them with operations such as <code>arm_sme.fmopa_2way</code>, <code>arm_sme.smopa_4way</code>, and <code>arm_sme.usmops_4way</code>.</p>
+<p>In the names:</p>
+<ul>
+<li><code>mopa</code> means outer product and accumulate.</li>
+<li><code>mops</code> means outer product and subtract.</li>
+<li><code>f</code> means floating point.</li>
+<li><code>s</code> means signed integer.</li>
+<li><code>u</code> means unsigned integer.</li>
+<li><code>sum</code> means signed by unsigned.</li>
+<li><code>usm</code> means unsigned by signed.</li>
+<li><code>2way</code> and <code>4way</code> describe how many widened outer products are fused.</li>
+</ul>
+</section>
+<section id="streaming-mode-and-za-mode" class="level3" data-number="85.5.6">
+<h3 data-number="85.5.6" class="anchored" data-anchor-id="streaming-mode-and-za-mode"><span class="header-section-number">85.5.6</span> Streaming Mode And ZA Mode</h3>
+<p>SME code may require Arm streaming SVE mode. The <code>enable-arm-streaming</code> pass annotates <code>func.func</code> operations with attributes that describe how streaming mode and ZA storage are managed.</p>
+<p>The streaming mode choices are:</p>
+<ul>
+<li><code>disabled</code></li>
+<li><code>streaming</code></li>
+<li><code>streaming-locally</code></li>
+<li><code>streaming-compatible</code></li>
+</ul>
+<p>The ZA mode choices are:</p>
+<ul>
+<li><code>disabled</code></li>
+<li><code>new-za</code></li>
+<li><code>in-za</code></li>
+<li><code>out-za</code></li>
+<li><code>inout-za</code></li>
+<li><code>preserves-za</code></li>
+</ul>
+<p>These are ABI-level choices. They affect how callers and callees agree about <code>PSTATE.SM</code> and ZA state, so they should be introduced deliberately and late in the target lowering path.</p>
+</section>
+</section>
+<section id="operations" class="level2" data-number="85.6">
+<h2 data-number="85.6" class="anchored" data-anchor-id="operations"><span class="header-section-number">85.6</span> Operations</h2>
+<p>The <code>arm_sme</code> dialect defines 25 regular operations and 43 intrinsic wrapper operations.</p>
+<section id="tile-state-operations" class="level3" data-number="85.6.1">
+<h3 data-number="85.6.1" class="anchored" data-anchor-id="tile-state-operations"><span class="header-section-number">85.6.1</span> Tile State Operations</h3>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 50%">
+<col style="width: 50%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Operation</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>arm_sme.get_tile</code></td>
+<td>Creates a virtual tile with undefined contents.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.zero</code></td>
+<td>Creates a zero-initialized virtual tile.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.copy_tile</code></td>
+<td>Copies a virtual tile SSA value, mainly to normalize IR before tile allocation.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.streaming_vl</code></td>
+<td>Returns the streaming vector length as an <code>index</code> for a selected element size.</td>
+</tr>
+</tbody>
+</table>
+<p><code>arm_sme.get_tile</code> is useful when an operation needs an existing tile value but the contents are not meaningful yet.</p>
+<pre class="mlir"><code>%tile = arm_sme.get_tile : vector&lt;[4]x[4]xf32&gt;</code></pre>
+<p><code>arm_sme.zero</code> creates a tile whose contents are known to be zero.</p>
+<pre class="mlir"><code>%tile = arm_sme.zero : vector&lt;[4]x[4]xf32&gt;</code></pre>
+<p><code>arm_sme.copy_tile</code> preserves tile dataflow while giving tile allocation a separate SSA value to reason about.</p>
+<pre class="mlir"><code>%copy = arm_sme.copy_tile %tile : vector&lt;[4]x[4]xf32&gt;</code></pre>
+<p><code>arm_sme.streaming_vl</code> queries the streaming vector length for an element size.</p>
+<pre class="mlir"><code>%svl = arm_sme.streaming_vl &lt;word&gt;</code></pre>
+<p>The element-size attribute is one of <code>byte</code>, <code>half</code>, <code>word</code>, or <code>double</code>.</p>
+</section>
+<section id="full-tile-memory-operations" class="level3" data-number="85.6.2">
+<h3 data-number="85.6.2" class="anchored" data-anchor-id="full-tile-memory-operations"><span class="header-section-number">85.6.2</span> Full Tile Memory Operations</h3>
+<table class="caption-top table">
+<thead>
+<tr class="header">
+<th>Operation</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>arm_sme.tile_load</code></td>
+<td>Loads a full 2-D SME tile from a 2-D memref.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.tile_store</code></td>
+<td>Stores a full 2-D SME tile to a 2-D memref.</td>
+</tr>
+</tbody>
+</table>
+<p>These are structured operations. They describe a full tile transfer, but they can be lowered to loops over tile slices by <code>convert-arm-sme-to-scf</code>.</p>
+<pre class="mlir"><code>%tile = arm_sme.tile_load %src[%i, %j]
+  : memref&lt;?x?xf32&gt;, vector&lt;[4]x[4]xf32&gt;
+
+arm_sme.tile_store %tile, %dst[%i, %j]
+  : memref&lt;?x?xf32&gt;, vector&lt;[4]x[4]xf32&gt;</code></pre>
+<p>Both operations accept an optional <code>layout&lt;horizontal&gt;</code> or <code>layout&lt;vertical&gt;</code>. <code>arm_sme.tile_load</code> can also take padding and a mask together. <code>arm_sme.tile_store</code> can take a mask.</p>
+</section>
+<section id="tile-slice-operations" class="level3" data-number="85.6.3">
+<h3 data-number="85.6.3" class="anchored" data-anchor-id="tile-slice-operations"><span class="header-section-number">85.6.3</span> Tile Slice Operations</h3>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 50%">
+<col style="width: 50%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Operation</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>arm_sme.load_tile_slice</code></td>
+<td>Loads one scalable vector slice from memory into a tile.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.store_tile_slice</code></td>
+<td>Stores one scalable vector slice from a tile to memory.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.insert_tile_slice</code></td>
+<td>Inserts a 1-D scalable vector into a tile slice.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.extract_tile_slice</code></td>
+<td>Extracts a 1-D scalable vector from a tile slice.</td>
+</tr>
+</tbody>
+</table>
+<p>Tile-slice ops are the lower-level form of tile memory and tile manipulation. They make the slice index, predicate, and layout explicit.</p>
+<pre class="mlir"><code>%updated = arm_sme.insert_tile_slice %row, %tile[%k]
+  : vector&lt;[4]xf32&gt; into vector&lt;[4]x[4]xf32&gt;
+
+%row2 = arm_sme.extract_tile_slice %updated[%k]
+  : vector&lt;[4]xf32&gt; from vector&lt;[4]x[4]xf32&gt;</code></pre>
+<p>Slice load and store operations use an explicit scalable predicate:</p>
+<pre class="mlir"><code>%next = arm_sme.load_tile_slice %src[%i, %j], %mask, %tile, %k
+  : memref&lt;?x?xf32&gt;, vector&lt;[4]xi1&gt;, vector&lt;[4]x[4]xf32&gt;
+
+arm_sme.store_tile_slice %next, %k, %mask, %dst[%i, %j]
+  : memref&lt;?x?xf32&gt;, vector&lt;[4]xi1&gt;, vector&lt;[4]x[4]xf32&gt;</code></pre>
+</section>
+<section id="generic-outer-product" class="level3" data-number="85.6.4">
+<h3 data-number="85.6.4" class="anchored" data-anchor-id="generic-outer-product"><span class="header-section-number">85.6.4</span> Generic Outer Product</h3>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 50%">
+<col style="width: 50%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Operation</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>arm_sme.outerproduct</code></td>
+<td>Computes an SME-sized outer product, optionally with masks, an accumulator, and add/sub behavior.</td>
+</tr>
+</tbody>
+</table>
+<p>The generic outer product is close to <code>vector.outerproduct</code>, but its masking is on the operands. That matches how SME instructions use predicates.</p>
+<pre class="mlir"><code>%tile = arm_sme.outerproduct %lhs, %rhs
+  : vector&lt;[4]xf32&gt;, vector&lt;[4]xf32&gt;</code></pre>
+<p>An existing accumulator tile can be provided:</p>
+<pre class="mlir"><code>%tile2 = arm_sme.outerproduct %lhs, %rhs acc(%tile)
+  : vector&lt;[4]xf32&gt;, vector&lt;[4]xf32&gt;</code></pre>
+<p>The optional combining kind is <code>kind&lt;add&gt;</code> or <code>kind&lt;sub&gt;</code>. Add corresponds to MOPA-style accumulation. Sub corresponds to MOPS-style subtraction.</p>
+</section>
+<section id="fused-widening-outer-product-operations" class="level3" data-number="85.6.5">
+<h3 data-number="85.6.5" class="anchored" data-anchor-id="fused-widening-outer-product-operations"><span class="header-section-number">85.6.5</span> Fused Widening Outer Product Operations</h3>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 25%">
+<col style="width: 25%">
+<col style="width: 25%">
+<col style="width: 25%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Operation</th>
+<th>Input</th>
+<th>Result</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>arm_sme.fmopa_2way</code></td>
+<td><code>vector&lt;[8]xf16&gt;</code> or <code>vector&lt;[8]xbf16&gt;</code></td>
+<td><code>vector&lt;[4]x[4]xf32&gt;</code></td>
+<td>Floating-point sum of two widened outer products and accumulate.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.fmops_2way</code></td>
+<td><code>vector&lt;[8]xf16&gt;</code> or <code>vector&lt;[8]xbf16&gt;</code></td>
+<td><code>vector&lt;[4]x[4]xf32&gt;</code></td>
+<td>Floating-point sum of two widened outer products and subtract.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.smopa_2way</code></td>
+<td><code>vector&lt;[8]xi16&gt;</code></td>
+<td><code>vector&lt;[4]x[4]xi32&gt;</code></td>
+<td>Signed integer sum of two widened outer products and accumulate.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.smops_2way</code></td>
+<td><code>vector&lt;[8]xi16&gt;</code></td>
+<td><code>vector&lt;[4]x[4]xi32&gt;</code></td>
+<td>Signed integer sum of two widened outer products and subtract.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.umopa_2way</code></td>
+<td><code>vector&lt;[8]xi16&gt;</code></td>
+<td><code>vector&lt;[4]x[4]xi32&gt;</code></td>
+<td>Unsigned integer sum of two widened outer products and accumulate.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.umops_2way</code></td>
+<td><code>vector&lt;[8]xi16&gt;</code></td>
+<td><code>vector&lt;[4]x[4]xi32&gt;</code></td>
+<td>Unsigned integer sum of two widened outer products and subtract.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.smopa_4way</code></td>
+<td><code>vector&lt;[16]xi8&gt;</code> or <code>vector&lt;[8]xi16&gt;</code></td>
+<td><code>vector&lt;[4]x[4]xi32&gt;</code> or <code>vector&lt;[2]x[2]xi64&gt;</code></td>
+<td>Signed integer sum of four widened outer products and accumulate.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.smops_4way</code></td>
+<td><code>vector&lt;[16]xi8&gt;</code> or <code>vector&lt;[8]xi16&gt;</code></td>
+<td><code>vector&lt;[4]x[4]xi32&gt;</code> or <code>vector&lt;[2]x[2]xi64&gt;</code></td>
+<td>Signed integer sum of four widened outer products and subtract.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.umopa_4way</code></td>
+<td><code>vector&lt;[16]xi8&gt;</code> or <code>vector&lt;[8]xi16&gt;</code></td>
+<td><code>vector&lt;[4]x[4]xi32&gt;</code> or <code>vector&lt;[2]x[2]xi64&gt;</code></td>
+<td>Unsigned integer sum of four widened outer products and accumulate.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.umops_4way</code></td>
+<td><code>vector&lt;[16]xi8&gt;</code> or <code>vector&lt;[8]xi16&gt;</code></td>
+<td><code>vector&lt;[4]x[4]xi32&gt;</code> or <code>vector&lt;[2]x[2]xi64&gt;</code></td>
+<td>Unsigned integer sum of four widened outer products and subtract.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.sumopa_4way</code></td>
+<td><code>vector&lt;[16]xi8&gt;</code> or <code>vector&lt;[8]xi16&gt;</code></td>
+<td><code>vector&lt;[4]x[4]xi32&gt;</code> or <code>vector&lt;[2]x[2]xi64&gt;</code></td>
+<td>Signed-by-unsigned sum of four widened outer products and accumulate.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.sumops_4way</code></td>
+<td><code>vector&lt;[16]xi8&gt;</code> or <code>vector&lt;[8]xi16&gt;</code></td>
+<td><code>vector&lt;[4]x[4]xi32&gt;</code> or <code>vector&lt;[2]x[2]xi64&gt;</code></td>
+<td>Signed-by-unsigned sum of four widened outer products and subtract.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.usmopa_4way</code></td>
+<td><code>vector&lt;[16]xi8&gt;</code> or <code>vector&lt;[8]xi16&gt;</code></td>
+<td><code>vector&lt;[4]x[4]xi32&gt;</code> or <code>vector&lt;[2]x[2]xi64&gt;</code></td>
+<td>Unsigned-by-signed sum of four widened outer products and accumulate.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.usmops_4way</code></td>
+<td><code>vector&lt;[16]xi8&gt;</code> or <code>vector&lt;[8]xi16&gt;</code></td>
+<td><code>vector&lt;[4]x[4]xi32&gt;</code> or <code>vector&lt;[2]x[2]xi64&gt;</code></td>
+<td>Unsigned-by-signed sum of four widened outer products and subtract.</td>
+</tr>
+</tbody>
+</table>
+<p>These operations are usually produced by <code>arm-sme-outer-product-fusion</code>, not by frontends. They are close to hardware instructions and lower directly to SME intrinsic wrappers.</p>
+</section>
+<section id="llvm-intrinsic-wrapper-operations" class="level3" data-number="85.6.6">
+<h3 data-number="85.6.6" class="anchored" data-anchor-id="llvm-intrinsic-wrapper-operations"><span class="header-section-number">85.6.6</span> LLVM Intrinsic Wrapper Operations</h3>
+<p>The <code>arm_sme.intr.*</code> operations are low-level wrappers around AArch64 SME LLVM intrinsics. They are still MLIR operations, but they are already close to LLVM IR and backend instruction selection.</p>
+<p>Count and zero operations:</p>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 50%">
+<col style="width: 50%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Operation</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>arm_sme.intr.cntsd</code></td>
+<td>Counts streaming doubleword elements and is used to compute streaming vector length.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.zero</code></td>
+<td>Zeroes ZA tiles selected by an immediate tile mask.</td>
+</tr>
+</tbody>
+</table>
+<p>Memory load operations:</p>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 50%">
+<col style="width: 50%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Operation</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>arm_sme.intr.ld1b.horiz</code></td>
+<td>Load byte elements into a horizontal tile slice.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.ld1b.vert</code></td>
+<td>Load byte elements into a vertical tile slice.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.intr.ld1h.horiz</code></td>
+<td>Load halfword elements into a horizontal tile slice.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.ld1h.vert</code></td>
+<td>Load halfword elements into a vertical tile slice.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.intr.ld1w.horiz</code></td>
+<td>Load word elements into a horizontal tile slice.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.ld1w.vert</code></td>
+<td>Load word elements into a vertical tile slice.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.intr.ld1d.horiz</code></td>
+<td>Load doubleword elements into a horizontal tile slice.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.ld1d.vert</code></td>
+<td>Load doubleword elements into a vertical tile slice.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.intr.ld1q.horiz</code></td>
+<td>Load quadword elements into a horizontal tile slice.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.ld1q.vert</code></td>
+<td>Load quadword elements into a vertical tile slice.</td>
+</tr>
+</tbody>
+</table>
+<p>Memory store operations:</p>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 50%">
+<col style="width: 50%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Operation</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>arm_sme.intr.st1b.horiz</code></td>
+<td>Store byte elements from a horizontal tile slice.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.st1b.vert</code></td>
+<td>Store byte elements from a vertical tile slice.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.intr.st1h.horiz</code></td>
+<td>Store halfword elements from a horizontal tile slice.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.st1h.vert</code></td>
+<td>Store halfword elements from a vertical tile slice.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.intr.st1w.horiz</code></td>
+<td>Store word elements from a horizontal tile slice.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.st1w.vert</code></td>
+<td>Store word elements from a vertical tile slice.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.intr.st1d.horiz</code></td>
+<td>Store doubleword elements from a horizontal tile slice.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.st1d.vert</code></td>
+<td>Store doubleword elements from a vertical tile slice.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.intr.st1q.horiz</code></td>
+<td>Store quadword elements from a horizontal tile slice.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.st1q.vert</code></td>
+<td>Store quadword elements from a vertical tile slice.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.intr.str</code></td>
+<td>Store ZA-related data using the SME STR intrinsic form.</td>
+</tr>
+</tbody>
+</table>
+<p>Tile slice read/write operations:</p>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 50%">
+<col style="width: 50%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Operation</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>arm_sme.intr.read.horiz</code></td>
+<td>Read a horizontal tile slice into an SVE vector.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.read.vert</code></td>
+<td>Read a vertical tile slice into an SVE vector.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.intr.write.horiz</code></td>
+<td>Write an SVE vector into a horizontal tile slice.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.write.vert</code></td>
+<td>Write an SVE vector into a vertical tile slice.</td>
+</tr>
+</tbody>
+</table>
+<p>Outer-product intrinsic operations:</p>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 50%">
+<col style="width: 50%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Operation</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>arm_sme.intr.mopa</code></td>
+<td>Non-widening outer product and accumulate.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.mops</code></td>
+<td>Non-widening outer product and subtract.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.intr.mopa.wide</code></td>
+<td>Widening floating-point outer product and accumulate.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.mops.wide</code></td>
+<td>Widening floating-point outer product and subtract.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.intr.smopa.wide</code></td>
+<td>Widening signed integer outer product and accumulate.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.smops.wide</code></td>
+<td>Widening signed integer outer product and subtract.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.intr.umopa.wide</code></td>
+<td>Widening unsigned integer outer product and accumulate.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.umops.wide</code></td>
+<td>Widening unsigned integer outer product and subtract.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.intr.sumopa.wide</code></td>
+<td>Widening signed-by-unsigned outer product and accumulate.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.sumops.wide</code></td>
+<td>Widening signed-by-unsigned outer product and subtract.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.intr.usmopa.wide</code></td>
+<td>Widening unsigned-by-signed outer product and accumulate.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.usmops.wide</code></td>
+<td>Widening unsigned-by-signed outer product and subtract.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.intr.smopa.za32</code></td>
+<td>Signed 2-way outer product using a ZA32 tile.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.smops.za32</code></td>
+<td>Signed 2-way outer product/subtract using a ZA32 tile.</td>
+</tr>
+<tr class="odd">
+<td><code>arm_sme.intr.umopa.za32</code></td>
+<td>Unsigned 2-way outer product using a ZA32 tile.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.intr.umops.za32</code></td>
+<td>Unsigned 2-way outer product/subtract using a ZA32 tile.</td>
+</tr>
+</tbody>
+</table>
+<p>Most users should read intrinsic ops as “the target-specific form after lowering.” They are important for backend correctness, but not the best teaching entry point for SME programming in MLIR.</p>
+</section>
+</section>
+<section id="transformations" class="level2" data-number="85.7">
+<h2 data-number="85.7" class="anchored" data-anchor-id="transformations"><span class="header-section-number">85.7</span> Transformations</h2>
+<section id="enable-arm-streaming" class="level3" data-number="85.7.1">
+<h3 data-number="85.7.1" class="anchored" data-anchor-id="enable-arm-streaming"><span class="header-section-number">85.7.1</span> <code>enable-arm-streaming</code></h3>
+<p><code>enable-arm-streaming</code> runs on <code>func.func</code>. It annotates functions with Arm streaming-mode and ZA-mode attributes.</p>
+<p>Important options:</p>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 50%">
+<col style="width: 50%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Option</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>streaming-mode=disabled</code></td>
+<td>Do not enable streaming mode.</td>
+</tr>
+<tr class="even">
+<td><code>streaming-mode=streaming</code></td>
+<td>Streaming mode is part of the function ABI; the caller manages <code>PSTATE.SM</code>.</td>
+</tr>
+<tr class="odd">
+<td><code>streaming-mode=streaming-locally</code></td>
+<td>The callee enters and exits streaming mode internally.</td>
+</tr>
+<tr class="even">
+<td><code>streaming-mode=streaming-compatible</code></td>
+<td>The function can be entered in either streaming or non-streaming mode.</td>
+</tr>
+<tr class="odd">
+<td><code>za-mode=disabled</code></td>
+<td>Do not enable ZA state.</td>
+</tr>
+<tr class="even">
+<td><code>za-mode=new-za</code></td>
+<td>The function creates ZA state on entry and destroys it on exit.</td>
+</tr>
+<tr class="odd">
+<td><code>za-mode=in-za</code></td>
+<td>ZA is an input to the function.</td>
+</tr>
+<tr class="even">
+<td><code>za-mode=out-za</code></td>
+<td>ZA is an output of the function.</td>
+</tr>
+<tr class="odd">
+<td><code>za-mode=inout-za</code></td>
+<td>ZA is both input and output.</td>
+</tr>
+<tr class="even">
+<td><code>za-mode=preserves-za</code></td>
+<td>The function returns with shared ZA unchanged.</td>
+</tr>
+<tr class="odd">
+<td><code>if-required-by-ops</code></td>
+<td>Apply the selected modes only when the function contains ArmSME tile-interface ops.</td>
+</tr>
+<tr class="even">
+<td><code>if-scalable-and-supported</code></td>
+<td>Apply the selected modes only for supported scalable-vector operations.</td>
+</tr>
+</tbody>
+</table>
+<p>This pass is about function boundaries and ABI behavior. It does not by itself turn a matrix multiply into SME instructions.</p>
+</section>
+<section id="arm-sme-outer-product-fusion" class="level3" data-number="85.7.2">
+<h3 data-number="85.7.2" class="anchored" data-anchor-id="arm-sme-outer-product-fusion"><span class="header-section-number">85.7.2</span> <code>arm-sme-outer-product-fusion</code></h3>
+<p><code>arm-sme-outer-product-fusion</code> runs on <code>func.func</code>. It finds chains of <code>arm_sme.outerproduct</code> operations connected through an accumulator and fuses them into 2-way or 4-way widening outer-product operations.</p>
+<p>For example, two <code>f16</code> outer products widened to <code>f32</code> can become one <code>arm_sme.fmopa_2way</code>. Four <code>i8</code> or <code>i16</code> outer products can become one of the 4-way integer operations.</p>
+<p>This pass matters because the fused operations are closer to the hardware instructions and have direct lowering support in <code>convert-arm-sme-to-llvm</code>.</p>
+</section>
+<section id="arm-sme-vector-legalization" class="level3" data-number="85.7.3">
+<h3 data-number="85.7.3" class="anchored" data-anchor-id="arm-sme-vector-legalization"><span class="header-section-number">85.7.3</span> <code>arm-sme-vector-legalization</code></h3>
+<p><code>arm-sme-vector-legalization</code> runs on <code>module</code>. It rewrites vector operations so they can be lowered to ArmSME. The main job is decomposing vector types that are larger than a single SME tile into multiple tile-sized operations.</p>
+<p>The current decomposition is limited to vector types that are exact multiples of SME tiles. That means both scalable dimensions must divide cleanly into the SME tile shape for the element type.</p>
+</section>
+<section id="tile-allocation" class="level3" data-number="85.7.4">
+<h3 data-number="85.7.4" class="anchored" data-anchor-id="tile-allocation"><span class="header-section-number">85.7.4</span> Tile Allocation</h3>
+<p>Tile allocation assigns concrete <code>tile_id</code> attributes to operations that implement <code>ArmSMETileOpInterface</code>.</p>
+<p>There is a <code>test-arm-sme-tile-allocation</code> pass for tests and debugging, but normal pipelines rely on <code>convert-arm-sme-to-llvm</code>, which runs tile allocation internally before converting tile operations to intrinsic operations.</p>
+<p>Tile allocation can introduce spills and fills when the virtual tile live ranges do not fit directly in available hardware tile IDs.</p>
+</section>
+<section id="canonicalization" class="level3" data-number="85.7.5">
+<h3 data-number="85.7.5" class="anchored" data-anchor-id="canonicalization"><span class="header-section-number">85.7.5</span> Canonicalization</h3>
+<p>Standard canonicalization patterns apply to some ArmSME operations. For example, tests cover simplifying redundant tile slice extraction and insertion patterns.</p>
+<p>Canonicalization is useful before tile allocation because it can shorten live ranges and remove unnecessary tile operations.</p>
+</section>
+</section>
+<section id="conversions-lowering-paths" class="level2" data-number="85.8">
+<h2 data-number="85.8" class="anchored" data-anchor-id="conversions-lowering-paths"><span class="header-section-number">85.8</span> Conversions / Lowering Paths</h2>
+<section id="convert-arith-to-arm-sme" class="level3" data-number="85.8.1">
+<h3 data-number="85.8.1" class="anchored" data-anchor-id="convert-arith-to-arm-sme"><span class="header-section-number">85.8.1</span> <code>convert-arith-to-arm-sme</code></h3>
+<p>This pass converts <code>arith.constant</code> operations that produce valid SME tile vectors.</p>
+<p>The important case is a zero dense constant:</p>
+<pre class="mlir"><code>%0 = arith.constant dense&lt;0.0&gt; : vector&lt;[4]x[4]xf32&gt;</code></pre>
+<p>It lowers to:</p>
+<pre class="mlir"><code>%0 = arm_sme.zero : vector&lt;[4]x[4]xf32&gt;</code></pre>
+<p>Nonzero dense tile constants are expanded by building tile slices, using <code>arm_sme.get_tile</code> and <code>arm_sme.insert_tile_slice</code>.</p>
+</section>
+<section id="convert-vector-to-arm-sme" class="level3" data-number="85.8.2">
+<h3 data-number="85.8.2" class="anchored" data-anchor-id="convert-vector-to-arm-sme"><span class="header-section-number">85.8.2</span> <code>convert-vector-to-arm-sme</code></h3>
+<p>This pass converts matching <code>vector</code> operations to <code>arm_sme</code>.</p>
+<p>Important patterns include:</p>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 50%">
+<col style="width: 50%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Vector operation pattern</th>
+<th>ArmSME result</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>2-D <code>vector.transfer_read</code> of a valid SME tile type</td>
+<td><code>arm_sme.tile_load</code></td>
+</tr>
+<tr class="even">
+<td>2-D <code>vector.transfer_write</code> of a valid SME tile type</td>
+<td><code>arm_sme.tile_store</code></td>
+</tr>
+<tr class="odd">
+<td><code>vector.load</code> of a valid SME tile type</td>
+<td><code>arm_sme.tile_load</code></td>
+</tr>
+<tr class="even">
+<td><code>vector.store</code> of a valid SME tile type</td>
+<td><code>arm_sme.tile_store</code></td>
+</tr>
+<tr class="odd">
+<td><code>vector.outerproduct</code> with an SME-sized result</td>
+<td><code>arm_sme.outerproduct</code></td>
+</tr>
+<tr class="even">
+<td><code>vector.broadcast</code> to an SME tile</td>
+<td>A loop that inserts slices into a tile.</td>
+</tr>
+<tr class="odd">
+<td><code>vector.transpose</code> of an SME tile</td>
+<td>Store/reload or folding into transfer-read layout when possible.</td>
+</tr>
+<tr class="even">
+<td><code>vector.extract</code> from an SME tile</td>
+<td><code>arm_sme.extract_tile_slice</code> plus scalar/vector extraction.</td>
+</tr>
+<tr class="odd">
+<td><code>vector.insert</code> into an SME tile</td>
+<td>Slice extraction/insertion and <code>arm_sme.insert_tile_slice</code>.</td>
+</tr>
+<tr class="even">
+<td><code>vector.print</code> of an SME tile</td>
+<td>A loop that extracts and prints tile slices.</td>
+</tr>
+</tbody>
+</table>
+<p>Not every vector operation lowers. The source must have a supported scalable tile shape, supported element type, and compatible indexing or masking form.</p>
+</section>
+<section id="convert-arm-sme-to-scf" class="level3" data-number="85.8.3">
+<h3 data-number="85.8.3" class="anchored" data-anchor-id="convert-arm-sme-to-scf"><span class="header-section-number">85.8.3</span> <code>convert-arm-sme-to-scf</code></h3>
+<p>This pass lowers structured full-tile memory operations to loops over tile slices.</p>
+<p>Typical rewrites:</p>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 50%">
+<col style="width: 50%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Input</th>
+<th>Lowered form</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>arm_sme.tile_load</code></td>
+<td><code>arm_sme.get_tile</code> or <code>arm_sme.zero</code>, an <code>scf.for</code> loop, and <code>arm_sme.load_tile_slice</code>.</td>
+</tr>
+<tr class="even">
+<td><code>arm_sme.tile_store</code></td>
+<td>An <code>scf.for</code> loop and <code>arm_sme.store_tile_slice</code>.</td>
+</tr>
+</tbody>
+</table>
+<p>This pass is useful because the final intrinsic lowering operates naturally on tile slices.</p>
+</section>
+<section id="convert-arm-sme-to-llvm" class="level3" data-number="85.8.4">
+<h3 data-number="85.8.4" class="anchored" data-anchor-id="convert-arm-sme-to-llvm"><span class="header-section-number">85.8.4</span> <code>convert-arm-sme-to-llvm</code></h3>
+<p>This pass lowers ArmSME tile operations to LLVM-compatible intrinsic wrapper operations.</p>
+<p>It performs tile allocation first. Then it lowers:</p>
+<ul>
+<li><code>arm_sme.zero</code> to <code>arm_sme.intr.zero</code>;</li>
+<li><code>arm_sme.load_tile_slice</code> to an <code>arm_sme.intr.ld1*</code> op;</li>
+<li><code>arm_sme.store_tile_slice</code> to an <code>arm_sme.intr.st1*</code> op;</li>
+<li><code>arm_sme.insert_tile_slice</code> to <code>arm_sme.intr.write.*</code>;</li>
+<li><code>arm_sme.extract_tile_slice</code> to <code>arm_sme.intr.read.*</code>;</li>
+<li><code>arm_sme.outerproduct</code> to <code>arm_sme.intr.mopa</code> for supported non-widening floating-point add cases;</li>
+<li>fused widening outer products to <code>arm_sme.intr.*mopa*</code> or <code>arm_sme.intr.*mops*</code> forms;</li>
+<li><code>arm_sme.streaming_vl</code> to <code>arm_sme.intr.cntsd</code>, index casts, and scaling.</li>
+</ul>
+<p>The pass also handles tile spills and fills when virtual tile allocation needs temporary memory. If an operation still has an SME tile type after conversion and is not one of the allowed pseudo operations, the pass reports an error.</p>
+</section>
+<section id="common-pipeline-shape" class="level3" data-number="85.8.5">
+<h3 data-number="85.8.5" class="anchored" data-anchor-id="common-pipeline-shape"><span class="header-section-number">85.8.5</span> Common Pipeline Shape</h3>
+<p>A simplified ArmSME lowering path looks like this:</p>
+<pre class="text"><code>linalg / vector / arith
+  -&gt; vectorization and vector cleanup
+  -&gt; arm-sme-vector-legalization
+  -&gt; convert-arith-to-arm-sme
+  -&gt; convert-vector-to-arm-sme
+  -&gt; arm-sme-outer-product-fusion
+  -&gt; convert-arm-sme-to-scf
+  -&gt; enable-arm-streaming
+  -&gt; convert-arm-sme-to-llvm
+  -&gt; LLVM lowering and translation</code></pre>
+<p>Real pipelines may interleave canonicalization, CSE, bufferization, and other target-specific steps. The important conceptual order is: keep IR portable early, introduce SME tile operations when the shapes match, lower structured tile operations to slice operations, then allocate tiles and emit intrinsics.</p>
+</section>
+</section>
+<section id="example-ir" class="level2" data-number="85.9">
+<h2 data-number="85.9" class="anchored" data-anchor-id="example-ir"><span class="header-section-number">85.9</span> Example IR</h2>
+<section id="zero-a-tile" class="level3" data-number="85.9.1">
+<h3 data-number="85.9.1" class="anchored" data-anchor-id="zero-a-tile"><span class="header-section-number">85.9.1</span> Zero A Tile</h3>
+<pre class="mlir"><code>module {
+  func.func @zero_tile() -&gt; vector&lt;[4]x[4]xf32&gt; {
+    %0 = arm_sme.zero : vector&lt;[4]x[4]xf32&gt;
+    return %0 : vector&lt;[4]x[4]xf32&gt;
+  }
+}</code></pre>
+<p>This creates a virtual <code>f32</code> tile with zero contents. Before LLVM conversion, it is still an SSA value. During <code>convert-arm-sme-to-llvm</code>, tile allocation chooses a ZA tile ID and the operation lowers to <code>arm_sme.intr.zero</code>.</p>
+</section>
+<section id="load-and-store-a-tile" class="level3" data-number="85.9.2">
+<h3 data-number="85.9.2" class="anchored" data-anchor-id="load-and-store-a-tile"><span class="header-section-number">85.9.2</span> Load And Store A Tile</h3>
+<pre class="mlir"><code>module {
+  func.func @tile_load_store(
+      %src: memref&lt;?x?xf32&gt;, %dst: memref&lt;?x?xf32&gt;,
+      %i: index, %j: index) {
+    %tile = arm_sme.tile_load %src[%i, %j]
+      : memref&lt;?x?xf32&gt;, vector&lt;[4]x[4]xf32&gt;
+
+    arm_sme.tile_store %tile, %dst[%i, %j]
+      : memref&lt;?x?xf32&gt;, vector&lt;[4]x[4]xf32&gt;
+
+    return
+  }
+}</code></pre>
+<p>This is the structured form of a full tile memory transfer. A later <code>convert-arm-sme-to-scf</code> pass can turn it into a loop over tile slices.</p>
+</section>
+<section id="compute-an-outer-product" class="level3" data-number="85.9.3">
+<h3 data-number="85.9.3" class="anchored" data-anchor-id="compute-an-outer-product"><span class="header-section-number">85.9.3</span> Compute An Outer Product</h3>
+<pre class="mlir"><code>module {
+  func.func @outer(
+      %lhs: vector&lt;[4]xf32&gt;,
+      %rhs: vector&lt;[4]xf32&gt;) -&gt; vector&lt;[4]x[4]xf32&gt; {
+    %tile = arm_sme.outerproduct %lhs, %rhs
+      : vector&lt;[4]xf32&gt;, vector&lt;[4]xf32&gt;
+    return %tile : vector&lt;[4]x[4]xf32&gt;
+  }
+}</code></pre>
+<p>This is the direct SME-shaped representation of an outer product. If an accumulator is supplied, the result represents an accumulated update to that tile.</p>
+</section>
+<section id="use-a-fused-widening-outer-product" class="level3" data-number="85.9.4">
+<h3 data-number="85.9.4" class="anchored" data-anchor-id="use-a-fused-widening-outer-product"><span class="header-section-number">85.9.4</span> Use A Fused Widening Outer Product</h3>
+<pre class="mlir"><code>module {
+  func.func @fused_f16_outer(
+      %lhs: vector&lt;[8]xf16&gt;,
+      %rhs: vector&lt;[8]xf16&gt;) -&gt; vector&lt;[4]x[4]xf32&gt; {
+    %tile = arm_sme.fmopa_2way %lhs, %rhs
+      : vector&lt;[8]xf16&gt;, vector&lt;[8]xf16&gt; into vector&lt;[4]x[4]xf32&gt;
+    return %tile : vector&lt;[4]x[4]xf32&gt;
+  }
+}</code></pre>
+<p>This is already close to an SME widening outer-product instruction. It is the kind of operation <code>arm-sme-outer-product-fusion</code> tries to create from generic outer-product chains.</p>
+</section>
+<section id="query-streaming-vector-length" class="level3" data-number="85.9.5">
+<h3 data-number="85.9.5" class="anchored" data-anchor-id="query-streaming-vector-length"><span class="header-section-number">85.9.5</span> Query Streaming Vector Length</h3>
+<pre class="mlir"><code>module {
+  func.func @streaming_words() -&gt; index {
+    %svl = arm_sme.streaming_vl &lt;word&gt;
+    return %svl : index
+  }
+}</code></pre>
+<p>This returns the number of bytes, halfwords, words, or doublewords in the streaming vector length depending on the <code>TypeSize</code> attribute.</p>
+</section>
+</section>
+<section id="mental-model" class="level2" data-number="85.10">
+<h2 data-number="85.10" class="anchored" data-anchor-id="mental-model"><span class="header-section-number">85.10</span> Mental Model</h2>
+<p>Think of <code>arm_sme</code> as the point where vectorized matrix code becomes “real Arm SME code.”</p>
+<p>Before <code>arm_sme</code>, the compiler mostly describes mathematical structure: matrix multiplication, vector transfer, vector outer products, loops, and memory.</p>
+<p>Inside <code>arm_sme</code>, the compiler describes SME hardware structure: virtual ZA tiles, scalable tile slices, streaming vector length, predicates, and outer-product instructions.</p>
+<p>After <code>arm_sme</code>, the compiler describes LLVM-compatible intrinsic operations and eventually machine instructions.</p>
+<p>The dialect is therefore not just a bag of intrinsics. Its higher-level ops are there so MLIR can still reason about tile dataflow before final instruction selection.</p>
+</section>
+<section id="gotchas" class="level2" data-number="85.11">
+<h2 data-number="85.11" class="anchored" data-anchor-id="gotchas"><span class="header-section-number">85.11</span> Gotchas</h2>
+<ul>
+<li><code>arm_sme</code> is target-specific. Do not introduce it before generic transformations have had a chance to run.</li>
+<li>Tile vector types must be valid SME tile shapes. A random 2-D scalable vector is not automatically legal.</li>
+<li>Most tile ops need tile allocation before LLVM conversion. Missing <code>tile_id</code> attributes are expected before allocation and an error after allocation is required.</li>
+<li><code>arm_sme.tile_load</code> and <code>arm_sme.tile_store</code> are structured full-tile ops. The lower-level intrinsic path is slice-based.</li>
+<li><code>arm_sme.outerproduct</code> masks operands, not result elements. This differs from how many beginners first think about matrix masks.</li>
+<li>Direct LLVM conversion of generic <code>arm_sme.outerproduct</code> currently supports non-widening floating-point add cases. Integer and subtract forms usually need earlier rewriting or fusion into supported widening operations.</li>
+<li>The fused 2-way and 4-way operations encode packed input layouts. They are not just spelling variants of generic outer products.</li>
+<li>Streaming mode and ZA mode are ABI-level choices. Adding them changes the function contract.</li>
+<li>Intrinsic wrapper ops are not portable IR. They should appear late, close to LLVM conversion.</li>
+<li>Some lowering patterns only handle exact tile shapes, exact multiples of tile shapes, or specific indexing maps.</li>
+</ul>
+</section>
+<section id="source-map" class="level2" data-number="85.12">
+<h2 data-number="85.12" class="anchored" data-anchor-id="source-map"><span class="header-section-number">85.12</span> Source Map</h2>
+<p>Primary source files:</p>
+<ul>
+<li><code>mlir/include/mlir/Dialect/ArmSME/IR/ArmSME.td</code></li>
+<li><code>mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEOps.td</code></li>
+<li><code>mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEIntrinsicOps.td</code></li>
+<li><code>mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEOpInterfaces.h</code></li>
+<li><code>mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEEnums.h</code></li>
+<li><code>mlir/lib/Dialect/ArmSME/IR/ArmSME.cpp</code></li>
+<li><code>mlir/lib/Dialect/ArmSME/Utils/Utils.cpp</code></li>
+</ul>
+<p>Transform source files:</p>
+<ul>
+<li><code>mlir/include/mlir/Dialect/ArmSME/Transforms/Passes.td</code></li>
+<li><code>mlir/lib/Dialect/ArmSME/Transforms/EnableArmStreaming.cpp</code></li>
+<li><code>mlir/lib/Dialect/ArmSME/Transforms/OuterProductFusion.cpp</code></li>
+<li><code>mlir/lib/Dialect/ArmSME/Transforms/TileAllocation.cpp</code></li>
+<li><code>mlir/lib/Dialect/ArmSME/Transforms/VectorLegalization.cpp</code></li>
+</ul>
+<p>Conversion source files:</p>
+<ul>
+<li><code>mlir/lib/Conversion/ArithToArmSME/ArithToArmSME.cpp</code></li>
+<li><code>mlir/lib/Conversion/VectorToArmSME/VectorToArmSME.cpp</code></li>
+<li><code>mlir/lib/Conversion/ArmSMEToSCF/ArmSMEToSCF.cpp</code></li>
+<li><code>mlir/lib/Conversion/ArmSMEToLLVM/ArmSMEToLLVM.cpp</code></li>
+<li><code>mlir/include/mlir/Conversion/Passes.td</code></li>
+</ul>
+<p>Tests:</p>
+<ul>
+<li><code>mlir/test/Dialect/ArmSME</code></li>
+<li><code>mlir/test/Conversion/ArithToArmSME</code></li>
+<li><code>mlir/test/Conversion/VectorToArmSME</code></li>
+<li><code>mlir/test/Conversion/ArmSMEToSCF</code></li>
+<li><code>mlir/test/Conversion/ArmSMEToLLVM</code></li>
+<li><code>mlir/test/Integration/Dialect/Linalg/CPU/ArmSME</code></li>
+<li><code>mlir/test/Integration/Dialect/Vector/CPU/ArmSME</code></li>
+</ul>
+
+
+</section>
+
+</main> <!-- /main -->
+<script id="quarto-html-after-body" type="application/javascript">
+  window.document.addEventListener("DOMContentLoaded", function (event) {
+    // Ensure there is a toggle, if there isn't float one in the top right
+    if (window.document.querySelector('.quarto-color-scheme-toggle') === null) {
+      const a = window.document.createElement('a');
+      a.classList.add('top-right');
+      a.classList.add('quarto-color-scheme-toggle');
+      a.href = "";
+      a.onclick = function() { try { window.quartoToggleColorScheme(); } catch {} return false; };
+      const i = window.document.createElement("i");
+      i.classList.add('bi');
+      a.appendChild(i);
+      window.document.body.appendChild(a);
+    }
+    setColorSchemeToggle(hasAlternateSentinel())
+    const icon = "";
+    const anchorJS = new window.AnchorJS();
+    anchorJS.options = {
+      placement: 'right',
+      icon: icon
+    };
+    anchorJS.add('.anchored');
+    const isCodeAnnotation = (el) => {
+      for (const clz of el.classList) {
+        if (clz.startsWith('code-annotation-')) {                     
+          return true;
+        }
+      }
+      return false;
+    }
+    const onCopySuccess = function(e) {
+      // button target
+      const button = e.trigger;
+      // don't keep focus
+      button.blur();
+      // flash "checked"
+      button.classList.add('code-copy-button-checked');
+      var currentTitle = button.getAttribute("title");
+      button.setAttribute("title", "Copied!");
+      let tooltip;
+      if (window.bootstrap) {
+        button.setAttribute("data-bs-toggle", "tooltip");
+        button.setAttribute("data-bs-placement", "left");
+        button.setAttribute("data-bs-title", "Copied!");
+        tooltip = new bootstrap.Tooltip(button, 
+          { trigger: "manual", 
+            customClass: "code-copy-button-tooltip",
+            offset: [0, -8]});
+        tooltip.show();    
+      }
+      setTimeout(function() {
+        if (tooltip) {
+          tooltip.hide();
+          button.removeAttribute("data-bs-title");
+          button.removeAttribute("data-bs-toggle");
+          button.removeAttribute("data-bs-placement");
+        }
+        button.setAttribute("title", currentTitle);
+        button.classList.remove('code-copy-button-checked');
+      }, 1000);
+      // clear code selection
+      e.clearSelection();
+    }
+    const getTextToCopy = function(trigger) {
+      const outerScaffold = trigger.parentElement.cloneNode(true);
+      const codeEl = outerScaffold.querySelector('code');
+      for (const childEl of codeEl.children) {
+        if (isCodeAnnotation(childEl)) {
+          childEl.remove();
+        }
+      }
+      return codeEl.innerText;
+    }
+    const clipboard = new window.ClipboardJS('.code-copy-button:not([data-in-quarto-modal])', {
+      text: getTextToCopy
+    });
+    clipboard.on('success', onCopySuccess);
+    if (window.document.getElementById('quarto-embedded-source-code-modal')) {
+      const clipboardModal = new window.ClipboardJS('.code-copy-button[data-in-quarto-modal]', {
+        text: getTextToCopy,
+        container: window.document.getElementById('quarto-embedded-source-code-modal')
+      });
+      clipboardModal.on('success', onCopySuccess);
+    }
+      var localhostRegex = new RegExp(/^(?:http|https):\/\/localhost\:?[0-9]*\//);
+      var mailtoRegex = new RegExp(/^mailto:/);
+        var filterRegex = new RegExp('/' + window.location.host + '/');
+      var isInternal = (href) => {
+          return filterRegex.test(href) || localhostRegex.test(href) || mailtoRegex.test(href);
+      }
+      // Inspect non-navigation links and adorn them if external
+     var links = window.document.querySelectorAll('a[href]:not(.nav-link):not(.navbar-brand):not(.toc-action):not(.sidebar-link):not(.sidebar-item-toggle):not(.pagination-link):not(.no-external):not([aria-hidden]):not(.dropdown-item):not(.quarto-navigation-tool):not(.about-link)');
+      for (var i=0; i<links.length; i++) {
+        const link = links[i];
+        if (!isInternal(link.href)) {
+          // undo the damage that might have been done by quarto-nav.js in the case of
+          // links that we want to consider external
+          if (link.dataset.originalHref !== undefined) {
+            link.href = link.dataset.originalHref;
+          }
+            // target, if specified
+            link.setAttribute("target", "_blank");
+            if (link.getAttribute("rel") === null) {
+              link.setAttribute("rel", "noopener");
+            }
+        }
+      }
+    function tippyHover(el, contentFn, onTriggerFn, onUntriggerFn) {
+      const config = {
+        allowHTML: true,
+        maxWidth: 500,
+        delay: 100,
+        arrow: false,
+        appendTo: function(el) {
+            return el.parentElement;
+        },
+        interactive: true,
+        interactiveBorder: 10,
+        theme: 'quarto',
+        placement: 'bottom-start',
+      };
+      if (contentFn) {
+        config.content = contentFn;
+      }
+      if (onTriggerFn) {
+        config.onTrigger = onTriggerFn;
+      }
+      if (onUntriggerFn) {
+        config.onUntrigger = onUntriggerFn;
+      }
+      window.tippy(el, config); 
+    }
+    const noterefs = window.document.querySelectorAll('a[role="doc-noteref"]');
+    for (var i=0; i<noterefs.length; i++) {
+      const ref = noterefs[i];
+      tippyHover(ref, function() {
+        // use id or data attribute instead here
+        let href = ref.getAttribute('data-footnote-href') || ref.getAttribute('href');
+        try { href = new URL(href).hash; } catch {}
+        const id = href.replace(/^#\/?/, "");
+        const note = window.document.getElementById(id);
+        if (note) {
+          return note.innerHTML;
+        } else {
+          return "";
+        }
+      });
+    }
+    const xrefs = window.document.querySelectorAll('a.quarto-xref');
+    const processXRef = (id, note) => {
+      // Strip column container classes
+      const stripColumnClz = (el) => {
+        el.classList.remove("page-full", "page-columns");
+        if (el.children) {
+          for (const child of el.children) {
+            stripColumnClz(child);
+          }
+        }
+      }
+      stripColumnClz(note)
+      if (id === null || id.startsWith('sec-')) {
+        // Special case sections, only their first couple elements
+        const container = document.createElement("div");
+        if (note.children && note.children.length > 2) {
+          container.appendChild(note.children[0].cloneNode(true));
+          for (let i = 1; i < note.children.length; i++) {
+            const child = note.children[i];
+            if (child.tagName === "P" && child.innerText === "") {
+              continue;
+            } else {
+              container.appendChild(child.cloneNode(true));
+              break;
+            }
+          }
+          if (window.Quarto?.typesetMath) {
+            window.Quarto.typesetMath(container);
+          }
+          return container.innerHTML
+        } else {
+          if (window.Quarto?.typesetMath) {
+            window.Quarto.typesetMath(note);
+          }
+          return note.innerHTML;
+        }
+      } else {
+        // Remove any anchor links if they are present
+        const anchorLink = note.querySelector('a.anchorjs-link');
+        if (anchorLink) {
+          anchorLink.remove();
+        }
+        if (window.Quarto?.typesetMath) {
+          window.Quarto.typesetMath(note);
+        }
+        if (note.classList.contains("callout")) {
+          return note.outerHTML;
+        } else {
+          return note.innerHTML;
+        }
+      }
+    }
+    for (var i=0; i<xrefs.length; i++) {
+      const xref = xrefs[i];
+      tippyHover(xref, undefined, function(instance) {
+        instance.disable();
+        let url = xref.getAttribute('href');
+        let hash = undefined; 
+        if (url.startsWith('#')) {
+          hash = url;
+        } else {
+          try { hash = new URL(url).hash; } catch {}
+        }
+        if (hash) {
+          const id = hash.replace(/^#\/?/, "");
+          const note = window.document.getElementById(id);
+          if (note !== null) {
+            try {
+              const html = processXRef(id, note.cloneNode(true));
+              instance.setContent(html);
+            } finally {
+              instance.enable();
+              instance.show();
+            }
+          } else {
+            // See if we can fetch this
+            fetch(url.split('#')[0])
+            .then(res => res.text())
+            .then(html => {
+              const parser = new DOMParser();
+              const htmlDoc = parser.parseFromString(html, "text/html");
+              const note = htmlDoc.getElementById(id);
+              if (note !== null) {
+                const html = processXRef(id, note);
+                instance.setContent(html);
+              } 
+            }).finally(() => {
+              instance.enable();
+              instance.show();
+            });
+          }
+        } else {
+          // See if we can fetch a full url (with no hash to target)
+          // This is a special case and we should probably do some content thinning / targeting
+          fetch(url)
+          .then(res => res.text())
+          .then(html => {
+            const parser = new DOMParser();
+            const htmlDoc = parser.parseFromString(html, "text/html");
+            const note = htmlDoc.querySelector('main.content');
+            if (note !== null) {
+              // This should only happen for chapter cross references
+              // (since there is no id in the URL)
+              // remove the first header
+              if (note.children.length > 0 && note.children[0].tagName === "HEADER") {
+                note.children[0].remove();
+              }
+              const html = processXRef(null, note);
+              instance.setContent(html);
+            } 
+          }).finally(() => {
+            instance.enable();
+            instance.show();
+          });
+        }
+      }, function(instance) {
+      });
+    }
+        let selectedAnnoteEl;
+        const selectorForAnnotation = ( cell, annotation) => {
+          let cellAttr = 'data-code-cell="' + cell + '"';
+          let lineAttr = 'data-code-annotation="' +  annotation + '"';
+          const selector = 'span[' + cellAttr + '][' + lineAttr + ']';
+          return selector;
+        }
+        const selectCodeLines = (annoteEl) => {
+          const doc = window.document;
+          const targetCell = annoteEl.getAttribute("data-target-cell");
+          const targetAnnotation = annoteEl.getAttribute("data-target-annotation");
+          const annoteSpan = window.document.querySelector(selectorForAnnotation(targetCell, targetAnnotation));
+          const lines = annoteSpan.getAttribute("data-code-lines").split(",");
+          const lineIds = lines.map((line) => {
+            return targetCell + "-" + line;
+          })
+          let top = null;
+          let height = null;
+          let parent = null;
+          if (lineIds.length > 0) {
+              //compute the position of the single el (top and bottom and make a div)
+              const el = window.document.getElementById(lineIds[0]);
+              top = el.offsetTop;
+              height = el.offsetHeight;
+              parent = el.parentElement.parentElement;
+            if (lineIds.length > 1) {
+              const lastEl = window.document.getElementById(lineIds[lineIds.length - 1]);
+              const bottom = lastEl.offsetTop + lastEl.offsetHeight;
+              height = bottom - top;
+            }
+            if (top !== null && height !== null && parent !== null) {
+              // cook up a div (if necessary) and position it 
+              let div = window.document.getElementById("code-annotation-line-highlight");
+              if (div === null) {
+                div = window.document.createElement("div");
+                div.setAttribute("id", "code-annotation-line-highlight");
+                div.style.position = 'absolute';
+                parent.appendChild(div);
+              }
+              div.style.top = top - 2 + "px";
+              div.style.height = height + 4 + "px";
+              div.style.left = 0;
+              let gutterDiv = window.document.getElementById("code-annotation-line-highlight-gutter");
+              if (gutterDiv === null) {
+                gutterDiv = window.document.createElement("div");
+                gutterDiv.setAttribute("id", "code-annotation-line-highlight-gutter");
+                gutterDiv.style.position = 'absolute';
+                const codeCell = window.document.getElementById(targetCell);
+                const gutter = codeCell.querySelector('.code-annotation-gutter');
+                gutter.appendChild(gutterDiv);
+              }
+              gutterDiv.style.top = top - 2 + "px";
+              gutterDiv.style.height = height + 4 + "px";
+            }
+            selectedAnnoteEl = annoteEl;
+          }
+        };
+        const unselectCodeLines = () => {
+          const elementsIds = ["code-annotation-line-highlight", "code-annotation-line-highlight-gutter"];
+          elementsIds.forEach((elId) => {
+            const div = window.document.getElementById(elId);
+            if (div) {
+              div.remove();
+            }
+          });
+          selectedAnnoteEl = undefined;
+        };
+          // Handle positioning of the toggle
+      window.addEventListener(
+        "resize",
+        throttle(() => {
+          elRect = undefined;
+          if (selectedAnnoteEl) {
+            selectCodeLines(selectedAnnoteEl);
+          }
+        }, 10)
+      );
+      function throttle(fn, ms) {
+      let throttle = false;
+      let timer;
+        return (...args) => {
+          if(!throttle) { // first call gets through
+              fn.apply(this, args);
+              throttle = true;
+          } else { // all the others get throttled
+              if(timer) clearTimeout(timer); // cancel #2
+              timer = setTimeout(() => {
+                fn.apply(this, args);
+                timer = throttle = false;
+              }, ms);
+          }
+        };
+      }
+        // Attach click handler to the DT
+        const annoteDls = window.document.querySelectorAll('dt[data-target-cell]');
+        for (const annoteDlNode of annoteDls) {
+          annoteDlNode.addEventListener('click', (event) => {
+            const clickedEl = event.target;
+            if (clickedEl !== selectedAnnoteEl) {
+              unselectCodeLines();
+              const activeEl = window.document.querySelector('dt[data-target-cell].code-annotation-active');
+              if (activeEl) {
+                activeEl.classList.remove('code-annotation-active');
+              }
+              selectCodeLines(clickedEl);
+              clickedEl.classList.add('code-annotation-active');
+            } else {
+              // Unselect the line
+              unselectCodeLines();
+              clickedEl.classList.remove('code-annotation-active');
+            }
+          });
+        }
+    const findCites = (el) => {
+      const parentEl = el.parentElement;
+      if (parentEl) {
+        const cites = parentEl.dataset.cites;
+        if (cites) {
+          return {
+            el,
+            cites: cites.split(' ')
+          };
+        } else {
+          return findCites(el.parentElement)
+        }
+      } else {
+        return undefined;
+      }
+    };
+    var bibliorefs = window.document.querySelectorAll('a[role="doc-biblioref"]');
+    for (var i=0; i<bibliorefs.length; i++) {
+      const ref = bibliorefs[i];
+      const citeInfo = findCites(ref);
+      if (citeInfo) {
+        tippyHover(citeInfo.el, function() {
+          var popup = window.document.createElement('div');
+          citeInfo.cites.forEach(function(cite) {
+            var citeDiv = window.document.createElement('div');
+            citeDiv.classList.add('hanging-indent');
+            citeDiv.classList.add('csl-entry');
+            var biblioDiv = window.document.getElementById('ref-' + cite);
+            if (biblioDiv) {
+              citeDiv.innerHTML = biblioDiv.innerHTML;
+            }
+            popup.appendChild(citeDiv);
+          });
+          return popup.innerHTML;
+        });
+      }
+    }
+  });
+  </script>
+<nav class="page-navigation">
+  <div class="nav-page nav-page-previous">
+      <a href="../chapters/arm_sve.html" class="pagination-link" aria-label="`arm_sve` Dialect">
+        <i class="bi bi-arrow-left-short"></i> <span class="nav-page-text"><span class="chapter-number">84</span>&nbsp; <span class="chapter-title"><code>arm_sve</code> Dialect</span></span>
+      </a>          
+  </div>
+  <div class="nav-page nav-page-next">
+      <a href="../chapters/external-ecosystem.html" class="pagination-link" aria-label="The External MLIR Ecosystem">
+        <span class="nav-page-text"><span class="chapter-number">86</span>&nbsp; <span class="chapter-title">The External MLIR Ecosystem</span></span> <i class="bi bi-arrow-right-short"></i>
+      </a>
+  </div>
+</nav>
+</div> <!-- /content -->
+
+
+
+
+</body></html>

@@ -1,128 +1,52 @@
 # Dialect
 
-A dialect is an MLIR namespace and semantic package. It gives a compiler a
-vocabulary for one domain: arithmetic, functions, tensors, memory, loops, GPU
-execution, LLVM IR, hardware, runtime dispatch, model portability, or something
-project-specific.
+A dialect is a named extension of MLIR's vocabulary. It owns operations, types,
+attributes, parsing, verification, and a coherent abstraction such as structured
+linear algebra, GPU execution, hardware circuits, or target code.
 
-The intuitive model is: **a dialect is a small language inside MLIR**. It
-defines words, grammar, rules, and often transformations into other languages.
+## A Dialect Is A Semantic Contract
 
-## Supporting Concepts
+Prefixes such as arith, tensor, and scf are not cosmetic namespaces. They
+identify different semantic models and implementation owners. Dialects can
+coexist in one function because they share core operation/value/region
+infrastructure, not because their operations are interchangeable.
 
-```text
-Dialect
-├── Namespace
-├── Summary
-├── Description
-├── Operations
-├── Types
-├── Attributes
-├── Properties
-├── Dialect Interfaces
-├── Operation Interfaces
-├── Type Interfaces
-├── Attribute Interfaces
-├── Registration
-├── Dependent Dialects
-├── Extensions
-├── Parser Hooks
-├── Printer Hooks
-├── Bytecode Support
-├── Canonicalization And Folders
-├── Transformations
-├── Conversions
-└── Source Files
-```
+A dialect registers generated operation classes, custom types and attributes,
+interfaces, parsers, and optional hooks with an MLIRContext. Its operation
+definitions normally use ODS/TableGen to declare structural fields; dialect C++
+code supplies semantics that cannot be expressed declaratively.
 
-## Namespace
+## Registration Is A Tool Dependency
 
-The namespace is the prefix before an operation name. In `arith.addi`, the
-namespace is `arith`. In `scf.for`, the namespace is `scf`.
+Textual IR is understood only when the consuming tool has registered the
+dialect. A DialectRegistry is applied to an MLIRContext, while passes declare
+the dialects they construct or depend on. An unregistered-dialect error often
+means the tool lacks a linked registration, not that the IR spelling is wrong.
 
-The namespace matters because operation names only make sense inside their
-dialect. `gpu.launch`, `func.call`, and `llvm.call` are different operations
-with different semantics even if they look related.
+Generic passes can traverse all operations and query shared interfaces, but they
+must not assume identical behavior. A tensor extract reads a value-like tensor;
+a memref load reads mutable storage. Their printed shape may look similar, but
+aliasing and effects make their transformation rules different.
 
-## Operations, Types, Attributes, And Properties
+## Dialects Form A Pipeline Vocabulary
 
-A dialect may define operations, custom types, custom attributes, and
-operation properties. Some dialects define all of these. Some define only a few.
+A compiler often moves from source or model dialects through tensors and
+structured computation, then loops, memory, vectors, and control flow, then a
+target dialect. This is not a fixed ladder. The right lowering boundary is where
+the current vocabulary no longer carries information a later optimization needs,
+or where the next consumer requires a different representation.
 
-For example, `arith` mostly gives scalar arithmetic operations and related
-attributes. `builtin` defines many shared types and attributes. Some target
-dialects define operations that closely model hardware or runtime features.
+## Designing Extensions
 
-## Interfaces
-
-Dialect interfaces expose behavior at the dialect level. Operation interfaces
-expose behavior on operations. Type and attribute interfaces expose behavior on
-custom type or attribute objects.
-
-Interfaces let generic infrastructure ask questions like:
-
-- can this operation be inlined?
-- what memory effects does this operation have?
-- can this tensor operation be bufferized?
-- how should this dialect participate in conversion?
-
-This is how MLIR avoids turning every generic pass into a giant switch over
-every operation in every dialect.
-
-## Registration And Dependent Dialects
-
-A dialect must be registered with an MLIR context before the parser or compiler
-can create its operations. Passes that create operations from a dialect should
-declare that dialect as a dependency.
-
-Dependent dialects are dialects that must be available because this dialect's
-implementation uses them. For example, a conversion pass might start from one
-dialect and create operations from another.
-
-## Parser And Printer Hooks
-
-Dialects can define custom parsing and printing for their types and attributes.
-Operations also have their own parser and printer behavior. Together, these
-hooks make textual MLIR compact and readable.
-
-## Transformations And Conversions
-
-Many dialects are paired with transformations and conversions. A transformation
-might simplify operations inside the same dialect. A conversion might lower the
-dialect into another dialect.
-
-For example:
-
-```text
-linalg -> loops and vector operations
-scf -> cf or target structured control flow
-gpu -> nvvm, rocdl, spirv, or runtime-specific code
-```
-
-The dialect defines the vocabulary. The passes define how that vocabulary
-evolves through a pipeline.
-
-## Example
-
-```mlir
-func.func @add(%a: i32, %b: i32) -> i32 {
-  %sum = arith.addi %a, %b : i32
-  return %sum : i32
-}
-```
-
-This tiny example uses at least three dialects: `func` for function structure,
-`arith` for integer addition, and `builtin` for the surrounding module and
-common types.
-
-## Common Mistakes
-
-Do not treat a dialect as a compiler phase. A module can contain many dialects
-at once. Do not assume a dialect is high-level or low-level just because of its
-name. Dialects describe domains; pipelines decide how domains are ordered.
+Create a dialect when operations share a genuine semantic model, need common
+types or attributes, or require a clear conversion boundary. Specify effects,
+invariants, and intended lowering before adding patterns. A dialect that hides
+essential facts in opaque strings forces every pass to guess; one with precise
+verification and interfaces can participate safely in generic infrastructure.
 
 ## Related Concepts
 
-Dialects connect to [Operation](operation.md), [Type](type.md),
-[Attribute](attribute.md), [Interface](interface.md), [Pass](pass.md),
-[Dialect Conversion](dialect-conversion.md), and [Source Map](source-map.md).
+[Operation](operation.md), [Type](type.md), [Trait](trait.md), and
+[Interface](interface.md) cover dialect-owned behavior. [Dialect Conversion](dialect-conversion.md)
+explains movement between vocabularies.
+

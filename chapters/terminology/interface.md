@@ -1,99 +1,52 @@
 # Interface
 
-An interface is a reusable API implemented by operations, dialects, types, or
-attributes. Interfaces are one of the main mechanisms that let independent MLIR
-dialects work with generic compiler infrastructure.
+An interface is a typed API contract through which generic MLIR infrastructure
+can ask a dialect operation, type, or attribute about behavior without depending
+on its concrete class. Interfaces are the bridge between reusable compiler
+algorithms and dialect-specific semantics.
 
-The intuitive model is: **an interface is a contract that says "you can ask me
-these questions"**.
+## Why Interfaces Exist
 
-## Supporting Concepts
+A pass that wants to move pure operations must know their effects. It should not
+contain a growing list of arithmetic, tensor, GPU, and external-dialect
+operation names. Instead it queries a memory-effects or other semantic
+interface. Each dialect implements the query in the way that matches its own
+operations, while the pass remains reusable.
 
-```text
-Interface
-├── Operation Interface
-├── Dialect Interface
-├── Type Interface
-├── Attribute Interface
-├── Query Methods
-├── Default Methods
-├── External Models
-├── Promised Interfaces
-├── Generic Transform Support
-├── Analysis Support
-└── Conversion And Lowering Hooks
-```
+Interfaces differ from traits. A trait is a static fact or shared mixin attached
+to an operation definition. An interface exposes behavior through methods and
+may compute a result from the particular operation instance. Use a trait for a
+stable structural rule; use an interface when generic code needs an operation-
+specific answer.
 
-## Operation Interfaces
+## Important Interface Families
 
-Operation interfaces let passes ask operations about behavior. Examples include
-memory effects, inlining behavior, loop-like structure, region branch behavior,
-bufferization behavior, or shape inference.
+Operation interfaces cover call behavior, memory effects, regions, inlining,
+bufferization, symbol use, and more. Type interfaces let generic code reason
+about shaped or element types. Dialect interfaces let a dialect participate in
+framework-level behavior such as inlining or conversion materialization.
 
-An operation can implement an interface directly. Then generic code can work
-with it without knowing the concrete operation class.
+The exact interface is part of a transformation's proof. Querying a call
+interface may identify callable operations, but it does not prove a call has no
+effects. Querying memory effects may report unknown effects, which must be
+treated conservatively. A pass should request the interface that answers its
+actual question and handle absent implementations explicitly.
 
-## Dialect Interfaces
+## Implementing And Using Interfaces Safely
 
-Dialect interfaces expose behavior for an entire dialect. For example, a
-dialect might provide inlining policy, conversion hooks, or materialization
-logic.
+An interface implementation is semantic code. Returning an incomplete effects
+list can let a generic optimization delete or reorder observable behavior.
+Returning overly conservative answers may lose optimization opportunities but
+keeps the compiler correct. Start conservative and add precision with tests.
 
-Dialect interfaces are useful when behavior belongs to the dialect as a whole
-rather than one operation.
-
-## Type And Attribute Interfaces
-
-Types and attributes can also implement interfaces. A type interface might
-expose shape or layout information. An attribute interface might expose target
-configuration or stored-module behavior.
-
-This matters for dialects that put important semantics in types or attributes
-instead of operations.
-
-## Query Methods And Default Methods
-
-Interfaces define methods. Some methods must be implemented. Others can have
-defaults. A pass calls those methods through the interface, not through a
-concrete operation type.
-
-For example, a memory-effect interface may let a pass ask which resources an
-operation reads or writes.
-
-## External Models
-
-External models allow an interface implementation to be attached outside the
-operation's original definition. This is powerful for integrations: one project
-can add interface behavior for operations defined by another project without
-modifying the original dialect source.
-
-## Promised Interfaces
-
-Promised interfaces let a dialect declare that an interface model will be
-provided later. This helps avoid loading all dialects or extensions eagerly.
-
-## Generic Transform Support
-
-Interfaces are essential for generic transforms. A bufferization pass can work
-across many tensor dialects if those operations implement bufferization
-interfaces. A shape inference pass can work across many operations if they
-implement type inference interfaces.
-
-## Example
-
-Imagine two loop operations from different dialects. If both implement a
-loop-like interface, a pass can ask for induction variables, bounds, and body
-regions without knowing whether the operation is `scf.for`, an affine loop, or
-a project-specific loop.
-
-## Common Mistakes
-
-Do not confuse interfaces with inheritance in a source language. Interfaces are
-compiler-query contracts. Do not assume an operation without a familiar name is
-unsupported by generic passes; it may implement the right interface.
+When writing a generic pass, use the interface's documented fallback behavior.
+Do not silently assume that an operation without an interface is pure, callable,
+or safe to inline. Absence usually means the pass lacks proof and must skip the
+operation or use a conservative default.
 
 ## Related Concepts
 
-Interfaces connect to [Operation](operation.md), [Dialect](dialect.md),
-[Trait](trait.md), [Analysis](analysis.md), [Bufferization](bufferization.md),
-[Shape Inference](shape-inference.md), and [Side Effects](side-effects.md).
+[Trait](trait.md) explains static operation facts. [Side Effects](side-effects.md)
+and [Memory Effects](memory-effects.md) show a crucial interface use case.
+[Operation](operation.md) places interfaces in the full semantic contract.
+

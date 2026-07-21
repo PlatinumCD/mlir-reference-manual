@@ -1,0 +1,2205 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en"><head>
+
+<meta charset="utf-8">
+<meta name="generator" content="quarto-1.9.38">
+
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+
+
+<title>123&nbsp; CIRCT firrtl Dialect – MLIR Reference Manual</title>
+<style>
+/* Default styles provided by pandoc.
+** See https://pandoc.org/MANUAL.html#variables-for-html for config info.
+*/
+code{white-space: pre-wrap;}
+span.smallcaps{font-variant: small-caps;}
+div.columns{display: flex; gap: min(4vw, 1.5em);}
+div.column{flex: auto; overflow-x: auto;}
+div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
+ul.task-list{list-style: none;}
+ul.task-list li input[type="checkbox"] {
+  width: 0.8em;
+  margin: 0 0.8em 0.2em -1em; /* quarto-specific, see https://github.com/quarto-dev/quarto-cli/issues/4556 */ 
+  vertical-align: middle;
+}
+</style>
+
+
+<script src="../site_libs/quarto-nav/quarto-nav.js"></script>
+<script src="../site_libs/quarto-nav/headroom.min.js"></script>
+<script src="../site_libs/clipboard/clipboard.min.js"></script>
+<script src="../site_libs/quarto-search/autocomplete.umd.js"></script>
+<script src="../site_libs/quarto-search/fuse.min.js"></script>
+<script src="../site_libs/quarto-search/quarto-search.js"></script>
+<meta name="quarto:offset" content="../">
+<link href="../chapters/circt-chirrtl.html" rel="next">
+<link href="../chapters/circt-sv.html" rel="prev">
+<script src="../site_libs/quarto-html/quarto.js" type="module"></script>
+<script src="../site_libs/quarto-html/tabsets/tabsets.js" type="module"></script>
+<script src="../site_libs/quarto-html/popper.min.js"></script>
+<script src="../site_libs/quarto-html/tippy.umd.min.js"></script>
+<script src="../site_libs/quarto-html/anchor.min.js"></script>
+<link href="../site_libs/quarto-html/tippy.css" rel="stylesheet">
+<link href="../site_libs/quarto-html/quarto-syntax-highlighting-15634bcf2e68342d4ad2dfa704d543f6.css" rel="stylesheet" class="quarto-color-scheme" id="quarto-text-highlighting-styles">
+<link href="../site_libs/quarto-html/quarto-syntax-highlighting-dark-0a6b7249c26820e032cb0bd839ff02b1.css" rel="stylesheet" class="quarto-color-scheme quarto-color-alternate" id="quarto-text-highlighting-styles">
+<link href="../site_libs/quarto-html/quarto-syntax-highlighting-15634bcf2e68342d4ad2dfa704d543f6.css" rel="stylesheet" class="quarto-color-scheme-extra" id="quarto-text-highlighting-styles">
+<script src="../site_libs/bootstrap/bootstrap.min.js"></script>
+<link href="../site_libs/bootstrap/bootstrap-icons.css" rel="stylesheet">
+<link href="../site_libs/bootstrap/bootstrap-caa6a88ac83d103c470da4acdc0fc927.min.css" rel="stylesheet" append-hash="true" class="quarto-color-scheme" id="quarto-bootstrap" data-mode="light">
+<link href="../site_libs/bootstrap/bootstrap-dark-483a28be6cf0d157383672e409ad0049.min.css" rel="stylesheet" append-hash="true" class="quarto-color-scheme quarto-color-alternate" id="quarto-bootstrap" data-mode="dark">
+<link href="../site_libs/bootstrap/bootstrap-caa6a88ac83d103c470da4acdc0fc927.min.css" rel="stylesheet" append-hash="true" class="quarto-color-scheme-extra" id="quarto-bootstrap" data-mode="light">
+<script id="quarto-search-options" type="application/json">{
+  "location": "sidebar",
+  "copy-button": false,
+  "collapse-after": 3,
+  "panel-placement": "start",
+  "type": "textbox",
+  "limit": 50,
+  "keyboard-shortcut": [
+    "f",
+    "/",
+    "s"
+  ],
+  "show-item-context": false,
+  "language": {
+    "search-no-results-text": "No results",
+    "search-matching-documents-text": "matching documents",
+    "search-copy-link-title": "Copy link to search",
+    "search-hide-matches-text": "Hide additional matches",
+    "search-more-match-text": "more match in this document",
+    "search-more-matches-text": "more matches in this document",
+    "search-clear-button-title": "Clear",
+    "search-text-placeholder": "",
+    "search-detached-cancel-button-title": "Cancel",
+    "search-submit-button-title": "Submit",
+    "search-label": "Search"
+  }
+}</script>
+
+
+<link rel="stylesheet" href="../styles.css">
+</head>
+
+<body class="nav-sidebar floating quarto-light"><script id="quarto-html-before-body" type="application/javascript">
+    const toggleBodyColorMode = (bsSheetEl) => {
+      const mode = bsSheetEl.getAttribute("data-mode");
+      const bodyEl = window.document.querySelector("body");
+      if (mode === "dark") {
+        bodyEl.classList.add("quarto-dark");
+        bodyEl.classList.remove("quarto-light");
+      } else {
+        bodyEl.classList.add("quarto-light");
+        bodyEl.classList.remove("quarto-dark");
+      }
+    }
+    const toggleBodyColorPrimary = () => {
+      const bsSheetEl = window.document.querySelector("link#quarto-bootstrap:not([rel=disabled-stylesheet])");
+      if (bsSheetEl) {
+        toggleBodyColorMode(bsSheetEl);
+      }
+    }
+    const setColorSchemeToggle = (alternate) => {
+      const toggles = window.document.querySelectorAll('.quarto-color-scheme-toggle');
+      for (let i=0; i < toggles.length; i++) {
+        const toggle = toggles[i];
+        if (toggle) {
+          if (alternate) {
+            toggle.classList.add("alternate");
+          } else {
+            toggle.classList.remove("alternate");
+          }
+        }
+      }
+    };
+    const toggleColorMode = (alternate) => {
+      // Switch the stylesheets
+      const primaryStylesheets = window.document.querySelectorAll('link.quarto-color-scheme:not(.quarto-color-alternate)');
+      const alternateStylesheets = window.document.querySelectorAll('link.quarto-color-scheme.quarto-color-alternate');
+      manageTransitions('#quarto-margin-sidebar .nav-link', false);
+      if (alternate) {
+        // note: dark is layered on light, we don't disable primary!
+        enableStylesheet(alternateStylesheets);
+        for (const sheetNode of alternateStylesheets) {
+          if (sheetNode.id === "quarto-bootstrap") {
+            toggleBodyColorMode(sheetNode);
+          }
+        }
+      } else {
+        disableStylesheet(alternateStylesheets);
+        enableStylesheet(primaryStylesheets)
+        toggleBodyColorPrimary();
+      }
+      manageTransitions('#quarto-margin-sidebar .nav-link', true);
+      // Switch the toggles
+      setColorSchemeToggle(alternate)
+      // Hack to workaround the fact that safari doesn't
+      // properly recolor the scrollbar when toggling (#1455)
+      if (navigator.userAgent.indexOf('Safari') > 0 && navigator.userAgent.indexOf('Chrome') == -1) {
+        manageTransitions("body", false);
+        window.scrollTo(0, 1);
+        setTimeout(() => {
+          window.scrollTo(0, 0);
+          manageTransitions("body", true);
+        }, 40);
+      }
+    }
+    const disableStylesheet = (stylesheets) => {
+      for (let i=0; i < stylesheets.length; i++) {
+        const stylesheet = stylesheets[i];
+        stylesheet.rel = 'disabled-stylesheet';
+      }
+    }
+    const enableStylesheet = (stylesheets) => {
+      for (let i=0; i < stylesheets.length; i++) {
+        const stylesheet = stylesheets[i];
+        if(stylesheet.rel !== 'stylesheet') { // for Chrome, which will still FOUC without this check
+          stylesheet.rel = 'stylesheet';
+        }
+      }
+    }
+    const manageTransitions = (selector, allowTransitions) => {
+      const els = window.document.querySelectorAll(selector);
+      for (let i=0; i < els.length; i++) {
+        const el = els[i];
+        if (allowTransitions) {
+          el.classList.remove('notransition');
+        } else {
+          el.classList.add('notransition');
+        }
+      }
+    }
+    const isFileUrl = () => {
+      return window.location.protocol === 'file:';
+    }
+    const hasAlternateSentinel = () => {
+      let styleSentinel = getColorSchemeSentinel();
+      if (styleSentinel !== null) {
+        return styleSentinel === "alternate";
+      } else {
+        return false;
+      }
+    }
+    const setStyleSentinel = (alternate) => {
+      const value = alternate ? "alternate" : "default";
+      if (!isFileUrl()) {
+        window.localStorage.setItem("quarto-color-scheme", value);
+      } else {
+        localAlternateSentinel = value;
+      }
+    }
+    const getColorSchemeSentinel = () => {
+      if (!isFileUrl()) {
+        const storageValue = window.localStorage.getItem("quarto-color-scheme");
+        return storageValue != null ? storageValue : localAlternateSentinel;
+      } else {
+        return localAlternateSentinel;
+      }
+    }
+    const toggleGiscusIfUsed = (isAlternate, darkModeDefault) => {
+      const baseTheme = document.querySelector('#giscus-base-theme')?.value ?? 'light';
+      const alternateTheme = document.querySelector('#giscus-alt-theme')?.value ?? 'dark';
+      let newTheme = '';
+      if(authorPrefersDark) {
+        newTheme = isAlternate ? baseTheme : alternateTheme;
+      } else {
+        newTheme = isAlternate ? alternateTheme : baseTheme;
+      }
+      const changeGiscusTheme = () => {
+        // From: https://github.com/giscus/giscus/issues/336
+        const sendMessage = (message) => {
+          const iframe = document.querySelector('iframe.giscus-frame');
+          if (!iframe) return;
+          iframe.contentWindow.postMessage({ giscus: message }, 'https://giscus.app');
+        }
+        sendMessage({
+          setConfig: {
+            theme: newTheme
+          }
+        });
+      }
+      const isGiscussLoaded = window.document.querySelector('iframe.giscus-frame') !== null;
+      if (isGiscussLoaded) {
+        changeGiscusTheme();
+      }
+    };
+    const authorPrefersDark = false;
+    const darkModeDefault = authorPrefersDark;
+      document.querySelector('link#quarto-text-highlighting-styles.quarto-color-scheme-extra').rel = 'disabled-stylesheet';
+      document.querySelector('link#quarto-bootstrap.quarto-color-scheme-extra').rel = 'disabled-stylesheet';
+    let localAlternateSentinel = darkModeDefault ? 'alternate' : 'default';
+    // Dark / light mode switch
+    window.quartoToggleColorScheme = () => {
+      // Read the current dark / light value
+      let toAlternate = !hasAlternateSentinel();
+      toggleColorMode(toAlternate);
+      setStyleSentinel(toAlternate);
+      toggleGiscusIfUsed(toAlternate, darkModeDefault);
+      window.dispatchEvent(new Event('resize'));
+    };
+    // Switch to dark mode if need be
+    if (hasAlternateSentinel()) {
+      toggleColorMode(true);
+    } else {
+      toggleColorMode(false);
+    }
+  </script>
+
+<div id="quarto-search-results"></div>
+  <header id="quarto-header" class="headroom fixed-top">
+  <nav class="quarto-secondary-nav">
+    <div class="container-fluid d-flex">
+      <button type="button" class="quarto-btn-toggle btn" data-bs-toggle="collapse" role="button" data-bs-target=".quarto-sidebar-collapse-item" aria-controls="quarto-sidebar" aria-expanded="false" aria-label="Toggle sidebar navigation" onclick="if (window.quartoToggleHeadroom) { window.quartoToggleHeadroom(); }">
+        <i class="bi bi-layout-text-sidebar-reverse"></i>
+      </button>
+        <nav class="quarto-page-breadcrumbs" aria-label="breadcrumb"><ol class="breadcrumb"><li class="breadcrumb-item"><a href="../chapters/circt-ecosystem.html">Hardware and Circuit Dialects</a></li><li class="breadcrumb-item"><a href="../chapters/circt-firrtl.html"><span class="chapter-number">123</span>&nbsp; <span class="chapter-title">CIRCT <code>firrtl</code> Dialect</span></a></li></ol></nav>
+        <a class="flex-grow-1" role="navigation" data-bs-toggle="collapse" data-bs-target=".quarto-sidebar-collapse-item" aria-controls="quarto-sidebar" aria-expanded="false" aria-label="Toggle sidebar navigation" onclick="if (window.quartoToggleHeadroom) { window.quartoToggleHeadroom(); }">      
+        </a>
+      <button type="button" class="btn quarto-search-button" aria-label="Search" onclick="window.quartoOpenSearch();">
+        <i class="bi bi-search"></i>
+      </button>
+    </div>
+  </nav>
+</header>
+<!-- content -->
+<div id="quarto-content" class="quarto-container page-columns page-rows-contents page-layout-article">
+<!-- sidebar -->
+  <nav id="quarto-sidebar" class="sidebar collapse collapse-horizontal quarto-sidebar-collapse-item sidebar-navigation floating overflow-auto">
+    <div class="pt-lg-2 mt-2 text-left sidebar-header">
+    <div class="sidebar-title mb-0 py-0">
+      <a href="../">MLIR Reference Manual</a> 
+        <div class="sidebar-tools-main">
+  <a href="" class="quarto-color-scheme-toggle quarto-navigation-tool  px-1" onclick="window.quartoToggleColorScheme(); return false;" title="Toggle dark mode"><i class="bi"></i></a>
+</div>
+    </div>
+      </div>
+        <div class="mt-2 flex-shrink-0 align-items-center">
+        <div class="sidebar-search">
+        <div id="quarto-search" class="" title="Search"></div>
+        </div>
+        </div>
+    <div class="sidebar-menu-container"> 
+    <ul class="list-unstyled mt-1">
+        <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../index.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">1</span>&nbsp; <span class="chapter-title">About</span></span></a>
+  </div>
+</li>
+        <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/introduction.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">2</span>&nbsp; <span class="chapter-title">Introduction</span></span></a>
+  </div>
+</li>
+        <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/what-is-mlir.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">3</span>&nbsp; <span class="chapter-title">What Is MLIR?</span></span></a>
+  </div>
+</li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-1" role="navigation" aria-expanded="true">
+ <span class="menu-text">MLIR Terminology and Core Concepts</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-1" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-1" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/index.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">4</span>&nbsp; <span class="chapter-title">MLIR Terminology And Core Concepts</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/operation.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">5</span>&nbsp; <span class="chapter-title">Operation</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/dialect.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">6</span>&nbsp; <span class="chapter-title">Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/value.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">7</span>&nbsp; <span class="chapter-title">Value</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/type.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">8</span>&nbsp; <span class="chapter-title">Type</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/attribute.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">9</span>&nbsp; <span class="chapter-title">Attribute</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/block.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">10</span>&nbsp; <span class="chapter-title">Block</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/region.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">11</span>&nbsp; <span class="chapter-title">Region</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/module.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">12</span>&nbsp; <span class="chapter-title">Module</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/symbol.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">13</span>&nbsp; <span class="chapter-title">Symbol</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/function.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">14</span>&nbsp; <span class="chapter-title">Function</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/trait.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">15</span>&nbsp; <span class="chapter-title">Trait</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/interface.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">16</span>&nbsp; <span class="chapter-title">Interface</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/verification.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">17</span>&nbsp; <span class="chapter-title">Verification</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/parsing-and-printing.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">18</span>&nbsp; <span class="chapter-title">Parsing And Printing</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/custom-assembly-syntax.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">19</span>&nbsp; <span class="chapter-title">Custom Assembly Syntax</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/pass.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">20</span>&nbsp; <span class="chapter-title">Pass</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/analysis.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">21</span>&nbsp; <span class="chapter-title">Analysis</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/transformation.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">22</span>&nbsp; <span class="chapter-title">Transformation</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/canonicalization.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">23</span>&nbsp; <span class="chapter-title">Canonicalization</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/folding.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">24</span>&nbsp; <span class="chapter-title">Folding</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/rewrite-pattern.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">25</span>&nbsp; <span class="chapter-title">Rewrite Pattern</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/pattern-rewriter.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">26</span>&nbsp; <span class="chapter-title">Pattern Rewriter</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/dialect-conversion.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">27</span>&nbsp; <span class="chapter-title">Dialect Conversion</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/type-conversion.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">28</span>&nbsp; <span class="chapter-title">Type Conversion</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/legality.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">29</span>&nbsp; <span class="chapter-title">Legality</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/lowering.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">30</span>&nbsp; <span class="chapter-title">Lowering</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/bufferization.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">31</span>&nbsp; <span class="chapter-title">Bufferization</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/shape-inference.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">32</span>&nbsp; <span class="chapter-title">Shape Inference</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/side-effects.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">33</span>&nbsp; <span class="chapter-title">Side Effects</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/memory-effects.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">34</span>&nbsp; <span class="chapter-title">Memory Effects</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/symbol-table.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">35</span>&nbsp; <span class="chapter-title">Symbol Table</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/pass-pipeline.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">36</span>&nbsp; <span class="chapter-title">Pass Pipeline</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/tooling.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">37</span>&nbsp; <span class="chapter-title">Tooling</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/terminology/source-map.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">38</span>&nbsp; <span class="chapter-title">Source Location And Source Maps</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-2" role="navigation" aria-expanded="true">
+ <span class="menu-text">Core IR Structure</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-2" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-2" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/builtin.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">39</span>&nbsp; <span class="chapter-title"><code>builtin</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/func.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">40</span>&nbsp; <span class="chapter-title"><code>func</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/cf.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">41</span>&nbsp; <span class="chapter-title"><code>cf</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/scf.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">42</span>&nbsp; <span class="chapter-title"><code>scf</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/index-dialect.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">43</span>&nbsp; <span class="chapter-title"><code>index</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-3" role="navigation" aria-expanded="true">
+ <span class="menu-text">Basic Computation</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-3" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-3" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/arith.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">44</span>&nbsp; <span class="chapter-title"><code>arith</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/math.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">45</span>&nbsp; <span class="chapter-title"><code>math</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/complex.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">46</span>&nbsp; <span class="chapter-title"><code>complex</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/ub.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">47</span>&nbsp; <span class="chapter-title"><code>ub</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-4" role="navigation" aria-expanded="true">
+ <span class="menu-text">Tensor, Shape, and Memory</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-4" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-4" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/tensor.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">48</span>&nbsp; <span class="chapter-title"><code>tensor</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/memref.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">49</span>&nbsp; <span class="chapter-title"><code>memref</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/bufferization.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">50</span>&nbsp; <span class="chapter-title"><code>bufferization</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/shape.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">51</span>&nbsp; <span class="chapter-title"><code>shape</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/sparse_tensor.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">52</span>&nbsp; <span class="chapter-title"><code>sparse_tensor</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/quant.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">53</span>&nbsp; <span class="chapter-title"><code>quant</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/ptr.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">54</span>&nbsp; <span class="chapter-title"><code>ptr</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/dlti.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">55</span>&nbsp; <span class="chapter-title"><code>dlti</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-5" role="navigation" aria-expanded="true">
+ <span class="menu-text">Structured Computation and Optimization</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-5" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-5" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/affine.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">56</span>&nbsp; <span class="chapter-title"><code>affine</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/linalg.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">57</span>&nbsp; <span class="chapter-title"><code>linalg</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/vector.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">58</span>&nbsp; <span class="chapter-title"><code>vector</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-6" role="navigation" aria-expanded="true">
+ <span class="menu-text">ML and Model-Level IR</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-6" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-6" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/tosa.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">59</span>&nbsp; <span class="chapter-title"><code>tosa</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/ml_program.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">60</span>&nbsp; <span class="chapter-title"><code>ml_program</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-7" role="navigation" aria-expanded="true">
+ <span class="menu-text">Parallelism, Accelerators, and Distributed Compute</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-7" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-7" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/async.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">61</span>&nbsp; <span class="chapter-title"><code>async</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/gpu.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">62</span>&nbsp; <span class="chapter-title"><code>gpu</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/acc.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">63</span>&nbsp; <span class="chapter-title"><code>acc</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/omp.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">64</span>&nbsp; <span class="chapter-title"><code>omp</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/mpi.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">65</span>&nbsp; <span class="chapter-title"><code>mpi</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/shard.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">66</span>&nbsp; <span class="chapter-title"><code>shard</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-8" role="navigation" aria-expanded="true">
+ <span class="menu-text">Rewrite, Transform, and Metaprogramming</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-8" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-8" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/transform.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">67</span>&nbsp; <span class="chapter-title"><code>transform</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/pdl.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">68</span>&nbsp; <span class="chapter-title"><code>pdl</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/pdl_interp.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">69</span>&nbsp; <span class="chapter-title"><code>pdl_interp</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/irdl.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">70</span>&nbsp; <span class="chapter-title"><code>irdl</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/smt.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">71</span>&nbsp; <span class="chapter-title"><code>smt</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-9" role="navigation" aria-expanded="true">
+ <span class="menu-text">Target and Lowering Dialects</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-9" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-9" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/llvm.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">72</span>&nbsp; <span class="chapter-title"><code>llvm</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/spirv.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">73</span>&nbsp; <span class="chapter-title"><code>spirv</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/emitc.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">74</span>&nbsp; <span class="chapter-title"><code>emitc</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/wasmssa.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">75</span>&nbsp; <span class="chapter-title"><code>wasmssa</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-10" role="navigation" aria-expanded="true">
+ <span class="menu-text">GPU Vendor and Hardware Dialects</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-10" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-10" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/nvgpu.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">76</span>&nbsp; <span class="chapter-title"><code>nvgpu</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/nvvm.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">77</span>&nbsp; <span class="chapter-title"><code>nvvm</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/amdgpu.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">78</span>&nbsp; <span class="chapter-title"><code>amdgpu</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/rocdl.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">79</span>&nbsp; <span class="chapter-title"><code>rocdl</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/xegpu.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">80</span>&nbsp; <span class="chapter-title"><code>xegpu</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/xevm.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">81</span>&nbsp; <span class="chapter-title"><code>xevm</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-11" role="navigation" aria-expanded="true">
+ <span class="menu-text">CPU and Architecture-Specific Dialects</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-11" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-11" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/x86.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">82</span>&nbsp; <span class="chapter-title"><code>x86</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/arm_neon.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">83</span>&nbsp; <span class="chapter-title"><code>arm_neon</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/arm_sve.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">84</span>&nbsp; <span class="chapter-title"><code>arm_sve</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/arm_sme.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">85</span>&nbsp; <span class="chapter-title"><code>arm_sme</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-12" role="navigation" aria-expanded="true">
+ <span class="menu-text">Third-Party MLIR Ecosystem</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-12" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-12" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/external-ecosystem.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">86</span>&nbsp; <span class="chapter-title">The External MLIR Ecosystem</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-13" role="navigation" aria-expanded="true">
+ <span class="menu-text">Frontend and Model Dialects</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-13" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-13" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/onnx-mlir-onnx.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">87</span>&nbsp; <span class="chapter-title">ONNX-MLIR <code>onnx</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/onnx-mlir-krnl.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">88</span>&nbsp; <span class="chapter-title">ONNX-MLIR <code>krnl</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/onnx-mlir-zhigh.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">89</span>&nbsp; <span class="chapter-title">ONNX-MLIR <code>zhigh</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/onnx-mlir-zlow.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">90</span>&nbsp; <span class="chapter-title">ONNX-MLIR <code>zlow</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/torch-mlir-torch.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">91</span>&nbsp; <span class="chapter-title">torch-mlir <code>torch</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/torch-mlir-torch_c.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">92</span>&nbsp; <span class="chapter-title">torch-mlir <code>torch_c</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/torch-mlir-tm_tensor.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">93</span>&nbsp; <span class="chapter-title">torch-mlir <code>tm_tensor</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/stablehlo-stablehlo.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">94</span>&nbsp; <span class="chapter-title">StableHLO <code>stablehlo</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/stablehlo-chlo.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">95</span>&nbsp; <span class="chapter-title">StableHLO <code>chlo</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/stablehlo-vhlo.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">96</span>&nbsp; <span class="chapter-title">StableHLO <code>vhlo</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/stablehlo-interpreter.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">97</span>&nbsp; <span class="chapter-title">StableHLO <code>interpreter</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-14" role="navigation" aria-expanded="true">
+ <span class="menu-text">IREE Compiler and Runtime Dialects</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-14" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-14" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-flow.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">98</span>&nbsp; <span class="chapter-title">IREE <code>flow</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-stream.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">99</span>&nbsp; <span class="chapter-title">IREE <code>stream</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-hal.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">100</span>&nbsp; <span class="chapter-title">IREE <code>hal</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-vm.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">101</span>&nbsp; <span class="chapter-title">IREE <code>vm</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-util.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">102</span>&nbsp; <span class="chapter-title">IREE <code>util</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-iree_codegen.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">103</span>&nbsp; <span class="chapter-title">IREE <code>iree_codegen</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-iree_gpu.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">104</span>&nbsp; <span class="chapter-title">IREE <code>iree_gpu</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-iree_cpu.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">105</span>&nbsp; <span class="chapter-title">IREE <code>iree_cpu</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-iree_encoding.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">106</span>&nbsp; <span class="chapter-title">IREE <code>iree_encoding</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-iree_linalg_ext.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">107</span>&nbsp; <span class="chapter-title">IREE <code>iree_linalg_ext</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-iree_tensor_ext.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">108</span>&nbsp; <span class="chapter-title">IREE <code>iree_tensor_ext</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-iree_vector_ext.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">109</span>&nbsp; <span class="chapter-title">IREE <code>iree_vector_ext</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-iree_map.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">110</span>&nbsp; <span class="chapter-title">IREE <code>iree_map</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-rocm.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">111</span>&nbsp; <span class="chapter-title">IREE <code>rocm</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-vmvx.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">112</span>&nbsp; <span class="chapter-title">IREE <code>vmvx</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-pcf.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">113</span>&nbsp; <span class="chapter-title">IREE <code>pcf</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-check.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">114</span>&nbsp; <span class="chapter-title">IREE <code>check</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-hal_inline.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">115</span>&nbsp; <span class="chapter-title">IREE <code>hal_inline</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-hal_loader.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">116</span>&nbsp; <span class="chapter-title">IREE <code>hal_loader</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/iree-io_parameters.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">117</span>&nbsp; <span class="chapter-title">IREE <code>io_parameters</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-15" role="navigation" aria-expanded="true">
+ <span class="menu-text">Hardware and Circuit Dialects</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-15" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-15" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-ecosystem.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">118</span>&nbsp; <span class="chapter-title">The CIRCT Dialect Ecosystem</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-hw.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">119</span>&nbsp; <span class="chapter-title">CIRCT <code>hw</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-comb.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">120</span>&nbsp; <span class="chapter-title">CIRCT <code>comb</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-seq.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">121</span>&nbsp; <span class="chapter-title">CIRCT <code>seq</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-sv.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">122</span>&nbsp; <span class="chapter-title">CIRCT <code>sv</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-firrtl.html" class="sidebar-item-text sidebar-link active">
+ <span class="menu-text"><span class="chapter-number">123</span>&nbsp; <span class="chapter-title">CIRCT <code>firrtl</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-chirrtl.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">124</span>&nbsp; <span class="chapter-title">CIRCT <code>chirrtl</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-moore.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">125</span>&nbsp; <span class="chapter-title">CIRCT <code>moore</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-llhd.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">126</span>&nbsp; <span class="chapter-title">CIRCT <code>llhd</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-calyx.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">127</span>&nbsp; <span class="chapter-title">CIRCT <code>calyx</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-handshake.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">128</span>&nbsp; <span class="chapter-title">CIRCT <code>handshake</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-pipeline.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">129</span>&nbsp; <span class="chapter-title">CIRCT <code>pipeline</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-datapath.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">130</span>&nbsp; <span class="chapter-title">CIRCT <code>datapath</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-fsm.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">131</span>&nbsp; <span class="chapter-title">CIRCT <code>fsm</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-verif.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">132</span>&nbsp; <span class="chapter-title">CIRCT <code>verif</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-sim.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">133</span>&nbsp; <span class="chapter-title">CIRCT <code>sim</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-interop.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">134</span>&nbsp; <span class="chapter-title">CIRCT <code>interop</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-systemc.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">135</span>&nbsp; <span class="chapter-title">CIRCT <code>systemc</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-esi.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">136</span>&nbsp; <span class="chapter-title">CIRCT <code>esi</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-msft.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">137</span>&nbsp; <span class="chapter-title">CIRCT <code>msft</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-om.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">138</span>&nbsp; <span class="chapter-title">CIRCT <code>om</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-dc.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">139</span>&nbsp; <span class="chapter-title">CIRCT <code>dc</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-dbg.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">140</span>&nbsp; <span class="chapter-title">CIRCT <code>dbg</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-arc.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">141</span>&nbsp; <span class="chapter-title">CIRCT <code>arc</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-ltl.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">142</span>&nbsp; <span class="chapter-title">CIRCT <code>ltl</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-rtg.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">143</span>&nbsp; <span class="chapter-title">CIRCT <code>rtg</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-ssp.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">144</span>&nbsp; <span class="chapter-title">CIRCT <code>ssp</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-synth.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">145</span>&nbsp; <span class="chapter-title">CIRCT <code>synth</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-emit.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">146</span>&nbsp; <span class="chapter-title">CIRCT <code>emit</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-hwarith.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">147</span>&nbsp; <span class="chapter-title">CIRCT <code>hwarith</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-kanagawa.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">148</span>&nbsp; <span class="chapter-title">CIRCT <code>kanagawa</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/circt-loopschedule.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">149</span>&nbsp; <span class="chapter-title">CIRCT <code>loopschedule</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a class="sidebar-item-text sidebar-link text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-16" role="navigation" aria-expanded="true">
+ <span class="menu-text">Array, Data-Centric, and HPC Extensions</span></a>
+          <a class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-16" role="navigation" aria-expanded="true" aria-label="Toggle section">
+            <i class="bi bi-chevron-right ms-2"></i>
+          </a> 
+      </div>
+      <ul id="quarto-sidebar-section-16" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/imex-ndarray.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">150</span>&nbsp; <span class="chapter-title">Intel IMEX <code>ndarray</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/imex-region.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">151</span>&nbsp; <span class="chapter-title">Intel IMEX <code>region</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/imex-distruntime.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">152</span>&nbsp; <span class="chapter-title">Intel IMEX <code>distruntime</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/imex-gpux.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">153</span>&nbsp; <span class="chapter-title">Intel IMEX <code>gpux</code> Dialect</span></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../chapters/mlir-dace-sdfg.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><span class="chapter-number">154</span>&nbsp; <span class="chapter-title">MLIR-DaCe <code>sdfg</code> Dialect</span></span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+    </ul>
+    </div>
+</nav>
+<div id="quarto-sidebar-glass" class="quarto-sidebar-collapse-item" data-bs-toggle="collapse" data-bs-target=".quarto-sidebar-collapse-item"></div>
+<!-- margin-sidebar -->
+    <div id="quarto-margin-sidebar" class="sidebar margin-sidebar">
+        <nav id="TOC" role="doc-toc" class="toc-active">
+    <h2 id="toc-title">Table of contents</h2>
+   
+  <ul>
+  <li><a href="#when-firrtl-is-important" id="toc-when-firrtl-is-important" class="nav-link active" data-scroll-target="#when-firrtl-is-important"><span class="header-section-number">123.1</span> When FIRRTL Is Important</a></li>
+  <li><a href="#why-it-is-needed" id="toc-why-it-is-needed" class="nav-link" data-scroll-target="#why-it-is-needed"><span class="header-section-number">123.2</span> Why It Is Needed</a></li>
+  <li><a href="#types-and-attributes" id="toc-types-and-attributes" class="nav-link" data-scroll-target="#types-and-attributes"><span class="header-section-number">123.3</span> Types And Attributes</a></li>
+  <li><a href="#operation-inventory" id="toc-operation-inventory" class="nav-link" data-scroll-target="#operation-inventory"><span class="header-section-number">123.4</span> Operation Inventory</a>
+  <ul class="collapse">
+  <li><a href="#structure-and-top-level-design" id="toc-structure-and-top-level-design" class="nav-link" data-scroll-target="#structure-and-top-level-design"><span class="header-section-number">123.4.1</span> Structure And Top-Level Design</a></li>
+  <li><a href="#declarations-instances-state-and-memories" id="toc-declarations-instances-state-and-memories" class="nav-link" data-scroll-target="#declarations-instances-state-and-memories"><span class="header-section-number">123.4.2</span> Declarations, Instances, State, And Memories</a></li>
+  <li><a href="#statements-connections-and-control" id="toc-statements-connections-and-control" class="nav-link" data-scroll-target="#statements-connections-and-control"><span class="header-section-number">123.4.3</span> Statements, Connections, And Control</a></li>
+  <li><a href="#constants-aggregates-selects-and-casts" id="toc-constants-aggregates-selects-and-casts" class="nav-link" data-scroll-target="#constants-aggregates-selects-and-casts"><span class="header-section-number">123.4.4</span> Constants, Aggregates, Selects, And Casts</a></li>
+  <li><a href="#numeric-and-logical-expressions" id="toc-numeric-and-logical-expressions" class="nav-link" data-scroll-target="#numeric-and-logical-expressions"><span class="header-section-number">123.4.5</span> Numeric And Logical Expressions</a></li>
+  <li><a href="#object-property-path-domain-and-reference-operations" id="toc-object-property-path-domain-and-reference-operations" class="nav-link" data-scroll-target="#object-property-path-domain-and-reference-operations"><span class="header-section-number">123.4.6</span> Object, Property, Path, Domain, And Reference Operations</a></li>
+  <li><a href="#temporal-string-and-intrinsic-operations" id="toc-temporal-string-and-intrinsic-operations" class="nav-link" data-scroll-target="#temporal-string-and-intrinsic-operations"><span class="header-section-number">123.4.7</span> Temporal, String, And Intrinsic Operations</a></li>
+  <li><a href="#complete-alphabetical-op-list" id="toc-complete-alphabetical-op-list" class="nav-link" data-scroll-target="#complete-alphabetical-op-list"><span class="header-section-number">123.4.8</span> Complete Alphabetical Op List</a></li>
+  </ul></li>
+  <li><a href="#transformations-and-conversions" id="toc-transformations-and-conversions" class="nav-link" data-scroll-target="#transformations-and-conversions"><span class="header-section-number">123.5</span> Transformations And Conversions</a>
+  <ul class="collapse">
+  <li><a href="#input-annotation-debug-and-metadata-passes" id="toc-input-annotation-debug-and-metadata-passes" class="nav-link" data-scroll-target="#input-annotation-debug-and-metadata-passes"><span class="header-section-number">123.5.1</span> Input, Annotation, Debug, And Metadata Passes</a></li>
+  <li><a href="#inference-and-checking-passes" id="toc-inference-and-checking-passes" class="nav-link" data-scroll-target="#inference-and-checking-passes"><span class="header-section-number">123.5.2</span> Inference And Checking Passes</a></li>
+  <li><a href="#firrtl-normalization-passes" id="toc-firrtl-normalization-passes" class="nav-link" data-scroll-target="#firrtl-normalization-passes"><span class="header-section-number">123.5.3</span> FIRRTL Normalization Passes</a></li>
+  <li><a href="#optimization-passes" id="toc-optimization-passes" class="nav-link" data-scroll-target="#optimization-passes"><span class="header-section-number">123.5.4</span> Optimization Passes</a></li>
+  <li><a href="#memory-dut-and-extraction-passes" id="toc-memory-dut-and-extraction-passes" class="nav-link" data-scroll-target="#memory-dut-and-extraction-passes"><span class="header-section-number">123.5.5</span> Memory, DUT, And Extraction Passes</a></li>
+  <li><a href="#classes-layers-probes-options-intrinsics-and-domains" id="toc-classes-layers-probes-options-intrinsics-and-domains" class="nav-link" data-scroll-target="#classes-layers-probes-options-intrinsics-and-domains"><span class="header-section-number">123.5.6</span> Classes, Layers, Probes, Options, Intrinsics, And Domains</a></li>
+  <li><a href="#conversion-out-of-firrtl" id="toc-conversion-out-of-firrtl" class="nav-link" data-scroll-target="#conversion-out-of-firrtl"><span class="header-section-number">123.5.7</span> Conversion Out Of FIRRTL</a></li>
+  <li><a href="#complete-pass-list" id="toc-complete-pass-list" class="nav-link" data-scroll-target="#complete-pass-list"><span class="header-section-number">123.5.8</span> Complete Pass List</a></li>
+  </ul></li>
+  <li><a href="#what-it-implies" id="toc-what-it-implies" class="nav-link" data-scroll-target="#what-it-implies"><span class="header-section-number">123.6</span> What It Implies</a></li>
+  <li><a href="#how-to-read-firrtl-ir" id="toc-how-to-read-firrtl-ir" class="nav-link" data-scroll-target="#how-to-read-firrtl-ir"><span class="header-section-number">123.7</span> How To Read FIRRTL IR</a></li>
+  <li><a href="#minimal-example" id="toc-minimal-example" class="nav-link" data-scroll-target="#minimal-example"><span class="header-section-number">123.8</span> Minimal Example</a></li>
+  </ul>
+</nav>
+    </div>
+<!-- main -->
+<main class="content" id="quarto-document-content">
+
+
+<header id="title-block-header" class="quarto-title-block default"><nav class="quarto-page-breadcrumbs quarto-title-breadcrumbs d-none d-lg-block" aria-label="breadcrumb"><ol class="breadcrumb"><li class="breadcrumb-item"><a href="../chapters/circt-ecosystem.html">Hardware and Circuit Dialects</a></li><li class="breadcrumb-item"><a href="../chapters/circt-firrtl.html"><span class="chapter-number">123</span>&nbsp; <span class="chapter-title">CIRCT <code>firrtl</code> Dialect</span></a></li></ol></nav>
+<div class="quarto-title">
+<h1 class="title"><span class="chapter-number">123</span>&nbsp; <span class="chapter-title">CIRCT <code>firrtl</code> Dialect</span></h1>
+</div>
+
+
+
+<div class="quarto-title-meta">
+
+    
+  
+    
+  </div>
+  
+
+
+</header>
+
+
+<p>The CIRCT <code>firrtl</code> dialect models FIRRTL, the intermediate representation used by Chisel-based hardware flows before Verilog emission. FIRRTL stands for Flexible Intermediate Representation for RTL. In practical terms, this dialect is where CIRCT represents Chisel-style modules, wires, registers, memories, aggregate types, annotations, reset inference, width inference, last-connect semantics, layers, probes, and many compatibility details from the original Scala FIRRTL Compiler.</p>
+<p>For a beginner, the useful mental model is this: <code>firrtl</code> is the hardware-design language level between a generator such as Chisel and lower CIRCT hardware dialects such as <code>hw</code>, <code>comb</code>, <code>seq</code>, <code>sv</code>, <code>verif</code>, <code>ltl</code>, and <code>sim</code>. It is high enough to preserve FIRRTL source semantics and annotations, but structured enough for MLIR passes to infer missing information, resolve connections, legalize memories, and lower the design toward SystemVerilog.</p>
+<p>The local checkout defines 173 <code>firrtl</code> operations and 64 named FIRRTL-related transformation or conversion passes.</p>
+<section id="when-firrtl-is-important" class="level2" data-number="123.1">
+<h2 data-number="123.1" class="anchored" data-anchor-id="when-firrtl-is-important"><span class="header-section-number">123.1</span> When FIRRTL Is Important</h2>
+<p><code>firrtl</code> is important when a flow starts from Chisel, <code>.fir</code> input, or FIRRTL-shaped compiler IR. You will see it when using <code>firtool</code>, when debugging Chisel-to-Verilog lowering, or when studying how CIRCT replaces the old Scala FIRRTL Compiler for common FIRRTL use cases.</p>
+<p>Use this dialect when you need to answer questions like:</p>
+<ul>
+<li>What did Chisel generate before final Verilog emission?</li>
+<li>Which values still have uninferred widths or reset kinds?</li>
+<li>Has FIRRTL last-connect semantics been expanded yet?</li>
+<li>Are aggregate bundles and vectors still present, or have they been split into ground types?</li>
+<li>Are annotations, probes, layers, options, or classes still influencing lowering?</li>
+<li>Are memories still FIRRTL memories, CHIRRTL memories, or already lowered modules?</li>
+<li>Has the design crossed into the lower CIRCT hardware dialects?</li>
+</ul>
+<p>You usually do not write full FIRRTL dialect IR by hand. You inspect it to understand hardware generated by a frontend, and you transform it through compiler pipelines.</p>
+</section>
+<section id="why-it-is-needed" class="level2" data-number="123.2">
+<h2 data-number="123.2" class="anchored" data-anchor-id="why-it-is-needed"><span class="header-section-number">123.2</span> Why It Is Needed</h2>
+<p>FIRRTL carries semantics that are not obvious in plain RTL. A FIRRTL design can contain unresolved widths, abstract reset types, aggregate bundle directions, last-connect rules, annotations from Chisel or tools, memory declarations, source names, and target strings used by downstream tooling. Lowering straight to <code>hw.module</code> and <code>comb</code> operations would erase or prematurely commit many of those details.</p>
+<p>The <code>firrtl</code> dialect gives CIRCT a place to preserve those details while passes make them explicit. Width inference fills in integer sizes. Reset inference chooses synchronous or asynchronous reset behavior. Type lowering splits aggregate ports, wires, and registers. <code>when</code> expansion resolves conditional last-connect behavior. Memory lowering chooses module forms. Annotation lowering translates structured metadata into operations, symbols, attributes, or emitted metadata.</p>
+<p>The implication is that FIRRTL IR is both a source-language preservation layer and a staging area. Seeing <code>firrtl</code> means the design may still rely on FIRRTL rules rather than fully explicit RTL structure.</p>
+</section>
+<section id="types-and-attributes" class="level2" data-number="123.3">
+<h2 data-number="123.3" class="anchored" data-anchor-id="types-and-attributes"><span class="header-section-number">123.3</span> Types And Attributes</h2>
+<p>The FIRRTL type system is richer than plain MLIR integer types. Hardware ground types include unsigned integers, signed integers, clocks, resets, asynchronous resets, and analog values. In assembly, common mnemonics include <code>firrtl.uint</code>, <code>firrtl.sint</code>, <code>firrtl.clock</code>, <code>firrtl.reset</code>, <code>firrtl.asyncreset</code>, and <code>firrtl.analog</code>.</p>
+<p>Aggregate hardware types include vectors, open vectors, bundles, open bundles, and enums, with mnemonics such as <code>firrtl.vector</code>, <code>firrtl.openvector</code>, <code>firrtl.bundle</code>, <code>firrtl.openbundle</code>, and <code>firrtl.enum</code>. These are central to Chisel-style hardware because many module ports and wires are structured rather than flat.</p>
+<p>FIRRTL also has reference and probe-related types such as <code>firrtl.ref</code>, <code>firrtl.lhs</code>, and <code>firrtl.rwprobe</code>. These support reference ports, writable probes, cross-module references, force/release behavior, and related verification or instrumentation features.</p>
+<p>The dialect includes property and object-oriented types too: <code>firrtl.class</code>, <code>firrtl.anyref</code>, <code>firrtl.string</code>, <code>firrtl.integer</code>, <code>firrtl.list</code>, <code>firrtl.path</code>, <code>firrtl.bool</code>, <code>firrtl.double</code>, <code>firrtl.fstring</code>, and <code>firrtl.domain</code>. These are used by classes, object values, formal properties, strings, lists, paths, and domain analysis.</p>
+<p>CHIRRTL, the higher-level memory subset inside the same dialect area, adds behavioral memory types such as <code>!chirrtl.cmemory&lt;element-type, count&gt;</code> and <code>!chirrtl.cmemoryport</code>.</p>
+<p>Important attributes include annotation arrays, port annotations, domain information, Grand Central augmented bundle/vector/ground attributes, parameter declarations, memory initialization metadata, layer arrays, domain fields, and several enum attributes. Those enums cover name preservation, calling conventions, layer conventions, memory read-under-write behavior, memory port direction, event controls, and target kinds.</p>
+<p>For a beginner, the key lesson is that FIRRTL types and attributes often encode information that will disappear later. If you are debugging lost names, split ports, reset behavior, or annotation behavior, inspect FIRRTL before the relevant lowering pass erases that structure.</p>
+</section>
+<section id="operation-inventory" class="level2" data-number="123.4">
+<h2 data-number="123.4" class="anchored" data-anchor-id="operation-inventory"><span class="header-section-number">123.4</span> Operation Inventory</h2>
+<p>This checkout defines 173 <code>firrtl</code> operations. The list is large because FIRRTL covers whole-circuit structure, declarations, statements, expressions, memory forms, verification, object/class support, probes, layers, domains, and intrinsics.</p>
+<section id="structure-and-top-level-design" class="level3" data-number="123.4.1">
+<h3 data-number="123.4.1" class="anchored" data-anchor-id="structure-and-top-level-design"><span class="header-section-number">123.4.1</span> Structure And Top-Level Design</h3>
+<p>These operations describe circuits, modules, classes, layers, options, and major compilation regions:</p>
+<pre class="text"><code>firrtl.circuit
+firrtl.module
+firrtl.extmodule
+firrtl.intmodule
+firrtl.memmodule
+firrtl.class
+firrtl.extclass
+firrtl.layer
+firrtl.layerblock
+firrtl.option
+firrtl.option_case
+firrtl.formal
+firrtl.simulation
+firrtl.domain</code></pre>
+<p>Read <code>firrtl.circuit</code> as the top-level FIRRTL design. <code>firrtl.module</code> is a normal FIRRTL module, while <code>firrtl.extmodule</code> represents an external Verilog or blackbox module. <code>firrtl.intmodule</code> and <code>firrtl.memmodule</code> are intermediate generated module forms. Class and object features use <code>firrtl.class</code>, <code>firrtl.extclass</code>, and object operations. Layers and options support conditional or specialized design structure.</p>
+</section>
+<section id="declarations-instances-state-and-memories" class="level3" data-number="123.4.2">
+<h3 data-number="123.4.2" class="anchored" data-anchor-id="declarations-instances-state-and-memories"><span class="header-section-number">123.4.2</span> Declarations, Instances, State, And Memories</h3>
+<p>These operations introduce named hardware, instances, state, memories, and related handles:</p>
+<pre class="text"><code>firrtl.instance
+firrtl.instance_choice
+firrtl.mem
+firrtl.node
+firrtl.reg
+firrtl.regreset
+firrtl.wire
+firrtl.contract
+firrtl.object
+firrtl.domain.create
+firrtl.combmem
+firrtl.seqmem
+firrtl.memoryport
+firrtl.memoryport.access
+firrtl.debugport</code></pre>
+<p><code>firrtl.instance</code> instantiates another module-like operation. <code>firrtl.instance_choice</code> supports option-based specialization. <code>firrtl.wire</code>, <code>firrtl.node</code>, <code>firrtl.reg</code>, and <code>firrtl.regreset</code> are common declarations for combinational names and sequential state. <code>firrtl.mem</code> is a lower-level FIRRTL memory, while <code>firrtl.combmem</code> and <code>firrtl.seqmem</code> are CHIRRTL-style memories whose ports are inferred and later made explicit.</p>
+</section>
+<section id="statements-connections-and-control" class="level3" data-number="123.4.3">
+<h3 data-number="123.4.3" class="anchored" data-anchor-id="statements-connections-and-control"><span class="header-section-number">123.4.3</span> Statements, Connections, And Control</h3>
+<p>These operations describe imperative FIRRTL behavior, conditions, connections, simulation effects, and verification statements:</p>
+<pre class="text"><code>firrtl.attach
+firrtl.bind
+firrtl.connect
+firrtl.matchingconnect
+firrtl.propassign
+firrtl.ref.define
+firrtl.skip
+firrtl.stop
+firrtl.printf
+firrtl.fprintf
+firrtl.fflush
+firrtl.assert
+firrtl.assume
+firrtl.cover
+firrtl.property_assert
+firrtl.require
+firrtl.ensure
+firrtl.force
+firrtl.ref.force
+firrtl.ref.force_initial
+firrtl.ref.release
+firrtl.ref.release_initial
+firrtl.when
+firrtl.match</code></pre>
+<p><code>firrtl.connect</code> is the ordinary connection operation. <code>firrtl.matchingconnect</code> handles connection by matching aggregate structure. <code>firrtl.bind</code> attaches companion behavior into a target module. <code>firrtl.when</code> and <code>firrtl.match</code> model conditional FIRRTL behavior before lower passes resolve it. <code>firrtl.assert</code>, <code>firrtl.assume</code>, <code>firrtl.cover</code>, and <code>firrtl.property_assert</code> preserve verification intent. Print, stop, force, release, require, and ensure operations carry simulation and verification side effects.</p>
+</section>
+<section id="constants-aggregates-selects-and-casts" class="level3" data-number="123.4.4">
+<h3 data-number="123.4.4" class="anchored" data-anchor-id="constants-aggregates-selects-and-casts"><span class="header-section-number">123.4.4</span> Constants, Aggregates, Selects, And Casts</h3>
+<p>These operations construct values, select fields or elements, manipulate aggregate structure, and convert between related FIRRTL types:</p>
+<pre class="text"><code>firrtl.constant
+firrtl.specialconstant
+firrtl.aggregateconstant
+firrtl.invalidvalue
+firrtl.bundlecreate
+firrtl.vectorcreate
+firrtl.enumcreate
+firrtl.subfield
+firrtl.opensubfield
+firrtl.subindex
+firrtl.opensubindex
+firrtl.subaccess
+firrtl.istag
+firrtl.subtag
+firrtl.tagextract
+firrtl.multibit_mux
+firrtl.bitcast
+firrtl.resetCast
+firrtl.constCast
+firrtl.hwStructCast
+firrtl.verbatim.expr
+firrtl.verbatim.wire</code></pre>
+<p>These operations are easiest to read from left to right in a use-def chain. Constants and aggregate constructors create structured values. Subfield, subindex, and subaccess operations pick pieces out of aggregates. Cast operations represent FIRRTL-level reinterpretation or compatibility steps that should be gone or simplified later.</p>
+</section>
+<section id="numeric-and-logical-expressions" class="level3" data-number="123.4.5">
+<h3 data-number="123.4.5" class="anchored" data-anchor-id="numeric-and-logical-expressions"><span class="header-section-number">123.4.5</span> Numeric And Logical Expressions</h3>
+<p>These operations are the familiar arithmetic, comparison, bit, reduction, shift, cast, and mux primitives:</p>
+<pre class="text"><code>firrtl.add
+firrtl.sub
+firrtl.mul
+firrtl.div
+firrtl.rem
+firrtl.lt
+firrtl.leq
+firrtl.gt
+firrtl.geq
+firrtl.eq
+firrtl.neq
+firrtl.pad
+firrtl.asUInt
+firrtl.asSInt
+firrtl.asClock
+firrtl.asAsyncReset
+firrtl.asReset
+firrtl.shl
+firrtl.shr
+firrtl.dshl
+firrtl.dshlw
+firrtl.dshr
+firrtl.cvt
+firrtl.neg
+firrtl.not
+firrtl.and
+firrtl.or
+firrtl.xor
+firrtl.elementwise_and
+firrtl.elementwise_or
+firrtl.elementwise_xor
+firrtl.andr
+firrtl.orr
+firrtl.xorr
+firrtl.cat
+firrtl.bits
+firrtl.head
+firrtl.tail
+firrtl.mux</code></pre>
+<p>These look like ordinary expression operations, but FIRRTL width and signedness rules still matter. For example, an add may have widths inferred by <code>firrtl-infer-widths</code>, and conversions such as <code>firrtl.asUInt</code> or <code>firrtl.asSInt</code> preserve FIRRTL cast semantics before lowering. The elementwise operations apply logical operations across aggregate-shaped values.</p>
+</section>
+<section id="object-property-path-domain-and-reference-operations" class="level3" data-number="123.4.6">
+<h3 data-number="123.4.6" class="anchored" data-anchor-id="object-property-path-domain-and-reference-operations"><span class="header-section-number">123.4.6</span> Object, Property, Path, Domain, And Reference Operations</h3>
+<p>FIRRTL also contains operations for classes, objects, properties, references, paths, domains, strings, booleans, integers, lists, and cross-module references:</p>
+<pre class="text"><code>firrtl.object.subfield
+firrtl.object.anyref_cast
+firrtl.string
+firrtl.integer
+firrtl.double
+firrtl.bool
+firrtl.list.create
+firrtl.list.concat
+firrtl.string.concat
+firrtl.integer.add
+firrtl.integer.mul
+firrtl.integer.shr
+firrtl.integer.shl
+firrtl.bool.and
+firrtl.bool.or
+firrtl.bool.xor
+firrtl.prop.eq
+firrtl.unknown
+firrtl.unresolved_path
+firrtl.path
+firrtl.ref.cast
+firrtl.ref.resolve
+firrtl.ref.send
+firrtl.ref.sub
+firrtl.ref.rwprobe
+firrtl.xmr.ref
+firrtl.xmr.deref
+firrtl.domain.define
+firrtl.domain.anon
+firrtl.domain.subfield
+firrtl.unsafe_domain_cast</code></pre>
+<p>Seeing many of these operations usually means the IR is still preserving high-level FIRRTL features beyond simple RTL. Path and XMR operations often relate to annotations, probes, hierarchy references, or debug/instrumentation flows. Domain operations relate to clock-domain modeling and checking.</p>
+</section>
+<section id="temporal-string-and-intrinsic-operations" class="level3" data-number="123.4.7">
+<h3 data-number="123.4.7" class="anchored" data-anchor-id="temporal-string-and-intrinsic-operations"><span class="header-section-number">123.4.7</span> Temporal, String, And Intrinsic Operations</h3>
+<p>These operations support temporal properties, formatted strings, clocks, reset or X checks, DPI, plusargs, FPGA probes, and generic intrinsics:</p>
+<pre class="text"><code>firrtl.intersect
+firrtl.delay
+firrtl.concat
+firrtl.repeat
+firrtl.goto_repeat
+firrtl.non_consecutive_repeat
+firrtl.implication
+firrtl.until
+firrtl.eventually
+firrtl.past
+firrtl.clock
+firrtl.fstring.time
+firrtl.fstring.hierarchicalmodulename
+firrtl.int.generic
+firrtl.int.plusargs.test
+firrtl.int.plusargs.value
+firrtl.int.fpga_probe
+firrtl.int.clock_gate
+firrtl.int.clock_inv
+firrtl.int.clock_div
+firrtl.int.unclocked_assume
+firrtl.int.isX
+firrtl.int.has_been_reset
+firrtl.int.dpi.call
+firrtl.int.sizeof
+firrtl.int.mux2cell
+firrtl.int.mux4cell
+firrtl.view</code></pre>
+<p>These operations show that FIRRTL is not only about datapath RTL. It also carries simulation hooks, formatted output, temporal verification, target-specific intrinsics, and compiler-recognized implementation requests.</p>
+</section>
+<section id="complete-alphabetical-op-list" class="level3" data-number="123.4.8">
+<h3 data-number="123.4.8" class="anchored" data-anchor-id="complete-alphabetical-op-list"><span class="header-section-number">123.4.8</span> Complete Alphabetical Op List</h3>
+<p>For reference, the exact operation names found in this checkout are:</p>
+<pre class="text"><code>firrtl.add, firrtl.aggregateconstant, firrtl.and, firrtl.andr, firrtl.asAsyncReset, firrtl.asClock, firrtl.asReset, firrtl.asSInt, firrtl.asUInt, firrtl.assert, firrtl.assume, firrtl.attach, firrtl.bind, firrtl.bitcast, firrtl.bits, firrtl.bool, firrtl.bool.and, firrtl.bool.or, firrtl.bool.xor, firrtl.bundlecreate, firrtl.cat, firrtl.circuit, firrtl.class, firrtl.clock, firrtl.combmem, firrtl.concat, firrtl.connect, firrtl.constCast, firrtl.constant, firrtl.contract, firrtl.cover, firrtl.cvt, firrtl.debugport, firrtl.delay, firrtl.div, firrtl.domain, firrtl.domain.anon, firrtl.domain.create, firrtl.domain.define, firrtl.domain.subfield, firrtl.double, firrtl.dshl, firrtl.dshlw, firrtl.dshr, firrtl.elementwise_and, firrtl.elementwise_or, firrtl.elementwise_xor, firrtl.ensure, firrtl.enumcreate, firrtl.eq, firrtl.eventually, firrtl.extclass, firrtl.extmodule, firrtl.fflush, firrtl.force, firrtl.formal, firrtl.fprintf, firrtl.fstring.hierarchicalmodulename, firrtl.fstring.time, firrtl.geq, firrtl.goto_repeat, firrtl.gt, firrtl.head, firrtl.hwStructCast, firrtl.implication, firrtl.instance, firrtl.instance_choice, firrtl.int.clock_div, firrtl.int.clock_gate, firrtl.int.clock_inv, firrtl.int.dpi.call, firrtl.int.fpga_probe, firrtl.int.generic, firrtl.int.has_been_reset, firrtl.int.isX, firrtl.int.mux2cell, firrtl.int.mux4cell, firrtl.int.plusargs.test, firrtl.int.plusargs.value, firrtl.int.sizeof, firrtl.int.unclocked_assume, firrtl.integer, firrtl.integer.add, firrtl.integer.mul, firrtl.integer.shl, firrtl.integer.shr, firrtl.intersect, firrtl.intmodule, firrtl.invalidvalue, firrtl.istag, firrtl.layer, firrtl.layerblock, firrtl.leq, firrtl.list.concat, firrtl.list.create, firrtl.lt, firrtl.match, firrtl.matchingconnect, firrtl.mem, firrtl.memmodule, firrtl.memoryport, firrtl.memoryport.access, firrtl.module, firrtl.mul, firrtl.multibit_mux, firrtl.mux, firrtl.neg, firrtl.neq, firrtl.node, firrtl.non_consecutive_repeat, firrtl.not, firrtl.object, firrtl.object.anyref_cast, firrtl.object.subfield, firrtl.opensubfield, firrtl.opensubindex, firrtl.option, firrtl.option_case, firrtl.or, firrtl.orr, firrtl.pad, firrtl.past, firrtl.path, firrtl.printf, firrtl.prop.eq, firrtl.propassign, firrtl.property_assert, firrtl.ref.cast, firrtl.ref.define, firrtl.ref.force, firrtl.ref.force_initial, firrtl.ref.release, firrtl.ref.release_initial, firrtl.ref.resolve, firrtl.ref.rwprobe, firrtl.ref.send, firrtl.ref.sub, firrtl.reg, firrtl.regreset, firrtl.rem, firrtl.repeat, firrtl.require, firrtl.resetCast, firrtl.seqmem, firrtl.shl, firrtl.shr, firrtl.simulation, firrtl.skip, firrtl.specialconstant, firrtl.stop, firrtl.string, firrtl.string.concat, firrtl.sub, firrtl.subaccess, firrtl.subfield, firrtl.subindex, firrtl.subtag, firrtl.tagextract, firrtl.tail, firrtl.unknown, firrtl.unresolved_path, firrtl.unsafe_domain_cast, firrtl.until, firrtl.vectorcreate, firrtl.verbatim.expr, firrtl.verbatim.wire, firrtl.view, firrtl.when, firrtl.wire, firrtl.xmr.deref, firrtl.xmr.ref, firrtl.xor, firrtl.xorr</code></pre>
+</section>
+</section>
+<section id="transformations-and-conversions" class="level2" data-number="123.5">
+<h2 data-number="123.5" class="anchored" data-anchor-id="transformations-and-conversions"><span class="header-section-number">123.5</span> Transformations And Conversions</h2>
+<p>The FIRRTL pipeline is large because it must translate a high-level, annotation-heavy design into explicit lower hardware IR. The local checkout has 64 named FIRRTL-related passes.</p>
+<section id="input-annotation-debug-and-metadata-passes" class="level3" data-number="123.5.1">
+<h3 data-number="123.5.1" class="anchored" data-anchor-id="input-annotation-debug-and-metadata-passes"><span class="header-section-number">123.5.1</span> Input, Annotation, Debug, And Metadata Passes</h3>
+<p><code>firrtl-resolve-paths</code> lowers unresolved path strings to path operations with annotation target identifiers. <code>firrtl-lower-annotations</code> normalizes supported semi-structured JSON annotations and paths. <code>firrtl-blackbox-reader</code> reads inline or path-based blackbox Verilog into emitted verbatim files. <code>firrtl-grand-central</code> processes Grand Central annotations, companion modules, views, interfaces, and XMRs. <code>firrtl-resolve-traces</code> updates trace annotations. <code>firrtl-emit-metadata</code> emits metadata such as sequence memory replacement metadata. <code>firrtl-assign-output-dirs</code> assigns output directories using the instance graph. <code>firrtl-materialize-debug-info</code> creates debug operations for FIRRTL ports, nodes, wires, registers, and instances. <code>firrtl-print-field-source</code>, <code>firrtl-print-instance-graph</code>, and <code>firrtl-print-nla-table</code> are analysis and debugging print passes.</p>
+</section>
+<section id="inference-and-checking-passes" class="level3" data-number="123.5.2">
+<h3 data-number="123.5.2" class="anchored" data-anchor-id="inference-and-checking-passes"><span class="header-section-number">123.5.2</span> Inference And Checking Passes</h3>
+<p><code>firrtl-infer-widths</code> infers all FIRRTL widths and errors if a width cannot be inferred. <code>firrtl-infer-resets</code> resolves abstract reset behavior. <code>firrtl-infer-rw</code> merges compatible read and write memory ports into read-write ports. <code>firrtl-infer-domains</code> performs domain inference and checking for clock-domain modeling. <code>firrtl-check-comb-loops</code> detects combinational cycles. <code>firrtl-check-recursive-instantiation</code> rejects recursive module or class instantiation. <code>firrtl-check-layers</code> checks illegal layer nesting. <code>firrtl-lint</code> reports static simulation failures, static false assertions, and problematic XMRs. <code>firrtl-module-summary</code> prints a module summary.</p>
+</section>
+<section id="firrtl-normalization-passes" class="level3" data-number="123.5.3">
+<h3 data-number="123.5.3" class="anchored" data-anchor-id="firrtl-normalization-passes"><span class="header-section-number">123.5.3</span> FIRRTL Normalization Passes</h3>
+<p><code>firrtl-lower-chirrtl</code> turns CHIRRTL memories into explicit FIRRTL memory operations and infers port directions. <code>firrtl-lower-matches</code> lowers <code>firrtl.match</code> to <code>firrtl.when</code>. <code>firrtl-expand-whens</code> resolves conditional last-connect semantics and removes <code>when</code> structure. <code>firrtl-lower-types</code> splits aggregate FIRRTL types into ground types where required. <code>firrtl-lower-signatures</code> lowers aggregate module signatures. <code>firrtl-lower-open-aggs</code> separates non-hardware open aggregate elements. <code>firrtl-drop-const</code> removes const modifiers and const casts. <code>firrtl-passive-wires</code> removes flips from wire aggregate types. <code>firrtl-merge-connections</code> merges compatible field-level connects. <code>firrtl-vb-to-bv</code> converts vector-of-bundles form to bundle-of-vectors form. <code>firrtl-vectorization</code> rewrites selected primitive operations into vector operations. <code>firrtl-sfc-compat</code> applies compatibility fixes for Scala FIRRTL Compiler behavior. <code>firrtl-finalize-ir</code> performs cleanup after export-oriented lowering.</p>
+</section>
+<section id="optimization-passes" class="level3" data-number="123.5.4">
+<h3 data-number="123.5.4" class="anchored" data-anchor-id="optimization-passes"><span class="header-section-number">123.5.4</span> Optimization Passes</h3>
+<p><code>firrtl-imconstprop</code> performs intermodule optimistic constant propagation. <code>firrtl-imdeadcodeelim</code> removes intermodule dead code. <code>firrtl-dedup</code> structurally deduplicates modules and classes. <code>firrtl-eliminate-wires</code> removes wires when writes dominate reads and no preservation rule prevents the rewrite. <code>firrtl-inliner</code> inlines annotated or selected modules. <code>firrtl-drop-names</code> changes preserved names to droppable names according to the chosen preservation mode. <code>firrtl-register-optimizer</code> applies classic FIRRTL register optimizations. <code>firrtl-inner-symbol-dce</code> removes unused inner symbols.</p>
+</section>
+<section id="memory-dut-and-extraction-passes" class="level3" data-number="123.5.5">
+<h3 data-number="123.5.5" class="anchored" data-anchor-id="memory-dut-and-extraction-passes"><span class="header-section-number">123.5.5</span> Memory, DUT, And Extraction Passes</h3>
+<p><code>firrtl-lower-memory</code> lowers FIRRTL memories to generated modules. <code>firrtl-flatten-memory</code> converts memory data types to flat unsigned integers with bitcasts. <code>firrtl-mem-to-reg-of-vec</code> implements combinational memories with registers. <code>firrtl-add-seqmem-ports</code> adds ports to memory modules from annotations. <code>firrtl-inject-dut-hier</code> adds hierarchy outside a DUT for extracted modules. <code>firrtl-extract-instances</code> moves annotated instances upward in the hierarchy. <code>firrtl-link-circuits</code> combines circuits and links external modules to implementations when available. <code>firrtl-annotate-input-only-modules</code> marks input-only modules for inlining to avoid outputless blackbox problems.</p>
+</section>
+<section id="classes-layers-probes-options-intrinsics-and-domains" class="level3" data-number="123.5.6">
+<h3 data-number="123.5.6" class="anchored" data-anchor-id="classes-layers-probes-options-intrinsics-and-domains"><span class="header-section-number">123.5.6</span> Classes, Layers, Probes, Options, Intrinsics, And Domains</h3>
+<p><code>firrtl-lower-classes</code> lowers FIRRTL class and object features to OM classes and objects. <code>firrtl-lower-layers</code> lowers layers and layer blocks to instances. <code>firrtl-layer-merge</code> merges layer blocks that reference the same layer. <code>firrtl-layer-sink</code> sinks operations into layers when possible. <code>firrtl-specialize-layers</code> permanently enables or disables layer specializations. <code>firrtl-specialize-option</code> specializes option groups and instance choices. <code>firrtl-populate-instance-choice-symbols</code> populates globally unique symbols for instance choices before SystemVerilog lowering. <code>firrtl-lower-domains</code> lowers domain information to properties and erases domain-specific structure. <code>firrtl-probes-to-signals</code> replaces probes with explicitly routed signals. <code>firrtl-lower-xmr</code> lowers reference ports to encoded XMR verbatim forms. <code>firrtl-lower-intmodules</code> replaces intmodule instances with generic intrinsic operations. <code>firrtl-lower-intrinsics</code> lowers generic intrinsics to implementation operations. <code>firrtl-lower-dpi</code> lowers DPI intrinsics to simulation DPI operations. <code>firrtl-randomize-register-init</code> creates randomized initialization bit vectors for registers.</p>
+</section>
+<section id="conversion-out-of-firrtl" class="level3" data-number="123.5.7">
+<h3 data-number="123.5.7" class="anchored" data-anchor-id="conversion-out-of-firrtl"><span class="header-section-number">123.5.7</span> Conversion Out Of FIRRTL</h3>
+<p><code>lower-firrtl-to-hw</code> is the major conversion pass from FIRRTL to the lower CIRCT hardware family. It targets dialects such as <code>hw</code>, <code>comb</code>, <code>seq</code>, <code>sv</code>, <code>verif</code>, <code>ltl</code>, <code>sim</code>, and <code>emit</code>, depending on the operations present and conversion options. This is the point where FIRRTL-specific structure is expected to become lower-level hardware, verification, simulation, and emission IR.</p>
+</section>
+<section id="complete-pass-list" class="level3" data-number="123.5.8">
+<h3 data-number="123.5.8" class="anchored" data-anchor-id="complete-pass-list"><span class="header-section-number">123.5.8</span> Complete Pass List</h3>
+<p>The exact pass names covered in this chapter are:</p>
+<pre class="text"><code>firrtl-add-seqmem-ports, firrtl-annotate-input-only-modules, firrtl-assign-output-dirs, firrtl-blackbox-reader, firrtl-check-comb-loops, firrtl-check-layers, firrtl-check-recursive-instantiation, firrtl-dedup, firrtl-drop-const, firrtl-drop-names, firrtl-eliminate-wires, firrtl-emit-metadata, firrtl-expand-whens, firrtl-extract-instances, firrtl-finalize-ir, firrtl-flatten-memory, firrtl-grand-central, firrtl-imconstprop, firrtl-imdeadcodeelim, firrtl-infer-domains, firrtl-infer-resets, firrtl-infer-rw, firrtl-infer-widths, firrtl-inject-dut-hier, firrtl-inliner, firrtl-inner-symbol-dce, firrtl-layer-merge, firrtl-layer-sink, firrtl-link-circuits, firrtl-lint, firrtl-lower-annotations, firrtl-lower-chirrtl, firrtl-lower-classes, firrtl-lower-domains, firrtl-lower-dpi, firrtl-lower-intmodules, firrtl-lower-intrinsics, firrtl-lower-layers, firrtl-lower-matches, firrtl-lower-memory, firrtl-lower-open-aggs, firrtl-lower-signatures, firrtl-lower-types, firrtl-lower-xmr, firrtl-materialize-debug-info, firrtl-mem-to-reg-of-vec, firrtl-merge-connections, firrtl-module-summary, firrtl-passive-wires, firrtl-populate-instance-choice-symbols, firrtl-print-field-source, firrtl-print-instance-graph, firrtl-print-nla-table, firrtl-probes-to-signals, firrtl-randomize-register-init, firrtl-register-optimizer, firrtl-resolve-paths, firrtl-resolve-traces, firrtl-sfc-compat, firrtl-specialize-layers, firrtl-specialize-option, firrtl-vb-to-bv, firrtl-vectorization, lower-firrtl-to-hw</code></pre>
+</section>
+</section>
+<section id="what-it-implies" class="level2" data-number="123.6">
+<h2 data-number="123.6" class="anchored" data-anchor-id="what-it-implies"><span class="header-section-number">123.6</span> What It Implies</h2>
+<p>Seeing <code>firrtl.circuit</code>, <code>firrtl.module</code>, or <code>firrtl.extmodule</code> means the design is still in FIRRTL module form. Module signatures, annotations, and aggregate types may still carry source-level meaning.</p>
+<p>Seeing <code>firrtl.wire</code>, <code>firrtl.node</code>, <code>firrtl.reg</code>, <code>firrtl.regreset</code>, <code>firrtl.mem</code>, <code>firrtl.combmem</code>, or <code>firrtl.seqmem</code> means declarations are still represented with FIRRTL rules. Memory ports may still need inference or lowering.</p>
+<p>Seeing <code>firrtl.when</code> means last-connect behavior has not been fully resolved. After <code>firrtl-expand-whens</code>, the design should be closer to explicit muxes, connects, and lowered control.</p>
+<p>Seeing aggregate constructors or selects such as <code>firrtl.bundlecreate</code>, <code>firrtl.vectorcreate</code>, <code>firrtl.subfield</code>, and <code>firrtl.subindex</code> means aggregate structure is still visible. After <code>firrtl-lower-types</code>, much of that structure may become split ground signals.</p>
+<p>Seeing path, probe, XMR, layer, option, object, or class operations means the flow is still preserving advanced FIRRTL features. These often need specialized lowering before ordinary RTL emission.</p>
+<p>Seeing <code>lower-firrtl-to-hw</code> in a pipeline means the compiler is leaving FIRRTL and entering lower CIRCT hardware IR. After that point, debugging FIRRTL-only issues such as width inference, annotations, and last-connect semantics is much harder.</p>
+</section>
+<section id="how-to-read-firrtl-ir" class="level2" data-number="123.7">
+<h2 data-number="123.7" class="anchored" data-anchor-id="how-to-read-firrtl-ir"><span class="header-section-number">123.7</span> How To Read FIRRTL IR</h2>
+<p>Start at the top-level <code>firrtl.circuit</code>, then inspect modules and ports. Check whether port and value types are ground or aggregate. If widths are missing or reset types are abstract, look for whether <code>firrtl-infer-widths</code> and <code>firrtl-infer-resets</code> have run.</p>
+<p>Next, look for <code>firrtl.when</code>, <code>firrtl.match</code>, <code>firrtl.connect</code>, and <code>firrtl.matchingconnect</code>. These tell you whether the design still depends on FIRRTL connection semantics. If a signal value is surprising, remember that FIRRTL uses last-connect semantics before expansion.</p>
+<p>Then inspect declarations. <code>firrtl.regreset</code> makes reset behavior explicit, while <code>firrtl.reg</code> may depend on separate reset or initialization logic. <code>firrtl.combmem</code> and <code>firrtl.seqmem</code> are still high-level memory forms. <code>firrtl.mem</code> is lower but still not final hardware.</p>
+<p>Finally, search for annotations, paths, probes, layers, options, classes, and intrinsics. Those features often explain why a pipeline has many FIRRTL-specific passes before it can lower cleanly to <code>hw</code>, <code>comb</code>, <code>seq</code>, or <code>sv</code>.</p>
+</section>
+<section id="minimal-example" class="level2" data-number="123.8">
+<h2 data-number="123.8" class="anchored" data-anchor-id="minimal-example"><span class="header-section-number">123.8</span> Minimal Example</h2>
+<p>This simplified fragment shows the kind of structure FIRRTL preserves:</p>
+<pre class="mlir"><code>firrtl.circuit "Top" {
+  firrtl.module @Top(in %clock: !firrtl.clock, in %reset: !firrtl.uint&lt;1&gt;,
+                     in %a: !firrtl.uint&lt;8&gt;, out %y: !firrtl.uint&lt;8&gt;) {
+    %zero = firrtl.constant 0 : !firrtl.uint&lt;8&gt;
+    %r = firrtl.regreset %clock, %reset, %zero : !firrtl.clock, !firrtl.uint&lt;1&gt;, !firrtl.uint&lt;8&gt;
+    %sum = firrtl.add %r, %a : (!firrtl.uint&lt;8&gt;, !firrtl.uint&lt;8&gt;) -&gt; !firrtl.uint&lt;9&gt;
+    %trunc = firrtl.bits %sum, 7, 0 : !firrtl.uint&lt;9&gt;
+    firrtl.connect %y, %trunc : !firrtl.uint&lt;8&gt;
+  }
+}</code></pre>
+<p>The important reading is not just “this is a register plus an add.” The FIRRTL dialect also preserves the module boundary, FIRRTL clock and reset types, width behavior on the add, bit selection, and connection semantics. Later passes can infer, normalize, optimize, and lower this into ordinary hardware dialect operations.</p>
+
+
+</section>
+
+</main> <!-- /main -->
+<script id="quarto-html-after-body" type="application/javascript">
+  window.document.addEventListener("DOMContentLoaded", function (event) {
+    // Ensure there is a toggle, if there isn't float one in the top right
+    if (window.document.querySelector('.quarto-color-scheme-toggle') === null) {
+      const a = window.document.createElement('a');
+      a.classList.add('top-right');
+      a.classList.add('quarto-color-scheme-toggle');
+      a.href = "";
+      a.onclick = function() { try { window.quartoToggleColorScheme(); } catch {} return false; };
+      const i = window.document.createElement("i");
+      i.classList.add('bi');
+      a.appendChild(i);
+      window.document.body.appendChild(a);
+    }
+    setColorSchemeToggle(hasAlternateSentinel())
+    const icon = "";
+    const anchorJS = new window.AnchorJS();
+    anchorJS.options = {
+      placement: 'right',
+      icon: icon
+    };
+    anchorJS.add('.anchored');
+    const isCodeAnnotation = (el) => {
+      for (const clz of el.classList) {
+        if (clz.startsWith('code-annotation-')) {                     
+          return true;
+        }
+      }
+      return false;
+    }
+    const onCopySuccess = function(e) {
+      // button target
+      const button = e.trigger;
+      // don't keep focus
+      button.blur();
+      // flash "checked"
+      button.classList.add('code-copy-button-checked');
+      var currentTitle = button.getAttribute("title");
+      button.setAttribute("title", "Copied!");
+      let tooltip;
+      if (window.bootstrap) {
+        button.setAttribute("data-bs-toggle", "tooltip");
+        button.setAttribute("data-bs-placement", "left");
+        button.setAttribute("data-bs-title", "Copied!");
+        tooltip = new bootstrap.Tooltip(button, 
+          { trigger: "manual", 
+            customClass: "code-copy-button-tooltip",
+            offset: [0, -8]});
+        tooltip.show();    
+      }
+      setTimeout(function() {
+        if (tooltip) {
+          tooltip.hide();
+          button.removeAttribute("data-bs-title");
+          button.removeAttribute("data-bs-toggle");
+          button.removeAttribute("data-bs-placement");
+        }
+        button.setAttribute("title", currentTitle);
+        button.classList.remove('code-copy-button-checked');
+      }, 1000);
+      // clear code selection
+      e.clearSelection();
+    }
+    const getTextToCopy = function(trigger) {
+      const outerScaffold = trigger.parentElement.cloneNode(true);
+      const codeEl = outerScaffold.querySelector('code');
+      for (const childEl of codeEl.children) {
+        if (isCodeAnnotation(childEl)) {
+          childEl.remove();
+        }
+      }
+      return codeEl.innerText;
+    }
+    const clipboard = new window.ClipboardJS('.code-copy-button:not([data-in-quarto-modal])', {
+      text: getTextToCopy
+    });
+    clipboard.on('success', onCopySuccess);
+    if (window.document.getElementById('quarto-embedded-source-code-modal')) {
+      const clipboardModal = new window.ClipboardJS('.code-copy-button[data-in-quarto-modal]', {
+        text: getTextToCopy,
+        container: window.document.getElementById('quarto-embedded-source-code-modal')
+      });
+      clipboardModal.on('success', onCopySuccess);
+    }
+      var localhostRegex = new RegExp(/^(?:http|https):\/\/localhost\:?[0-9]*\//);
+      var mailtoRegex = new RegExp(/^mailto:/);
+        var filterRegex = new RegExp('/' + window.location.host + '/');
+      var isInternal = (href) => {
+          return filterRegex.test(href) || localhostRegex.test(href) || mailtoRegex.test(href);
+      }
+      // Inspect non-navigation links and adorn them if external
+     var links = window.document.querySelectorAll('a[href]:not(.nav-link):not(.navbar-brand):not(.toc-action):not(.sidebar-link):not(.sidebar-item-toggle):not(.pagination-link):not(.no-external):not([aria-hidden]):not(.dropdown-item):not(.quarto-navigation-tool):not(.about-link)');
+      for (var i=0; i<links.length; i++) {
+        const link = links[i];
+        if (!isInternal(link.href)) {
+          // undo the damage that might have been done by quarto-nav.js in the case of
+          // links that we want to consider external
+          if (link.dataset.originalHref !== undefined) {
+            link.href = link.dataset.originalHref;
+          }
+            // target, if specified
+            link.setAttribute("target", "_blank");
+            if (link.getAttribute("rel") === null) {
+              link.setAttribute("rel", "noopener");
+            }
+        }
+      }
+    function tippyHover(el, contentFn, onTriggerFn, onUntriggerFn) {
+      const config = {
+        allowHTML: true,
+        maxWidth: 500,
+        delay: 100,
+        arrow: false,
+        appendTo: function(el) {
+            return el.parentElement;
+        },
+        interactive: true,
+        interactiveBorder: 10,
+        theme: 'quarto',
+        placement: 'bottom-start',
+      };
+      if (contentFn) {
+        config.content = contentFn;
+      }
+      if (onTriggerFn) {
+        config.onTrigger = onTriggerFn;
+      }
+      if (onUntriggerFn) {
+        config.onUntrigger = onUntriggerFn;
+      }
+      window.tippy(el, config); 
+    }
+    const noterefs = window.document.querySelectorAll('a[role="doc-noteref"]');
+    for (var i=0; i<noterefs.length; i++) {
+      const ref = noterefs[i];
+      tippyHover(ref, function() {
+        // use id or data attribute instead here
+        let href = ref.getAttribute('data-footnote-href') || ref.getAttribute('href');
+        try { href = new URL(href).hash; } catch {}
+        const id = href.replace(/^#\/?/, "");
+        const note = window.document.getElementById(id);
+        if (note) {
+          return note.innerHTML;
+        } else {
+          return "";
+        }
+      });
+    }
+    const xrefs = window.document.querySelectorAll('a.quarto-xref');
+    const processXRef = (id, note) => {
+      // Strip column container classes
+      const stripColumnClz = (el) => {
+        el.classList.remove("page-full", "page-columns");
+        if (el.children) {
+          for (const child of el.children) {
+            stripColumnClz(child);
+          }
+        }
+      }
+      stripColumnClz(note)
+      if (id === null || id.startsWith('sec-')) {
+        // Special case sections, only their first couple elements
+        const container = document.createElement("div");
+        if (note.children && note.children.length > 2) {
+          container.appendChild(note.children[0].cloneNode(true));
+          for (let i = 1; i < note.children.length; i++) {
+            const child = note.children[i];
+            if (child.tagName === "P" && child.innerText === "") {
+              continue;
+            } else {
+              container.appendChild(child.cloneNode(true));
+              break;
+            }
+          }
+          if (window.Quarto?.typesetMath) {
+            window.Quarto.typesetMath(container);
+          }
+          return container.innerHTML
+        } else {
+          if (window.Quarto?.typesetMath) {
+            window.Quarto.typesetMath(note);
+          }
+          return note.innerHTML;
+        }
+      } else {
+        // Remove any anchor links if they are present
+        const anchorLink = note.querySelector('a.anchorjs-link');
+        if (anchorLink) {
+          anchorLink.remove();
+        }
+        if (window.Quarto?.typesetMath) {
+          window.Quarto.typesetMath(note);
+        }
+        if (note.classList.contains("callout")) {
+          return note.outerHTML;
+        } else {
+          return note.innerHTML;
+        }
+      }
+    }
+    for (var i=0; i<xrefs.length; i++) {
+      const xref = xrefs[i];
+      tippyHover(xref, undefined, function(instance) {
+        instance.disable();
+        let url = xref.getAttribute('href');
+        let hash = undefined; 
+        if (url.startsWith('#')) {
+          hash = url;
+        } else {
+          try { hash = new URL(url).hash; } catch {}
+        }
+        if (hash) {
+          const id = hash.replace(/^#\/?/, "");
+          const note = window.document.getElementById(id);
+          if (note !== null) {
+            try {
+              const html = processXRef(id, note.cloneNode(true));
+              instance.setContent(html);
+            } finally {
+              instance.enable();
+              instance.show();
+            }
+          } else {
+            // See if we can fetch this
+            fetch(url.split('#')[0])
+            .then(res => res.text())
+            .then(html => {
+              const parser = new DOMParser();
+              const htmlDoc = parser.parseFromString(html, "text/html");
+              const note = htmlDoc.getElementById(id);
+              if (note !== null) {
+                const html = processXRef(id, note);
+                instance.setContent(html);
+              } 
+            }).finally(() => {
+              instance.enable();
+              instance.show();
+            });
+          }
+        } else {
+          // See if we can fetch a full url (with no hash to target)
+          // This is a special case and we should probably do some content thinning / targeting
+          fetch(url)
+          .then(res => res.text())
+          .then(html => {
+            const parser = new DOMParser();
+            const htmlDoc = parser.parseFromString(html, "text/html");
+            const note = htmlDoc.querySelector('main.content');
+            if (note !== null) {
+              // This should only happen for chapter cross references
+              // (since there is no id in the URL)
+              // remove the first header
+              if (note.children.length > 0 && note.children[0].tagName === "HEADER") {
+                note.children[0].remove();
+              }
+              const html = processXRef(null, note);
+              instance.setContent(html);
+            } 
+          }).finally(() => {
+            instance.enable();
+            instance.show();
+          });
+        }
+      }, function(instance) {
+      });
+    }
+        let selectedAnnoteEl;
+        const selectorForAnnotation = ( cell, annotation) => {
+          let cellAttr = 'data-code-cell="' + cell + '"';
+          let lineAttr = 'data-code-annotation="' +  annotation + '"';
+          const selector = 'span[' + cellAttr + '][' + lineAttr + ']';
+          return selector;
+        }
+        const selectCodeLines = (annoteEl) => {
+          const doc = window.document;
+          const targetCell = annoteEl.getAttribute("data-target-cell");
+          const targetAnnotation = annoteEl.getAttribute("data-target-annotation");
+          const annoteSpan = window.document.querySelector(selectorForAnnotation(targetCell, targetAnnotation));
+          const lines = annoteSpan.getAttribute("data-code-lines").split(",");
+          const lineIds = lines.map((line) => {
+            return targetCell + "-" + line;
+          })
+          let top = null;
+          let height = null;
+          let parent = null;
+          if (lineIds.length > 0) {
+              //compute the position of the single el (top and bottom and make a div)
+              const el = window.document.getElementById(lineIds[0]);
+              top = el.offsetTop;
+              height = el.offsetHeight;
+              parent = el.parentElement.parentElement;
+            if (lineIds.length > 1) {
+              const lastEl = window.document.getElementById(lineIds[lineIds.length - 1]);
+              const bottom = lastEl.offsetTop + lastEl.offsetHeight;
+              height = bottom - top;
+            }
+            if (top !== null && height !== null && parent !== null) {
+              // cook up a div (if necessary) and position it 
+              let div = window.document.getElementById("code-annotation-line-highlight");
+              if (div === null) {
+                div = window.document.createElement("div");
+                div.setAttribute("id", "code-annotation-line-highlight");
+                div.style.position = 'absolute';
+                parent.appendChild(div);
+              }
+              div.style.top = top - 2 + "px";
+              div.style.height = height + 4 + "px";
+              div.style.left = 0;
+              let gutterDiv = window.document.getElementById("code-annotation-line-highlight-gutter");
+              if (gutterDiv === null) {
+                gutterDiv = window.document.createElement("div");
+                gutterDiv.setAttribute("id", "code-annotation-line-highlight-gutter");
+                gutterDiv.style.position = 'absolute';
+                const codeCell = window.document.getElementById(targetCell);
+                const gutter = codeCell.querySelector('.code-annotation-gutter');
+                gutter.appendChild(gutterDiv);
+              }
+              gutterDiv.style.top = top - 2 + "px";
+              gutterDiv.style.height = height + 4 + "px";
+            }
+            selectedAnnoteEl = annoteEl;
+          }
+        };
+        const unselectCodeLines = () => {
+          const elementsIds = ["code-annotation-line-highlight", "code-annotation-line-highlight-gutter"];
+          elementsIds.forEach((elId) => {
+            const div = window.document.getElementById(elId);
+            if (div) {
+              div.remove();
+            }
+          });
+          selectedAnnoteEl = undefined;
+        };
+          // Handle positioning of the toggle
+      window.addEventListener(
+        "resize",
+        throttle(() => {
+          elRect = undefined;
+          if (selectedAnnoteEl) {
+            selectCodeLines(selectedAnnoteEl);
+          }
+        }, 10)
+      );
+      function throttle(fn, ms) {
+      let throttle = false;
+      let timer;
+        return (...args) => {
+          if(!throttle) { // first call gets through
+              fn.apply(this, args);
+              throttle = true;
+          } else { // all the others get throttled
+              if(timer) clearTimeout(timer); // cancel #2
+              timer = setTimeout(() => {
+                fn.apply(this, args);
+                timer = throttle = false;
+              }, ms);
+          }
+        };
+      }
+        // Attach click handler to the DT
+        const annoteDls = window.document.querySelectorAll('dt[data-target-cell]');
+        for (const annoteDlNode of annoteDls) {
+          annoteDlNode.addEventListener('click', (event) => {
+            const clickedEl = event.target;
+            if (clickedEl !== selectedAnnoteEl) {
+              unselectCodeLines();
+              const activeEl = window.document.querySelector('dt[data-target-cell].code-annotation-active');
+              if (activeEl) {
+                activeEl.classList.remove('code-annotation-active');
+              }
+              selectCodeLines(clickedEl);
+              clickedEl.classList.add('code-annotation-active');
+            } else {
+              // Unselect the line
+              unselectCodeLines();
+              clickedEl.classList.remove('code-annotation-active');
+            }
+          });
+        }
+    const findCites = (el) => {
+      const parentEl = el.parentElement;
+      if (parentEl) {
+        const cites = parentEl.dataset.cites;
+        if (cites) {
+          return {
+            el,
+            cites: cites.split(' ')
+          };
+        } else {
+          return findCites(el.parentElement)
+        }
+      } else {
+        return undefined;
+      }
+    };
+    var bibliorefs = window.document.querySelectorAll('a[role="doc-biblioref"]');
+    for (var i=0; i<bibliorefs.length; i++) {
+      const ref = bibliorefs[i];
+      const citeInfo = findCites(ref);
+      if (citeInfo) {
+        tippyHover(citeInfo.el, function() {
+          var popup = window.document.createElement('div');
+          citeInfo.cites.forEach(function(cite) {
+            var citeDiv = window.document.createElement('div');
+            citeDiv.classList.add('hanging-indent');
+            citeDiv.classList.add('csl-entry');
+            var biblioDiv = window.document.getElementById('ref-' + cite);
+            if (biblioDiv) {
+              citeDiv.innerHTML = biblioDiv.innerHTML;
+            }
+            popup.appendChild(citeDiv);
+          });
+          return popup.innerHTML;
+        });
+      }
+    }
+  });
+  </script>
+<nav class="page-navigation">
+  <div class="nav-page nav-page-previous">
+      <a href="../chapters/circt-sv.html" class="pagination-link" aria-label="CIRCT `sv` Dialect">
+        <i class="bi bi-arrow-left-short"></i> <span class="nav-page-text"><span class="chapter-number">122</span>&nbsp; <span class="chapter-title">CIRCT <code>sv</code> Dialect</span></span>
+      </a>          
+  </div>
+  <div class="nav-page nav-page-next">
+      <a href="../chapters/circt-chirrtl.html" class="pagination-link" aria-label="CIRCT `chirrtl` Dialect">
+        <span class="nav-page-text"><span class="chapter-number">124</span>&nbsp; <span class="chapter-title">CIRCT <code>chirrtl</code> Dialect</span></span> <i class="bi bi-arrow-right-short"></i>
+      </a>
+  </div>
+</nav>
+</div> <!-- /content -->
+
+
+
+
+</body></html>

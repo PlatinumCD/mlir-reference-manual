@@ -1,105 +1,75 @@
 # Pass
 
-A pass is a compiler action that runs on an operation. Passes are how MLIR
-pipelines analyze, rewrite, verify, optimize, and lower IR.
+A pass is a named compiler transformation or analysis scheduled by MLIR's pass
+manager. It is not simply a function that walks operations. A pass declares its
+operation scope, required dialects, preserved analyses, and failure behavior so
+the pipeline can compose it safely with other passes.
 
-The intuitive model is: **a pass is one compiler step with a declared scope and
-job**.
+## Scope Is Part Of The Contract
 
-## Supporting Concepts
+A pass runs on a specific operation type. A module pass can inspect symbols and
+multiple functions; a function pass works on one function at a time; a loop pass
+can be nested under a function pipeline when its operation type permits it.
+This scope determines what state the pass may assume and how the pass manager
+can parallelize work.
 
-```text
-Pass
-├── Name
-├── Summary
-├── Anchor Operation
-├── Options
-├── Statistics
-├── Dependent Dialects
-├── Analyses Used
-├── Analyses Preserved
-├── Rewrite Patterns
-├── Conversion Target
-├── Type Converter
-├── Pipeline Position
-├── Pass Registration
-└── Tests
-```
+A function pass must not quietly rely on mutable state shared across sibling
+functions. The pass manager may run those functions concurrently. Information
+that truly spans functions belongs in a module-level analysis or pass, with
+explicit synchronization and invalidation rules.
 
-## Name And Summary
+## Transform, Analyze, Or Validate
 
-A pass has a command-line name, such as `canonicalize` or
-`convert-scf-to-cf`. The summary explains what it does.
+A transformation pass changes IR. It must leave the target operation verified
+and should signal failure when it cannot preserve required semantics. An
+analysis pass computes information such as dominance, liveness, aliases, or
+call relationships. A validation pass may inspect IR and emit diagnostics
+without changing it.
 
-Pass names appear in tools and pipelines:
+These roles can be combined cautiously, but a pass that mutates IR invalidates
+facts computed before mutation unless it declares which analyses remain valid.
+Preserving an analysis you did not actually preserve produces subtle,
+order-dependent compiler bugs.
 
-```bash
-mlir-opt input.mlir --canonicalize
-```
+## Dependencies And Registration
 
-## Anchor Operation
+A pass declares dependent dialects when it constructs operations from them or
+needs their parsing/interfaces. It should also state required or generated
+analysis information through the pass manager APIs. A command-line pipeline only
+knows registered passes; an IR parser only knows registered dialects. These are
+different registrations and both matter.
 
-A pass runs on an anchor operation type. Some passes run on `builtin.module`.
-Some run on each `func.func`. Some run on dialect-specific operations.
+Pass arguments are stable command-line identifiers. Keep them focused on the
+transformation's semantic action and expose options for genuine policy choices,
+not temporary debugging state. A useful pass description tells a reader what IR
+it expects, what it produces, and the condition under which it fails.
 
-The anchor matters because it controls what the pass sees. A function pass does
-not automatically see sibling functions. A module pass can.
+## A Safe Transformation Shape
 
-## Options And Statistics
+A robust pass has a repeatable structure:
 
-Pass options configure behavior. Statistics count what happened. Options are
-useful for experiments and target choices. Statistics are useful for debugging
-and measuring transformations.
+1. Check preconditions and acquire analyses.
+2. Walk only the IR scope it is designed to understand.
+3. Use a rewriter for structural edits and preserve locations where possible.
+4. Verify or rely on the pass-manager verification boundary during development.
+5. Mark failure if it cannot meet its stated postcondition.
 
-## Dependent Dialects
+For example, a function-level constant-folding pass may replace pure operations
+with constants and erase now-dead operations. It must not erase a store merely
+because its result list is empty: the memory effect is observable.
 
-If a pass creates operations from a dialect, it should declare that dialect as
-a dependency. This ensures the dialect is loaded before the pass tries to build
-those operations.
+## Pipeline Position Matters
 
-## Analyses Used And Preserved
-
-Passes can request analyses. If a pass modifies IR, it may invalidate analyses.
-If it preserves facts, it can say so. This avoids unnecessary recomputation and
-keeps the pass manager correct.
-
-## Rewrite Patterns, Conversion Targets, And Type Converters
-
-Many passes are pattern drivers. A canonicalization pass applies rewrite
-patterns. A conversion pass applies conversion patterns toward a conversion
-target and may use a type converter.
-
-Not every pass uses patterns, but many MLIR transformations are pattern-based.
-
-## Pipeline Position
-
-A pass makes sense at a particular point in a pipeline. Running bufferization
-before tensor optimization may miss opportunities. Running LLVM conversion too
-early may destroy high-level structure. The same pass can be useful or harmful
-depending on position.
-
-## Registration And Tests
-
-Pass registration makes the pass available to tools. Tests usually show the
-input IR, pass invocation, and expected output or diagnostics.
-
-## Example
-
-```bash
-mlir-opt example.mlir --canonicalize --cse
-```
-
-This pipeline first applies canonicalization patterns, then common subexpression
-elimination.
-
-## Common Mistakes
-
-Do not assume a pass name tells the whole story. Check options and legality
-requirements. Do not assume a pass works on every operation; anchor operation
-and dialect legality matter.
+The same rewrite may be useful early and harmful late. A high-level tensor
+operation is valuable before fusion and shape analysis; lowering it to memory
+operations too early can erase the structure those passes need. Conversely,
+target lowering must eventually remove operations that the target does not
+understand. A pass should document the dialects and invariants it consumes and
+produces so the pipeline can place it correctly.
 
 ## Related Concepts
 
-Passes connect to [Pass Pipeline](pass-pipeline.md), [Analysis](analysis.md),
-[Rewrite Pattern](rewrite-pattern.md), [Dialect Conversion](dialect-conversion.md),
-[Type Conversion](type-conversion.md), and [Tooling](tooling.md).
+[Analysis](analysis.md) covers cached compiler facts. [Pass Pipeline](pass-pipeline.md)
+covers scheduling. [Transformation](transformation.md) and [Verification](verification.md)
+cover safe mutation and postconditions.
+

@@ -1,120 +1,52 @@
 # Symbol
 
-A symbol is a named operation that can be referenced by symbol reference
-attributes. Symbols are how MLIR refers to functions, globals, hardware
-modules, executables, and other named objects without using SSA values.
+A symbol is a named operation that can be referenced by name rather than through
+SSA dataflow. Functions, globals, aliases, and dialect-specific declarations
+are typical symbols. Symbols solve problems SSA values cannot: forward
+declarations, recursion, serialization, linking, and references across isolated
+regions.
 
-The intuitive model is: **a symbol is a named declaration in a symbol table**.
+## Symbols Are Not Values
 
-## Supporting Concepts
+An SSA value is defined by an operation or block argument, has a type, and must
+dominate each use. A symbol has a name attribute, belongs to a symbol table, and
+is referenced through a SymbolRefAttr. A direct function call names its callee
+symbol; it does not take that function as an ordinary SSA operand.
 
-```text
-Symbol
-├── Symbol Name
-├── Symbol Table
-├── Visibility
-├── Symbol Reference Attribute
-├── Nested Symbol References
-├── Users
-├── Renaming
-├── Lookup
-└── Verification
-```
+    func.func @helper(%x: i32) -> i32
+    %y = func.call @helper(%x) : (i32) -> i32
 
-## Symbol Name
+This allows @helper to be declared before its body, after its callers, or in a
+linked compilation unit. It also means changing a symbol requires updating every
+symbol reference in its scope, not merely replacing a textual name.
 
-A symbol operation has a name, often stored in an attribute such as `sym_name`.
-For functions, this is the name after `@`:
+## Scope, Visibility, And Paths
 
-```mlir
-func.func @main() {
-  return
-}
-```
+Symbol tables create lexical scopes. A flat reference identifies a symbol in an
+appropriate enclosing table; nested symbol references describe a path through
+nested symbol tables. Visibility controls whether a symbol is intended for
+external linkage, a parent scope, or only its local container.
 
-`@main` is a symbol name.
+Identical names are legal in different scopes. A transformation that outlines a
+function, nests a module, or merges modules must resolve references with
+SymbolTable APIs. String manipulation can miss nested paths, visibility rules,
+and references stored in attributes owned by other operations.
 
-## Symbol Table
+## Symbol Uses Matter To Optimization
 
-A symbol table owns a namespace of symbols. `builtin.module` commonly owns a
-symbol table. Some dialect operations also own symbol tables.
+Inlining, dead-function elimination, renaming, and linking all need a complete
+symbol-use picture. A function with no direct calls may still be referenced by a
+global initializer, a dialect attribute, or an indirect dispatch table. A
+symbol-use interface or analysis must define what counts as a use before a pass
+deletes it.
 
-Symbol lookup searches the appropriate symbol table, not arbitrary SSA values.
-
-## Visibility
-
-Visibility controls symbol accessibility. Common visibility values are public,
-private, and nested. A private symbol is only visible inside the current symbol
-table. Public symbols may form part of an ABI or external interface.
-
-Visibility helps optimization. A private function with no uses may be removed.
-A public function may need to be preserved even if no local call references it.
-
-## Symbol Reference Attribute
-
-A symbol reference attribute points to a symbol by name:
-
-```mlir
-func.call @target() : () -> ()
-```
-
-The callee is not an SSA operand. It is a symbol reference. That means a call
-can refer to a function symbol even though the function is not a value flowing
-through dataflow.
-
-## Nested Symbol References
-
-Nested symbols are useful when a symbol inside another symbol table must be
-referenced. This appears in dialects with nested modules, executables, hardware
-hierarchies, or target containers.
-
-## Users And Renaming
-
-Symbol users are operations or attributes that reference the symbol. Renaming a
-symbol requires updating its references. MLIR has symbol utilities to do this
-safely.
-
-Deleting a symbol also requires checking uses. Removing a referenced symbol
-leaves invalid IR.
-
-## Lookup
-
-Symbol lookup follows symbol table rules. It is different from SSA dominance.
-An operation can reference a symbol that appears later in the module because
-symbols are looked up by name in a symbol table.
-
-## Verification
-
-Symbol verification checks that referenced symbols exist and that symbol names
-are unique where required. Some operations verify the type or kind of the
-referenced symbol.
-
-## Example
-
-```mlir
-module {
-  func.func private @square(%x: i32) -> i32 {
-    %0 = arith.muli %x, %x : i32
-    return %0 : i32
-  }
-
-  func.func @main(%arg0: i32) -> i32 {
-    %1 = func.call @square(%arg0) : (i32) -> i32
-    return %1 : i32
-  }
-}
-```
-
-`@square` is a private symbol. `func.call @square` references it.
-
-## Common Mistakes
-
-Do not confuse a symbol reference with an SSA value. A function symbol is not
-passed as a normal operand in a direct call. Do not rename symbols with string
-editing unless you also update all symbol references.
+When cloning a symbol, generate a unique name and decide whether internal
+references should point to the clone, the original, or both. This decision is a
+semantic one: cloning a recursive function without remapping recursive symbol
+references produces a clone that calls the original.
 
 ## Related Concepts
 
-Symbols connect to [Module](module.md), [Symbol Table](symbol-table.md),
-[Function](function.md), [Attribute](attribute.md), and
-[Verification](verification.md).
+[Module](module.md) supplies the common top-level scope. [Symbol Table](symbol-table.md)
+covers lookup and mutation. [Function](function.md) is the main symbol example.
+

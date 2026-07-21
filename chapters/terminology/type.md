@@ -1,129 +1,150 @@
 # Type
 
-A type describes what kind of value an operation consumes or produces. Types
-are one of the main ways MLIR keeps IR precise.
-
-The intuitive model is: **a type is the static shape of a value's meaning**.
-It tells the compiler whether a value is an `i32`, a tensor, a memref, a vector,
-a token, a function type, a target-specific object, or a custom dialect type.
-
-## Supporting Concepts
-
-```text
-Type
-├── Syntax
-├── Storage And Uniquing
-├── Parameters
-├── Parser
-├── Printer
-├── Verifier
-├── Builtin Types
-├── Dialect Types
-├── Shaped Types
-├── Function-Like Types
-├── Element Types
-├── Type Interfaces
-├── Type Conversion
-└── C++ TypeDef
-```
-
-## Syntax
-
-Types appear after colons in textual MLIR:
+An MLIR type is a compile-time contract attached to every SSA value. It tells
+the verifier, analyses, transformations, and lowering passes what kind of
+entity a value represents and which operations may consume it. A type is more
+than a storage width: `tensor<4x8xf32>` and `memref<4x8xf32>` describe very
+different programming models despite sharing shape and element type.
 
 ```mlir
-%0 = arith.constant 42 : i32
-%1 = tensor.empty() : tensor<4x8xf32>
-%2 = memref.alloc() : memref<?xf32>
+%tensor = tensor.empty() : tensor<4x8xf32>
+%buffer = memref.alloc() : memref<4x8xf32>
 ```
 
-The syntax can be builtin, such as `i32`, or dialect-qualified, such as a
-custom type owned by a dialect.
+The tensor result represents an immutable value. The memref result represents
+mutable memory with layout and memory-space meaning. Treating them as
+interchangeable would hide reads, writes, aliasing, allocation, and ownership
+questions that later passes need to answer.
 
-## Storage, Uniquing, And Parameters
+## Types Are Interned, Immutable IR Objects
 
-MLIR types are uniqued inside an MLIR context. If two types have the same
-structure and parameters, they generally refer to the same type object.
-
-Parameters are the data that define a type. For `tensor<4x8xf32>`, the
-parameters include rank, dimensions, and element type. For a custom dialect
-type, parameters might include a symbol name, layout, encoding, or memory
-space.
-
-## Parser, Printer, And Verifier
-
-Custom types can define parser and printer hooks. The parser turns textual type
-syntax into a type object. The printer turns the type object back into text.
-The verifier checks that the parameters are valid.
-
-For example, a tensor dimension cannot be arbitrary text. A custom hardware
-type might require a positive bit width. A dialect-specific layout type might
-require consistent dimension metadata.
-
-## Builtin And Dialect Types
-
-Builtin types are shared across MLIR: integers, floats, `index`, tensors,
-memrefs, vectors, tuples, function types, and several implementation-facing
-types.
-
-Dialect types are owned by a dialect. They exist when a domain needs semantics
-that builtin types cannot express. Examples include runtime handles, hardware
-types, token-like objects, or layout-rich tensor encodings.
-
-## Shaped Types And Element Types
-
-Tensors, memrefs, and vectors are shaped types. They combine shape information
-with an element type.
+In the C++ API, `Type` is a lightweight handle to immutable storage managed by
+an MLIR context. Types are generally uniqued: asking the same context for the
+same structural type yields an equivalent, shared representation. This makes
+types cheap to copy and compare, but it also means they are not mutable
+annotations. A transformation cannot change the type of `%x`; it must create a
+new value with a new type and rewrite dependent operations.
 
 ```mlir
-tensor<4x?xf32>
-memref<16xi8>
-vector<8xf16>
+%i = arith.constant 7 : i32
+%f = arith.sitofp %i : i32 to f32
 ```
 
-The element type is `f32`, `i8`, or `f16`. The shape tells the compiler the
-rank and dimensions. A `?` means the dimension is dynamic.
+The conversion is an operation because the representation change has semantics.
+This remains true even when the conversion is eventually lowered away. Type
+changes in a compiler pipeline should always be visible in either an operation,
+a conversion materialization, or a replacement mapping.
 
-## Function-Like Types
+## Builtin And Dialect-Specific Types
 
-Function types describe inputs and results:
+MLIR’s builtin types cover common scalar and aggregate forms:
 
 ```mlir
-(i32, i32) -> i32
+i1        // signless integer with one bit
+i32       // signless integer with 32 bits
+f16       // 16-bit floating-point
+index     // target-dependent index type
+vector<8xf32>
+tensor<2x?xf32>
+memref<?x?xf32>
 ```
 
-Function-like operations often use these types but may store argument/result
-attributes separately.
-
-## Type Interfaces
-
-Type interfaces expose behavior. A type might implement an interface that says
-it is shaped, has an element type, carries layout information, or participates
-in a particular conversion.
-
-## Type Conversion
-
-Types often change during lowering. For example:
-
-```text
-tensor<4xf32> -> memref<4xf32>
-index -> i64
-func type -> LLVM function type
-```
-
-Type conversion must be coordinated with operation conversion. If an operation
-still expects the old type, the compiler may need materialization operations or
-signature conversion.
-
-## Common Mistakes
-
-Do not treat types as comments. Operation verifiers, conversions, and passes
-depend on them. Do not assume two shaped types are equivalent because they have
-the same element type. `tensor<4xf32>` and `memref<4xf32>` describe different
+Dialects may define additional types when builtin types cannot express their
+domain. A GPU dialect may need address-space-sensitive types; an asynchronous
+dialect may use token or value-container types; a hardware dialect may model
+bit vectors or channel protocols. The type’s dialect owns its parsing,
+verification, storage, and C++ APIs, just as an operation’s dialect owns its
 semantics.
+
+The printed syntax does not determine how much information a type carries.
+`index` deliberately does not state a bit width because its width is chosen for
+the target or lowering strategy. Conversely, a `memref` can carry rank,
+dynamic/static shape, element type, layout, and memory space. Read the type as
+a compact semantic contract, not simply a spelling to copy into an operation.
+
+## Shape, Element Type, Layout, And Memory Space
+
+Shaped types deserve deliberate reading. In `tensor<2x?xf32>`, the rank is two,
+the first dimension is statically known to be two, the second is dynamic, and
+the element type is `f32`. A question mark does not mean “unknown rank”; it
+means that this dimension’s size is known only at runtime. An unranked tensor
+is written differently and gives up rank information entirely.
+
+For memrefs, layout and memory space can affect legality and code generation:
+
+```mlir
+memref<4x8xf32, strided<[8, 1], offset: 0>>
+memref<1024xf32, 3>
+```
+
+The first describes a particular strided layout. The second uses memory space
+`3`, whose exact meaning is defined by the surrounding lowering and target
+conventions. A transformation may be valid for a contiguous host memref and
+invalid for a non-identity layout or a device address space. This is why robust
+passes query the type rather than assume a default layout.
+
+## Signless Integers And Semantics
+
+MLIR’s builtin integer types are signless: `i32` does not itself say signed or
+unsigned. The operation supplies that interpretation. `arith.divsi` and
+`arith.divui` consume the same `i32` type but define different division
+semantics. This design avoids duplicating every integer type as signed and
+unsigned while keeping the operation’s intended behavior explicit.
+
+Do not conclude that signedness never matters. It matters precisely where an
+operation interprets bits, and it matters to transformations involving
+overflow, comparisons, extension, truncation, and lowering. A rewrite from a
+signed comparison to an unsigned comparison is not a type-preserving no-op.
+
+## Type Constraints And Inference
+
+Operation definitions often express relationships among types: operands and
+results may have to match, elements may have to be integers, a result may be a
+shaped type with the same element type as an input, or a region terminator’s
+values may have to match the enclosing operation’s results. These constraints
+are verified at IR construction and parsing time.
+
+Some types can be inferred. For example, many arithmetic operations infer a
+result type from their operands, and builders may omit a redundant result-type
+argument. Inference is a convenience, not a relaxation of correctness. When
+writing generic IR or debugging a parse failure, make types explicit until the
+invariants are understood.
+
+## Types Drive Conversion Boundaries
+
+Lowering is often a series of representation changes:
+
+```text
+tensor<?xf32>  ->  memref<?xf32>  ->  LLVM pointer/descriptors
+index          ->  target-sized integer
+vector<8xf32>  ->  target vector or scalarized instructions
+```
+
+A dialect conversion identifies old types that are no longer legal and maps
+them to legal replacements with a `TypeConverter`. Operations cannot simply
+retain old operand types while their results change: the conversion framework
+must either rewrite the operation and its users coherently or insert explicit
+materializations at a supported boundary. This is why type conversion is a
+first-class part of lowering rather than an afterthought.
+
+## Writing Type-Aware Passes
+
+Use the most specific checks that the pass actually requires. If a pattern only
+works for ranked tensors with static shape, state that and fail to match other
+inputs. If it works for any shaped type, avoid hard-coding `RankedTensorType`.
+Use dialect type APIs and interfaces where available, and preserve encoding,
+layout, element type, and memory-space information unless your transformation
+has a documented reason to change them.
+
+A common failure is to rebuild a shaped type from only its shape and element
+type, silently dropping an encoding or layout attribute. Another is to create
+a converted value but leave a user expecting the old type. The verifier may
+catch these immediately; when it does, the type mismatch is usually evidence
+that the transformation’s representation boundary was not fully modeled.
 
 ## Related Concepts
 
-Types connect to [Value](value.md), [Operation](operation.md),
-[Attribute](attribute.md), [Type Conversion](type-conversion.md),
-[Bufferization](bufferization.md), and [Shape Inference](shape-inference.md).
+[Value](value.md) explains why every SSA edge has a type. [Attribute](attribute.md)
+distinguishes static metadata from types. [Dialect Conversion](dialect-conversion.md)
+and [Type Conversion](type-conversion.md) explain how type contracts change
+across a lowering boundary.

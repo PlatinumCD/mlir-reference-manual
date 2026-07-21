@@ -1,102 +1,45 @@
 # Canonicalization
 
-Canonicalization rewrites equivalent IR into a preferred, simpler, or more
-standard form. It is one of the most common cleanup mechanisms in MLIR.
+Canonicalization rewrites equivalent IR into a preferred normal form. Its goal
+is not to perform every optimization; it removes representational variation so
+later analyses and patterns see fewer cases.
 
-The intuitive model is: **canonicalization makes the IR say the same thing in a
-more regular way**.
+## A Canonical Form Is A Convention
 
-## Supporting Concepts
+There is usually more than one valid way to express a computation. A compiler
+may prefer constants on one side of a commutative operation, remove identity
+casts, collapse nested reshapes when safe, or select one spelling for an empty
+operation. The preferred form is a convention shared by dialects and passes.
 
-```text
-Canonicalization
-├── Operation Patterns
-├── Folding
-├── Greedy Rewrite Driver
-├── Benefit
-├── Fixed Point
-├── Local Simplifications
-├── Dead Operation Cleanup
-├── Pattern Registration
-└── Correctness Rule
-```
+A canonicalization pattern must preserve all relevant semantics. The familiar
+identity add x, 0 is only canonical when overflow, floating behavior, flags,
+and types allow it. A reshape chain is only collapsible when shape and encoding
+information agree. Canonicalization is semantic normalization, not algebraic
+wishful thinking.
 
-## Operation Patterns
+## Greedy Rewriting Needs Convergence
 
-Operations can register canonicalization patterns. These patterns match common
-redundant or non-canonical forms and rewrite them.
+MLIR commonly applies canonicalization patterns with a greedy driver. Patterns
+must make progress toward a stable form and avoid ping-pong rewrites. A rewrite
+that changes between two equivalent spellings depending on traversal order is a
+bad canonicalization rule even if each direction is correct in isolation.
 
-Examples:
+Keep canonicalization local and inexpensive. Global scheduling, expensive
+cost models, and interprocedural decisions belong in dedicated passes. A
+canonicalizer should make subsequent work simpler, not hide important high-level
+structure just because a lower-level representation exists.
 
-```text
-x + 0 -> x
-cast(cast(x)) -> cast(x)
-transpose(transpose(x)) -> x
-```
+## Folds And Patterns
 
-The exact patterns depend on the dialect and operation.
-
-## Folding
-
-Folding is closely related. It handles very local simplifications, especially
-constant cases. Canonicalization can use folding results and pattern rewrites
-together.
-
-## Greedy Rewrite Driver
-
-The canonicalizer applies patterns greedily. It repeatedly applies beneficial
-patterns until no more patterns match or a configured limit is reached.
-
-This fixed-point behavior is powerful, but patterns must be written carefully
-to avoid cycles.
-
-## Benefit
-
-Patterns have benefits that help the rewrite driver choose among matches.
-Benefit is not a semantic property; it is a rewrite scheduling hint.
-
-## Local Simplifications
-
-Canonicalization should be local and broadly useful. It should not encode a
-large target-specific lowering policy. Good canonicalization makes later passes
-easier without surprising them.
-
-## Dead Operation Cleanup
-
-Canonicalization often exposes dead operations. If an operation's result is no
-longer used and it has no side effects, it can be erased.
-
-## Pattern Registration
-
-Patterns must be registered with the operation or pass infrastructure. If a
-dialect is not loaded or patterns are not registered, the canonicalizer cannot
-apply them.
-
-## Correctness Rule
-
-Canonicalization should preserve semantics. It should not be required for basic
-correctness. A pipeline should not depend on canonicalization to repair
-invalid IR unless that repair is explicitly part of the pipeline design.
-
-## Example
-
-```mlir
-%c0 = arith.constant 0 : i32
-%sum = arith.addi %x, %c0 : i32
-```
-
-A canonicalization pattern can replace `%sum` with `%x` if the operation's
-semantics allow it.
-
-## Common Mistakes
-
-Do not put expensive global optimization into canonicalization. Do not write
-patterns that alternate between two forms. Do not rely on printed IR being
-stable before canonicalization if the dialect intentionally has canonical
-forms.
+Operation folding handles small local simplifications, especially constants,
+through a dedicated operation hook. Canonicalization patterns can match and
+rewrite larger local structures. Both may run near each other, but folding is not
+a replacement for a pattern and a pattern should not assume folding has already
+run unless its driver guarantees that ordering.
 
 ## Related Concepts
 
-Canonicalization connects to [Folding](folding.md), [Rewrite Pattern](rewrite-pattern.md),
-[Pattern Rewriter](pattern-rewriter.md), [Pass](pass.md), and
-[Transformation](transformation.md).
+[Folding](folding.md) covers the local hook. [Rewrite Pattern](rewrite-pattern.md)
+covers pattern correctness. [Pass Pipeline](pass-pipeline.md) explains where
+canonicalization belongs in a pipeline.
+

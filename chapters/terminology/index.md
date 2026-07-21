@@ -1,81 +1,46 @@
 # MLIR Terminology And Core Concepts
 
-This section explains the core vocabulary used throughout the manual. The
-dialect chapters describe specific dialects, but every dialect relies on the
-same underlying MLIR ideas: operations, values, types, attributes, regions,
-blocks, passes, rewrites, conversions, legality, and lowering.
+This section is the working vocabulary for reading and writing MLIR. The pages
+are deliberately connected: operations produce values; values carry types;
+blocks and regions organize them; dialects define their semantics; passes,
+analyses, and conversion frameworks transform them under explicit invariants.
 
-The goal here is not just to define words. The goal is to make each concept
-usable. Every page explains the mental model, the pieces that belong under the
-concept, a small example, common mistakes, and how that concept connects to the
-rest of MLIR.
+## How To Read These Chapters
 
-## Reading Strategy
+Start with Operation, Value, Type, Block, and Region. They explain the in-memory
+shape behind the printed syntax. Then read Dialect, Trait, Interface, Symbol, and
+Verification to understand who owns a construct and what generic infrastructure
+is allowed to assume.
 
-Read this section after [What Is MLIR?](../what-is-mlir.md) and before the
-dialect chapters if you are new to MLIR. You do not need to memorize every
-subtopic on the first pass. Instead, build a rough map:
+The second half concerns change. A compiler pass does not simply edit text:
+analyses establish preconditions, patterns mutate use-def graphs through a
+rewriter, and dialect conversion enforces legality while types change. Effects,
+aliasing, and ownership constrain what may be moved or removed.
 
-- operations are the things in the IR;
-- values are the SSA edges between operations;
-- types describe values;
-- attributes and properties store compile-time operation data;
-- blocks and regions create nesting and control structure;
-- traits and interfaces make generic compiler infrastructure possible;
-- passes, analyses, patterns, and conversions change or reason about IR;
-- legality, type conversion, and lowering explain how pipelines move between
-  dialects.
+## A Compact Mental Model
 
-When a dialect chapter says that an operation has operands, regions, effects,
-canonicalization patterns, or conversion support, return to these pages for the
-supporting terminology.
+    module
+      symbol operations such as functions
+        regions
+          blocks
+            operations
+              results and operands: SSA values
+              attributes/properties: static configuration
+              nested regions or CFG successors
 
-## Pages In This Section
+Every level adds a contract. A malformed result type, a missing branch argument,
+an invalid yield, or a dangling symbol reference may appear local but can break
+the assumptions of a later analysis or lowering pass. Verification is the
+continuous check that those contracts still hold.
 
-1. [Operation](operation.md)
-2. [Dialect](dialect.md)
-3. [Value](value.md)
-4. [Type](type.md)
-5. [Attribute](attribute.md)
-6. [Block](block.md)
-7. [Region](region.md)
-8. [Module](module.md)
-9. [Symbol](symbol.md)
-10. [Function](function.md)
-11. [Trait](trait.md)
-12. [Interface](interface.md)
-13. [Verification](verification.md)
-14. [Parsing And Printing](parsing-and-printing.md)
-15. [Custom Assembly Syntax](custom-assembly-syntax.md)
-16. [Pass](pass.md)
-17. [Analysis](analysis.md)
-18. [Transformation](transformation.md)
-19. [Canonicalization](canonicalization.md)
-20. [Folding](folding.md)
-21. [Rewrite Pattern](rewrite-pattern.md)
-22. [Pattern Rewriter](pattern-rewriter.md)
-23. [Dialect Conversion](dialect-conversion.md)
-24. [Type Conversion](type-conversion.md)
-25. [Legality](legality.md)
-26. [Lowering](lowering.md)
-27. [Bufferization](bufferization.md)
-28. [Shape Inference](shape-inference.md)
-29. [Side Effects](side-effects.md)
-30. [Memory Effects](memory-effects.md)
-31. [Symbol Table](symbol-table.md)
-32. [Pass Pipeline](pass-pipeline.md)
-33. [Tooling](tooling.md)
-34. [Source Map](source-map.md)
+## Study Order
 
-## The Big Picture
+Read the pages in book order for a ground-up model. When debugging a real
+pipeline, use them by question instead: What is this operation? Is this value in
+scope? Which type boundary changed? Can this move across a store? Is this
+operation legal after conversion? That question-driven reading is how these
+concepts become practical compiler tools.
 
-MLIR is built from a small number of flexible concepts. A dialect defines a
-vocabulary. Operations are words in that vocabulary. Types and attributes
-describe the data. Regions and blocks give operations nested structure. Traits
-and interfaces let generic compiler code understand operations without knowing
-every dialect by name. Passes, analyses, rewrite patterns, and conversions are
-how the compiler changes IR over time.
+The dialect chapters that follow this section apply the same vocabulary to
+concrete MLIR dialects and their operations, passes, and lowering roles.
 
-That is why the same manual can cover upstream MLIR, StableHLO, IREE, CIRCT,
-torch-mlir, ONNX-MLIR, IMEX, and DaCe. The dialects differ, but they are built
-on the same conceptual machinery.
