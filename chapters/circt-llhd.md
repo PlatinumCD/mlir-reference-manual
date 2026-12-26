@@ -1,48 +1,95 @@
 # CIRCT `llhd` Dialect
 
-The CIRCT `llhd` dialect is a low-level hardware description dialect for event-based simulation and for lowering procedural hardware descriptions toward structural hardware.
+A clock changes twice in a typical period. An edge-triggered register
+usually updates only once. If a compiler turns every wake-up of a
+clock-sensitive process into a register update, a falling edge can
+overwrite the result of the rising edge. There is a second trap: the
+new value can be scheduled for later in the same simulation time step.
+Reading it immediately after scheduling the write might still give the
+old value.
 
-For a beginner, the useful mental model is this: LLHD models hardware the way Verilog and VHDL simulation models hardware. Signals change over time. Processes wake up when observed values change or when time advances. Drives schedule future signal updates. Later passes can recognize which processes are really combinational logic, which ones are registers, and which signals can be promoted into ordinary SSA values.
+LLHD gives those distinctions an explicit representation in MLIR.
+Signals and nets are objects you can observe. A process can read them,
+suspend, resume and schedule updates. Use it while you still need to
+explain **when** an observation was made. A [Comb](circt-comb.md)
+expression by itself has no event queue. A [Seq](circt-seq.md) register
+is more concise once you know the behavior really is a register.
 
-The local checkout defines 24 `llhd` operations, two custom type definitions, one custom time attribute, and 10 LLHD passes.
+## Follow the rising edge across a wait
 
-## When LLHD Is Important
+Use the same [split.sv](../examples/circt/split.sv) as in
+[Moore](circt-moore.md). With the SystemVerilog frontend enabled:
 
-`llhd` is important when CIRCT needs to represent procedural, simulator-like hardware behavior before it can be lowered to cleaner structural hardware. This is especially relevant for SystemVerilog-style processes, VHDL-style time and signal behavior, testbench-like event scheduling, and transformations that turn edge-sensitive procedural descriptions into registers or combinational logic.
+```bash
+circt-verilog examples/circt/split.sv --ir-llhd -o split-llhd.mlir
+circt-verilog examples/circt/split.sv --ir-hw -o split-hw.mlir
+```
 
-Use this dialect when you need to answer questions like:
+Begin with the process in `split-llhd.mlir`. There are two probes of
+the clock around a wait. Here is the edge detector in isolation,
+with the blocks and values renamed:
 
-- Which values are signals rather than ordinary SSA values?
-- Which process wakes up when a signal changes?
-- Is a drive immediate, delta-delayed, epsilon-delayed, or physically delayed?
-- Has procedural control flow been wrapped in `llhd.combinational` yet?
-- Has a process been recognized as combinational logic?
-- Has a sequential process been converted into `seq` registers?
-- Have signal probes and drives been promoted into normal values?
+```mlir
+^observe:
+  %old = llhd.prb_net %clock : i1
+  llhd.wait (%sensitive : i1), ^resume
+^resume:
+  %now = llhd.prb_net %clock : i1
+  %wasLow = comb.xor bin %old, %true : i1
+  %rising = comb.and bin %wasLow, %now : i1
+  cf.cond_br %rising, ^update, ^observe
+```
 
-You usually inspect LLHD after parsing or lowering procedural HDL-like constructs, and before final hardware lowering removes event-queue concepts.
+`%sensitive` is the observed clock value that can wake the process.
+It is not the test for a rising edge. With this two-state representation
+the test is `(!old) & now`:
 
-## Why It Is Needed
+| Before | After | Meaning |
+|:---:|:---:|---|
+| 0 | 1 | Wake, then take the update branch. |
+| 1 | 0 | Wake, but go back to observing without an update. |
+| 0 | 0 | No clock change to trigger this wait. |
+| 1 | 1 | No clock change to trigger this wait. |
 
-Hardware description languages often describe behavior procedurally. A Verilog `always` block or a VHDL process is not just a collection of wires. It has a sensitivity list, can suspend, can assign signals with delays, and can observe simulation time. The compiler needs a representation for this before it can decide whether the behavior is combinational, sequential, or simulation-only.
+It would be incorrect to replace the second probe with the first
+because the SSA operand names match. The intervening wait is precisely
+where the value can change. This table accounts for known binary
+transitions; do not use it as a complete table of SystemVerilog edges
+involving X or Z.
 
-LLHD provides that layer. It has a time type, signal references, probe and drive operations, process operations, wait terminators, and coroutine support. This lets CIRCT preserve event-queue semantics while still using MLIR regions, SSA values, symbols, and passes.
+## The update does not happen at the probe
 
-The implication is that LLHD is a staging dialect. Seeing LLHD usually means the compiler has not fully committed to structural registers, wires, muxes, or pure combinational expressions yet.
+On the rising branch, two extracts select the high three and low five
+bits. For `8'hB6` those are 5 and 22. Both drives have a delay produced
+by `llhd.constant_time <0ns, 1d>`. No physical nanoseconds elapse, but
+there is a delta step before the scheduled updates. This is how this
+lowering represents the nonblocking assignments.
 
-## Types And Attributes
+A useful thought experiment is to start with tag 2. A read made before
+the scheduled drive takes effect can still observe 2. After the update
+it should see 5, assuming no other driver. Replacing `llhd.drv` with
+`llhd.assign` changes when the write is visible. Conversely, treating
+one delta step as one **clock cycle** would insert an entire cycle of
+latency that the source never asked for.
+
+## Types and attributes
 
 LLHD defines `!llhd.time`, a simulation time type. A time value combines a real-time quantity, a delta step, and an epsilon slot. The real-time part represents physical time such as nanoseconds. The delta step models infinitesimal simulation steps. The epsilon value models an absolute time slot within a delta step, which is useful for SystemVerilog scheduling regions.
 
 LLHD also defines `!llhd.ref<T>`, a reference to a signal or variable carrying a nested type `T`. A signal operation returns a reference. Probe and drive operations use that reference to read from or write to the signal.
 
+`!llhd.net<T>` carries a net whose kind determines how multiple drivers are resolved. It is not interchangeable with a signal reference or the value read from it.
+
 The custom time attribute is `#llhd.time<...>`. For example, `#llhd.time<1ns, 0d, 0e>` represents a one-nanosecond time value with zero delta and zero epsilon. `llhd.constant_time` materializes such an attribute as an SSA value.
 
 Most payload data uses regular MLIR or CIRCT hardware types. Signals can carry integer types, arrays, structs, unions, and other hardware value types through `!llhd.ref<...>`.
 
-## Operation Inventory
+## Operation reference
 
-This checkout defines 24 `llhd` operations.
+::: {.op-index dialect="llhd"}
+:::
+
+The 32 operations separate time, signal and net updates, processes and suspendable calls.
 
 ### Time Operations
 
@@ -58,7 +105,7 @@ llhd.delay
 
 These operations are the part of LLHD that has no direct equivalent in ordinary combinational hardware. They preserve event-queue timing until the compiler can remove or lower it.
 
-### Signal Creation, Probing, Driving, And Projection
+### Signal Creation, Probing, Driving, and Projection
 
 ```text
 llhd.sig
@@ -73,15 +120,21 @@ llhd.sig.array_get
 llhd.sig.struct_extract
 ```
 
-`llhd.sig` creates a signal initialized with a value and returns a `!llhd.ref<T>`. `llhd.prb` probes a signal and returns its current value. `llhd.drv` drives a new value onto a signal after a time value, optionally guarded by an enable. `llhd.output` is a shorthand that creates a signal and continuously drives it from a value after a delay.
+`llhd.sig` creates a signal with an optional initial value and returns a `!llhd.ref<T>`. `llhd.prb` probes a signal and returns its current value. `llhd.drv` drives a new value onto a signal after a time value, optionally guarded by an enable. `llhd.output` is a shorthand that creates a signal and continuously drives it from a value after a delay.
 
 `llhd.global_signal` declares a symbol-visible global signal. `llhd.get_global_signal` gets a reference to such a global signal.
 
 The projection operations create references to parts of signals. `llhd.sig.extract` extracts a bit range from an integer signal. `llhd.sig.array_slice` gets a consecutive subrange from an array signal. `llhd.sig.array_get` gets one array element. `llhd.sig.struct_extract` gets a named struct field.
 
-For a beginner, the important distinction is that LLHD separates the signal reference from the value carried by the signal. `llhd.prb` reads the value. `llhd.drv` schedules a write.
+Use `llhd.assign` to update a signal immediately. With no initializer on `llhd.sig`, do not assume the first value is zero.
 
-### Processes And Terminators
+### Nets and their parts
+
+`llhd.net` creates a net with a resolution kind. `llhd.assign_net` supplies a driver without a delay; `llhd.prb_net` observes the value. The distinction matters when several sources connect to a net. Read the net kind before treating an assignment as a unique definition.
+
+`llhd.net.extract` selects a bit range, `llhd.net.array_get` one array element, `llhd.net.array_slice` a range of elements and `llhd.net.struct_extract` a field. They select parts of the **net**. Probing first and extracting from the resulting bits instead gives a value, no longer something to drive.
+
+### Processes and Terminators
 
 ```text
 llhd.process
@@ -114,17 +167,9 @@ llhd.return
 
 `llhd.return` returns from a coroutine to its caller.
 
-### Complete Op List
+## Transformations and conversions
 
-For reference, the exact LLHD operation names in this checkout are:
-
-```text
-llhd.call_coroutine, llhd.combinational, llhd.constant_time, llhd.coroutine, llhd.current_time, llhd.delay, llhd.drv, llhd.final, llhd.get_global_signal, llhd.global_signal, llhd.halt, llhd.int_to_time, llhd.output, llhd.prb, llhd.process, llhd.return, llhd.sig, llhd.sig.array_get, llhd.sig.array_slice, llhd.sig.extract, llhd.sig.struct_extract, llhd.time_to_int, llhd.wait, llhd.yield
-```
-
-## Transformations And Conversions
-
-The local checkout defines 10 LLHD passes. They do not form one mandatory pipeline, but they fit together as a lowering story from procedural/event-queue IR to structural hardware IR.
+The LLHD pass file defines eleven passes. They do not form one mandatory pipeline, but they fit together as a lowering story from procedural/event-queue IR to structural hardware IR.
 
 `llhd-wrap-procedural-ops` wraps procedural operations such as `func.call` and `scf` operations directly inside an `hw.module` body into `llhd.combinational` regions. This gives those operations an SSACFG region where inlining and control-flow conversion can work.
 
@@ -142,49 +187,43 @@ The local checkout defines 10 LLHD passes. They do not form one mandatory pipeli
 
 `llhd-mem2reg` promotes memory and signal slots into SSA values using reaching definitions and block arguments. It understands blocking-like drives, delta-delayed drives, and drive conditions.
 
+`llhd-hoist-nets` moves eligible net probes out of processes, avoiding redundant reads while preserving observations across waits.
+
 `llhd-hoist-signals` hoists probes and promotes drives to process results when doing so is semantically safe. It avoids moving probes that would change sampling behavior across `llhd.wait`.
 
 `llhd-combine-drives` combines scalar or field-level drives into aggregate drives. If drives cover all fields or elements of an aggregate signal, the pass can build a single aggregate value and drive the whole signal.
 
-The exact pass names covered in this chapter are:
+## Which observations can disappear?
 
-```text
-llhd-combine-drives, llhd-deseq, llhd-hoist-signals, llhd-inline-calls, llhd-lower-processes, llhd-mem2reg, llhd-remove-control-flow, llhd-sig2reg, llhd-unroll-loops, llhd-wrap-procedural-ops
+```bash
+circt-opt split-llhd.mlir --llhd-hoist-nets --llhd-sig2reg -o promoted.mlir
 ```
 
-## What It Implies
+In this example, `promoted.mlir` no longer needs separate nets for
+the two inputs. The wait still exists. Look at the value **passed along
+the edge** to the resume block. It preserves the old clock sample.
+The branch still tests the old and current levels, and the output drives
+still carry their delay. Counting probes is not enough to tell whether a
+sample was lost; track the value through block arguments too.
 
-Seeing `llhd.sig`, `llhd.prb`, and `llhd.drv` means the IR still has signal-reference semantics. A value is not simply computed and assigned; it may be probed from a signal and driven after a simulation time.
+Now compare `split-hw.mlir`. The complete frontend pipeline recognized
+the register pattern. Two `seq.firreg` operations share a clock of type
+`!seq.clock` and the two bit extracts survive. The intermediate
+experiment above is not the whole pipeline. Even adding `--llhd-deseq`
+alone to those two passes left a process in the tested input. A pass
+can require the structure produced by earlier normalization.
 
-Seeing `llhd.process` and `llhd.wait` means event-queue behavior is still explicit. The process may suspend and resume later based on observed values or time.
+When comparing traces, choose the same sampling instant on both sides.
+A testbench that observes the output in the clock-triggering region
+can report the old tag even when the logic is correct. Sample after
+the scheduled updates, as the [byte-stage testbench](../examples/circt/byte-stage-tb.sv)
+does, and also test a falling edge with different input data.
 
-Seeing `llhd.combinational` means some procedural logic has been isolated into an SSACFG region and may be ready for inlining, loop unrolling, control-flow removal, or conversion to ordinary combinational hardware.
+## Sources and tests
 
-Seeing `llhd.coroutine` means task-like behavior has not yet been inlined or otherwise lowered away.
-
-Seeing `llhd-deseq` in a pipeline means the compiler is trying to recognize sequential processes and emit concrete registers. Seeing `llhd-sig2reg`, `llhd-mem2reg`, or `llhd-hoist-signals` means the flow is trying to remove signal references and promote behavior into SSA or process results.
-
-## How To Read LLHD IR
-
-Start with signals. Find `llhd.sig` and `llhd.global_signal` operations, then trace probes and drives. A probe reads the signal's current value. A drive schedules a future value for the signal.
-
-Next, read time values. A `#llhd.time<0ns, 0d, 0e>` style value is not just a number. It carries physical time, delta, and epsilon scheduling information.
-
-Then inspect processes. A simple combinational-style process often waits on the same values it reads. A sequential process often compares current and past signal values or responds to edge-like conditions. A final process is simulation cleanup or end-of-run checking.
-
-Finally, check which passes have already run. If control-flow operations remain inside `llhd.combinational`, `llhd-unroll-loops` or `llhd-remove-control-flow` may still be needed. If `llhd.process` remains, `llhd-lower-processes` or `llhd-deseq` may not have recognized it yet.
-
-## Minimal Example
-
-This simplified fragment creates a signal, probes it, and drives a new value after zero time:
-
-```mlir
-%false = hw.constant false
-%true = hw.constant true
-%time = llhd.constant_time #llhd.time<0ns, 0d, 0e>
-%sig = llhd.sig name "flag" %false : i1
-%old = llhd.prb %sig : i1
-llhd.drv %sig, %true after %time : i1
-```
-
-Read this as "make a signal initialized to false, read its current value, and schedule true to be driven onto it." In lower structural IR, the compiler would prefer ordinary values, registers, wires, and muxes. LLHD keeps the event-queue meaning available until passes can prove how to lower it.
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/LLHD/LLHD.td)
+- [Immediate signal and net assignments](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/LLHD/LLHDOps.td#L322)
+- [LLHD pass definitions and anchors](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/LLHD/LLHDPasses.td)
+- [Why probes cannot be reused indiscriminately across a wait](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/LLHD/Transforms/hoist-nets.mlir)
+- [Signals that can and cannot be promoted](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/LLHD/Transforms/sig2reg.mlir)
+- [Recognizing register behavior](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/LLHD/Transforms/deseq.mlir)

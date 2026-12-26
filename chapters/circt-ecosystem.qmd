@@ -2,25 +2,93 @@
 
 # The CIRCT Dialect Ecosystem
 
-CIRCT is not one hardware dialect. It is a collection of cooperating dialects
-that let a compiler preserve the right hardware abstraction at each point in a
-design flow. Some dialects retain the meaning of a source language, some make
-scheduling decisions explicit, some provide a shared vocabulary for RTL, and
-others carry verification, simulation, debug, or emission intent alongside the
-design.
+A software function that adds two bytes usually returns an answer as
+soon as it finishes. A circuit designer has to settle more questions.
+What if the mathematical sum needs nine bits? When is a downstream block
+allowed to see the answer? What happens while the block is disabled?
+Which paths must still be observable in a simulation?
 
-That is the key to navigating CIRCT: **choose a dialect for the information it
-preserves**, not simply because it is "higher" or "lower" than another dialect.
-A single module can legitimately contain `hw` structure, `comb` expressions,
-`seq` registers, `verif` assertions, and `sv` emission-specific constructs at
-the same time.
+CIRCT is a collection of MLIR dialects and tools for designing, transforming
+and checking hardware. In a single circuit you can use [`hw`](circt-hw.md)
+to connect two modules, [`comb`](circt-comb.md) to decide the value of a
+signal, [`seq`](circt-seq.md) to remember it and [`sv`](circt-sv.md) to
+express how that register is implemented in SystemVerilog. The prefix on
+an operation tells you which of these questions it answers.
 
-::: {.callout-tip title="The shortest useful mental model"}
-Intent-rich dialects describe *what the designer meant*. Core dialects describe
-*the reusable hardware structure and behavior*. Backend dialects describe *how
-the result will be implemented, executed, or emitted*. Cross-cutting dialects
-keep verification and source meaning attached throughout that journey.
-:::
+## A circuit you can simulate
+
+Start with [byte-stage.mlir](../examples/circt/byte-stage.mlir) and
+[byte-stage-tb.sv](../examples/circt/byte-stage-tb.sv). The first file
+describes a circuit. The second is a **testbench**, a program that drives
+the circuit's inputs and checks the outputs. They are deliberately in
+different languages so the test does not simply reimplement the same
+MLIR construction.
+
+The design has two parts. `SatAdd` adds two unsigned bytes, limiting
+the result to 255. `ByteStage` stores that result on a rising clock edge
+when `enable` is true. A synchronous reset wins over the enable. Before
+reading any IR, predict this trace:
+
+| Rising edge | Reset | Enable | Inputs | Combinational sum after limiting | Stored value after edge |
+|---:|:---:|:---:|:---|---:|---:|
+| 1 | 1 | 1 | 250, 10 | 255 | 0 |
+| 2 | 0 | 1 | 250, 10 | 255 | 255 |
+| 3 | 0 | 0 | 2, 3 | 5 | 255 |
+| 4 | 0 | 1 | 2, 3 | 5 | 5 |
+| 5 | 1 | 0 | 2, 3 | 5 | 0 |
+
+The third edge is the important one. The adder's output has already
+changed to 5. The register **does not** take that value. Reading the
+operations as lines of a sequential software program would miss the
+distinction between a signal that is continuously computed and a stored
+value that changes only on an edge.
+
+### Watch one lowering decision
+
+With the CIRCT command-line tools on your path, run these commands from
+the manual root. The first verifies the design. The second changes the
+representation of the state while leaving the arithmetic visible.
+
+```bash
+circt-opt examples/circt/byte-stage.mlir
+circt-opt examples/circt/byte-stage.mlir --lower-seq-to-sv -o lowered.mlir
+```
+
+Find `seq.compreg.ce` in the first dump and `sv.alwaysff` in the second.
+The clock and reset have moved into the structure of a procedural block.
+The `comb.add` is still nine bits wide and the `hw.instance` still names
+the adder. A conversion can replace **one** family of operations without
+rewriting everything in the file. This is the same
+[dialect conversion idea](terminology/dialect-conversion.md) that lets a
+software compiler lower loops before arithmetic.
+
+### Check the emitted circuit
+
+Use `firtool` on the original file. It runs the emission pipeline, so
+you do not have to assemble the remaining passes by hand. The last two
+commands use Icarus Verilog, a separate simulator; the option for variable
+declarations selects SystemVerilog spelling it accepts.
+
+```bash
+firtool examples/circt/byte-stage.mlir --format=mlir --verilog \
+  --strip-debug-info --lowering-options=svVarDeclStyle=logic -o ByteStage.sv
+iverilog -g2012 -s tb -o stage-sim ByteStage.sv examples/circt/byte-stage-tb.sv
+vvp stage-sim
+```
+
+Look for `PASS: reset, hold, capture and all 65536 input pairs`. The
+bench calculates the expected sum in a wider integer and compares it
+with the registered output **after** the rising edge has taken effect.
+There are 256 possibilities for each input, so the arithmetic loop
+covers `256 * 256` pairs. It does not exhaust all sequences of control
+signals, prove that a physical design meets a clock frequency, or produce
+an FPGA bitstream.
+
+To make sure the test can detect a bug, change `hw.output %sat` to
+`hw.output %low` in a scratch copy, emit the HDL again and rebuild the
+simulation. The sum 260 now wraps to 4. The check at edge 2 should fail
+before the exhaustive loop even starts. A legal eight-bit output can
+still be the wrong circuit.
 
 ## The Abstraction Map
 
@@ -35,9 +103,9 @@ concerns that can accompany a design across several abstraction levels.
 %%{init: {"theme":"base","flowchart":{"curve":"basis","htmlLabels":true},"themeVariables":{"fontFamily":"system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif","fontSize":"17px","lineColor":"#607089","primaryTextColor":"#172033"}}}%%
 flowchart TB
   INTENT["<div style='width:540px'><b>1 · PRESERVE DESIGN INTENT</b><br/><br/><b>Source & language</b> · firrtl · chirrtl · moore · llhd<br/><b>Generation & scheduling</b> · calyx · handshake · pipeline · kanagawa · loopschedule · ssp</div>"]
-  CORE["<div style='width:540px'><b>2 · SHARE HARDWARE ABSTRACTIONS</b><br/><br/><b>Structure</b> · hw &nbsp; <b>Logic</b> · comb · hwarith &nbsp; <b>State</b> · seq · fsm<br/><b>Dynamic control</b> · dc &nbsp; <b>System composition</b> · esi · msft · om · interop</div>"]
+  CORE["<div style='width:540px'><b>2 · SHARE HARDWARE ABSTRACTIONS</b><br/><br/><b>Structure</b> · hw &nbsp; <b>Logic</b> · comb · hwarith &nbsp; <b>State</b> · seq · fsm<br/><b>Dynamic control</b> · dc &nbsp; <b>System composition</b> · esi · axi4 · msft · om · interop</div>"]
   TARGET["<div style='width:540px'><b>3 · IMPLEMENT, EXECUTE, OR EMIT</b><br/><br/><b>Optimize</b> · datapath · synth &nbsp; <b>Emit</b> · sv · emit · systemc<br/><b>Compile simulation</b> · arc</div>"]
-  CROSS["<div style='width:540px'><b>CROSS-CUTTING AT EVERY LEVEL</b><br/><br/><b>Verify & test</b> · verif · ltl · sim · rtg<br/><b>Preserve source meaning</b> · dbg</div>"]
+  CROSS["<div style='width:540px'><b>CROSS-CUTTING AT EVERY LEVEL</b><br/><br/><b>Verify & test</b> · verif · ltl · pir · sim · rtg · rtgtest<br/><b>Preserve source meaning</b> · dbg · probe</div>"]
 
   INTENT --> CORE
   CORE --> TARGET
@@ -72,7 +140,7 @@ construct that the generic hardware dialects should not model.
 
 ## Dialect Families
 
-### Source And Language Semantics
+### Source and Language Semantics
 
 These dialects retain the rules and concepts of an input language or
 event-driven hardware model. Use them while those source-level distinctions
@@ -93,7 +161,7 @@ still matter.
 These are not interchangeable source dialects. Choose the one that matches the
 frontend and the semantics that must survive parsing.
 
-### Hardware Generation And Scheduling
+### Hardware Generation and Scheduling
 
 These dialects preserve decisions that disappear once a design becomes plain
 RTL: resource allocation, concurrency, dataflow, pipeline stages, and the
@@ -142,13 +210,15 @@ module uses. In practice they divide responsibilities. An `hw.module` commonly
 contains `comb` logic feeding a `seq.compreg`, and an `fsm` or `dc` construct may
 later lower into that same combination.
 
-### System Composition And Design Metadata
+### System Composition and Design Metadata
 
 This family operates around and across compute blocks. It handles how blocks
 communicate, how tools describe them, and how external systems refer to them.
 
 - [`esi`](circt-esi.md) provides typed channels, bundles, services, buffering,
   host connectivity, and system manifests for hardware communication.
+- [`axi4`](circt-axi4.md) describes AXI4 ports, the individual channels and
+  interconnect components such as clock-domain crossings and crossbars.
 - [`msft`](circt-msft.md) carries support constructs and physical-design intent
   used by Microsoft-oriented flows, including placement and Tcl collateral.
 - [`om`](circt-om.md) is a typed object model for design metadata such as clocks,
@@ -160,7 +230,7 @@ Use these dialects when the problem is larger than the logic inside one block:
 connecting accelerators, preserving physical constraints, describing the
 system to software, or crossing a simulation boundary.
 
-### Implementation, Simulation, And Output
+### Implementation, Simulation, and Output
 
 These dialects move from logical hardware intent toward a chosen
 implementation, executable model, or emitted artifact.
@@ -182,7 +252,7 @@ implementation, executable model, or emitted artifact.
 backend." Core operations can be exported directly alongside SV operations,
 and `emit` may independently control how the resulting files are organized.
 
-### Verification, Testing, And Debug
+### Verification, Testing, and Debug
 
 These dialects describe how to check or understand hardware rather than only
 how to implement it.
@@ -191,11 +261,17 @@ how to implement it.
   symbolic values, formal problems, simulation tests, and contracts.
 - [`ltl`](circt-ltl.md) represents temporal sequences and properties over
   clocked behavior.
+- [`pir`](circt-pir.md) keeps properties and their sampling clocks explicit
+  for verification transformations.
 - [`sim`](circt-sim.md) represents simulator services such as printing, DPI,
   plusargs, files, queues, formatting, and simulation control.
 - [`rtg`](circt-rtg.md) describes randomized test templates, target resources,
   sequences, and instruction-oriented test generation. It does not represent
   synthesizable hardware.
+- [`rtgtest`](circt-rtgtest.md) is a test target for RTG. It supplies example
+  instruction and resource definitions, not a production processor model.
+- [`probe`](circt-probe.md) lets a design expose and read observed values
+  through a typed reference.
 - [`dbg`](circt-dbg.md) maps optimized IR values back to source variables,
   scopes, aggregates, arrays, and types for human-facing debug views.
 
@@ -203,7 +279,7 @@ Verification and debug are cross-cutting. Add them at the level where their
 meaning is clearest, then use the appropriate lowering or preservation passes
 as the implementation changes underneath them.
 
-## What Can You Build With CIRCT?
+## What Can You Build with CIRCT?
 
 CIRCT supports several distinct kinds of work:
 
@@ -225,12 +301,12 @@ CIRCT supports several distinct kinds of work:
 No single CIRCT pipeline does all of these. The dialect set is a toolbox from
 which a frontend or compiler flow selects the abstractions it needs.
 
-## Common Journeys Through The Stack
+## Common Journeys through the Stack
 
 The following paths are representative. Exact pass sequences and intermediate
 dialects vary with the frontend, chosen options, and CIRCT version.
 
-### Chisel Or FIRRTL To SystemVerilog
+### Chisel or FIRRTL to SystemVerilog
 
 ```text
 Chisel / .fir
@@ -245,7 +321,7 @@ FIRRTL is where source semantics, annotations, aggregates, and inference are
 resolved. The HW/Comb/Seq layer exposes reusable RTL structure. SV carries the
 remaining output-language constructs.
 
-### SystemVerilog To Core IR Or Simulation
+### SystemVerilog to Core IR or Simulation
 
 ```text
 SystemVerilog source
@@ -286,7 +362,7 @@ typed accelerator blocks and services
 The hardware output is only one product in this flow. Software APIs, manifests,
 placement constraints, and other collateral may be equally important.
 
-### Verification And Debug
+### Verification and Debug
 
 ```text
 design at any useful abstraction level
@@ -300,7 +376,7 @@ design at any useful abstraction level
 Verification is a parallel concern, not merely the final box in a lowering
 pipeline.
 
-## Which Dialect Should I Reach For?
+## Which Dialect should I Reach for?
 
 | If you need to... | Start with... | Why |
 |---|---|---|
@@ -322,7 +398,7 @@ pipeline.
 | Produce an executable hardware model | [`arc`](circt-arc.md) | It represents state transfer for compiled simulation. |
 | Preserve source-level debug views | [`dbg`](circt-dbg.md) | It connects source variables and types to lowered values. |
 
-## A Rule For Choosing The Right Level
+## A Rule for Choosing the Right Level
 
 Start with the highest-level dialect that directly represents the decisions you
 still want to change. Lower only when that information is no longer needed.
@@ -338,21 +414,20 @@ The chapters that follow use this map as their shared context. Read
 the reusable core; then choose the source, scheduling, integration,
 verification, or backend family that matches the flow you are trying to build.
 
-## A Potential Workflow Using CIRCT
+## From a model to an FPGA design
 
 Suppose you have a small FPGA board and a trained PyTorch model. You want to
 turn that model into a custom accelerator: not software running on a soft CPU,
 but actual multipliers, adders, registers, memories, and control logic placed in
 the FPGA fabric.
 
-This is possible, but it is important to be precise about what exists today.
-[Torch-MLIR](https://github.com/llvm/torch-mlir/blob/main/docs/architecture.md)
+[Torch-MLIR](https://github.com/llvm/torch-mlir/blob/31c2d8c91f22d7f1e62b9d8dac2b0e67ad29d3b1/docs/architecture.md)
 can bring a PyTorch program into MLIR and lower it to tensor-oriented dialects.
 CIRCT can lower suitable loop and control-flow programs through HLS dialects to
-SystemVerilog. The middle step---turning tensor operations into a particular
-scheduled, quantized, memory-aware hardware architecture---is not currently a
-turnkey torch-mlir-to-CIRCT pipeline. That step is the FPGA accelerator
-compiler you would be building.
+SystemVerilog. Neither step chooses a scheduled, quantized, memory-aware
+architecture for you. That middle step is a design and compiler project.
+The following stages are a design exercise, not a command sequence that
+ships with either project.
 
 ::: {.callout-important title="Scope: compile inference, not training"}
 The realistic first target is a frozen inference model: `model.eval()`, fixed
@@ -361,7 +436,7 @@ behavior. Training requires gradients, mutable optimizer state, much more
 memory, and a substantially larger compiler and runtime problem.
 :::
 
-### The End-To-End Shape
+### The End-to-End Shape
 
 ::: {.circt-ecosystem-map .circt-workflow-map}
 ```{mermaid}
@@ -440,7 +515,7 @@ contains the central problems of neural-network hardware: matrix
 multiplication, bias addition, activation, precision conversion, weights, and
 resource scheduling.
 
-### Stage 1: Capture And Normalize PyTorch
+### Stage 1: Capture and Normalize PyTorch
 
 The model first needs to become a closed graph. A PyTorch export or FX-based
 frontend captures tensor operations and constants. Torch-MLIR then represents
@@ -472,7 +547,7 @@ tensor<1x16xi8> input
 At this level, the compiler knows the computation but does not yet know how
 many FPGA multipliers to create or where any tensor is stored.
 
-### Stage 2: Quantize And Make Shapes Static
+### Stage 2: Quantize and Make Shapes Static
 
 Hardware needs finite widths and finite storage. Before HLS, the pipeline must:
 
@@ -492,7 +567,7 @@ For a first design, store the weights on chip. A tiny model can use constants,
 distributed ROM, or block RAM. A large model introduces an external-memory
 controller and a bandwidth problem that can dominate the arithmetic.
 
-### Stage 3: Choose The Accelerator Architecture
+### Stage 3: Choose the Accelerator Architecture
 
 Consider the first `16 × 8` linear layer. It needs 128 multiply operations per
 inference. The tensor IR does not say how those multiplications occupy space
@@ -523,7 +598,7 @@ This is the creative center of the compiler. Lowering tensor syntax without
 making these choices may produce loops, but it does not produce a useful FPGA
 architecture.
 
-### Stage 4: Lower Tensors To A Hardware-Ready Program
+### Stage 4: Lower Tensors to a Hardware-Ready Program
 
 After fusion, tiling, and architecture selection, upstream MLIR transformations
 can bufferize tensors and lower structured computation into explicit loops,
@@ -548,11 +623,11 @@ by every CIRCT HLS path. Unsupported math functions may need lookup tables or
 custom hardware operators, dynamic allocations must disappear, and memory
 layouts must match the capabilities of the selected lowering.
 
-### Stage 5: Select A CIRCT HLS Route
+### Stage 5: Select a CIRCT HLS Route
 
 There are two especially useful routes for this example.
 
-#### Static Scheduling Through Calyx
+#### Static Scheduling through Calyx
 
 ```text
 func + scf + arith + memref
@@ -573,7 +648,7 @@ CIRCT's `hlstool` contains a Calyx flow that lowers SCF to Calyx, compiles Calyx
 control through [`fsm`](circt-fsm.md), lowers to [`hw`](circt-hw.md), and then
 converts the result toward [`sv`](circt-sv.md).
 
-#### Dynamic Scheduling Through Handshake
+#### Dynamic Scheduling through Handshake
 
 ```text
 func + scf/cf + arith + memref
@@ -593,7 +668,7 @@ variable or decoupled latency.
 The official [CIRCT HLS documentation](https://circt.llvm.org/docs/HLS/)
 describes `hlstool` and points to integration tests that convert CF-level
 programs to Verilog. The CIRCT repository includes a
-[matrix multiplication Handshake test](https://github.com/llvm/circt/blob/main/integration_test/Dialect/Handshake/matmul/matmul.mlir)
+[matrix multiplication Handshake test](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/integration_test/Dialect/Handshake/matmul/matmul.mlir)
 that starts with `func`, `cf`, `arith`, and `memref`, invokes `hlstool
 --dynamic-hw --verilog`, and verifies the emitted design with cocotb. That does
 not make PyTorch-to-FPGA automatic, but it demonstrates that the lower half of
@@ -607,7 +682,7 @@ That makes this workflow suitable for learning and compiler development, but
 not yet a drop-in replacement for a vendor HLS product.
 :::
 
-### Stage 6: Build The RTL And Its Interface
+### Stage 6: Build the RTL and Its Interface
 
 After HLS, the dialect responsibilities become concrete:
 
@@ -637,7 +712,7 @@ For the first experiment, a ready/valid input stream and output stream are much
 simpler than a full external-memory subsystem. Inputs can be sent from a test
 bench or a small host controller, and all weights can remain on chip.
 
-### Stage 7: Verify At Every Boundary
+### Stage 7: Verify at Every Boundary
 
 Do not wait for a bitstream to discover a numerical or control bug. Keep a
 reference result and compare after every major lowering:
@@ -658,7 +733,7 @@ RTL simulation, and [`verif`](circt-verif.md) or [`ltl`](circt-ltl.md) for
 properties such as "an accepted input eventually produces exactly one
 output."
 
-### Stage 8: Produce The Bitstream
+### Stage 8: Produce the Bitstream
 
 Exported SystemVerilog is synthesizable source code, not yet an FPGA image. A
 board toolchain must still perform:
@@ -679,7 +754,7 @@ nextpnr. This stage determines whether the design actually fits and meets its
 clock constraint. If it does not, the useful feedback travels upward: reduce
 parallelism, change bit widths, add pipeline stages, or revise memory banking.
 
-### Evidence That The Larger Idea Works
+### Evidence That the Larger Idea Works
 
 The exact torch-mlir-to-CIRCT bridge proposed here is a compiler project, but
 PyTorch-to-FPGA compilation is not hypothetical.

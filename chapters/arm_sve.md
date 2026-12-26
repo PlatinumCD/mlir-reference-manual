@@ -1,81 +1,119 @@
 # `arm_sve` Dialect
 
-## Beginner Summary
+There are two samples left in an array. You have a vector
+instruction that can update at least four at a time. You don't
+know whether the processor running the program has room for four,
+eight or more. How can the loop handle exactly two samples
+without compiling a separate version for each vector width?
 
-The `arm_sve` dialect models operations for Arm SVE, the Arm Scalable Vector
-Extension. SVE is different from fixed-width SIMD because the hardware vector
-length is not baked into the program. The same program can run on machines with
-different SVE vector lengths.
+Arm's Scalable Vector Extension lets the program ask which lanes
+are active and execute selected operations under that **predicate**.
+The `arm_sve` dialect represents operations with these semantics.
+Two facts must be kept separate: how many lanes the register can
+hold, and which of those lanes participate in this operation.
+Neither tells you on its own what an inactive result contains.
 
-In MLIR, SVE values are usually represented with scalable vector types such as
-`vector<[4]xf32>` or `vector<[16]xi8>`. The square brackets mean the dimension
-is scalable. For example, `vector<[4]xf32>` means "4 times vscale lanes of
-f32", where the runtime hardware determines `vscale`.
+## Read the brackets, then the mask
 
-The `arm_sve` dialect is not a general-purpose vector dialect. It is a
-target-specific dialect used when the compiler has decided that certain vector
-operations should map to Arm SVE instructions or Arm SVE LLVM intrinsics.
+`vector<4xf32>` has four lanes. `vector<[4]xf32>` has
+`4 * vscale` lanes, where `vscale` is a positive runtime scale.
+For this example the mask has type `vector<[4]xi1>`, one boolean
+per data lane. A mask with a true prefix of length two looks
+like this at two possible widths:
 
-## Why This Dialect Exists
+| Scale | Number of floats | Mask |
+|---:|---:|---|
+| 1 | 4 | `T T F F` |
+| 2 | 8 | `T T F F F F F F` |
 
-The generic `vector` dialect can express scalable vectors, transfers, masks,
-and contractions without committing to one hardware instruction set. That is
-good for target-independent optimization, but eventually a compiler must choose
-target instructions.
+Here is [predicate.mlir](../examples/predicate.mlir). Instead of
+accessing memory, it fills the inputs with constants. That isolates
+the arithmetic's treatment of inactive lanes from the separate
+question of how to load the end of an array safely.
 
-The `arm_sve` dialect exists for that target-specific stage. It gives MLIR
-operations for SVE concepts that are awkward or too specific to keep in the
-generic `vector` dialect:
+```mlir
+func.func @main() -> f32 {
+  %two = arith.constant 2 : index
+  %mask = vector.create_mask %two : vector<[4]xi1>
+  %a = arith.constant dense<5.0> : vector<[4]xf32>
+  %b = arith.constant dense<2.0> : vector<[4]xf32>
+  %c = arith.constant dense<3.0> : vector<[4]xf32>
+  %sum = arm_sve.masked.addf %mask, %a, %b
+      : vector<[4]xi1>, vector<[4]xf32>
+  %r = arm_sve.masked.mulf %mask, %sum, %c
+      : vector<[4]xi1>, vector<[4]xf32>
+  %active = vector.extract %r[1] : f32 from vector<[4]xf32>
+  %inactive = vector.extract %r[2] : f32 from vector<[4]xf32>
+  %delta = arith.subf %active, %inactive : f32
+  return %delta : f32
+}
+```
 
-- Masked scalable arithmetic where inactive lanes keep the first operand.
-- SVE predicate storage rules around `svbool`.
-- Integer and BF16 matrix multiply-accumulate instructions.
-- Predicate selection and multi-vector zip operations used by SVE and SME
-  lowerings.
-- LLVM-intrinsic-like Arm SVE operations used near LLVM export.
+Track the two lanes on opposite sides of the boundary:
 
-## When It Matters
+| Lane | Active? | After the add | After the multiply |
+|---:|---|---|---|
+| 1 | Yes | `5 + 2 = 7` | `7 * 3 = 21` |
+| 2 | No | First input, 5 | First input of multiply, still 5 |
 
-Arm SVE matters when compiling vector code for AArch64 targets with scalable
-vector support.
+The return value is `21 - 5 = 16` at **either** vector length.
+The [operation description](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/ArmSVE/IR/ArmSVE.td)
+says inactive lanes preserve the first arithmetic operand. Here
+that operand is `%sum` in the multiply. Ordinary commutativity on
+active lanes alone isn't sufficient to justify swapping the
+operands when the inactive lanes are observed.
 
-Use `arm_sve` when:
+### A counterexample from this revision
 
-- You are lowering generic `vector` IR for an SVE-capable Arm target.
-- You need SVE-specific masked arithmetic semantics.
-- You need I8MM or BF16 matrix multiply-accumulate instructions.
-- You need to legalize SVE predicate loads, stores, and stack allocations before
-  LLVM lowering.
-- You are reading late-stage MLIR close to LLVM export and see
-  `arm_sve.intr.*` operations.
+Change the multiply's input order to `%mask, %c, %sum` in a scratch
+copy. According to the description, the inactive answer should
+now be 3, giving `21 - 3 = 18`. Yet with the pipeline below this
+build still returns 16. Inspect the scratch copy with
+`mlir-opt --canonicalize`: the constant has moved to the right of
+the multiply. The same operation definition also declares a
+`Commutative` trait. This is a concrete tension between the
+documented behavior and the transformation, not a general rule
+that an inactive lane is always 5.
 
-Avoid writing it too early when:
+When the result for inactive lanes matters, state it explicitly.
+[predicate-select.mlir](../examples/predicate-select.mlir) uses
+the swapped inputs, names the multiply's result `%product` and adds:
 
-- The IR can still be optimized in target-independent `vector` form.
-- The target may not be Arm SVE.
-- The operation is better represented as `arith`, `math`, `vector`, `linalg`,
-  or `arm_sme` until a lower stage.
+```mlir
+%r = arith.select %mask, %product, %c : vector<[4]xi1>, vector<[4]xf32>
+```
 
-## What It Means
+This version runs with the same commands below and returns 18.
+The select, not the accidental position of a constant in a
+particular build, now determines what is observed on inactive
+lanes. See [traits](terminology/trait.md) for why such a declaration
+is more than a comment.
 
-Seeing `arm_sve` means the compiler is specializing vector IR for Arm scalable
-vector hardware.
+## Check the behavior in a runner
 
-The main implication is that vector length is runtime-scalable. Code should not
-assume a fixed number of lanes. Instead, it should use scalable vector types and
-predicate masks.
+```bash
+mlir-opt examples/predicate.mlir --convert-vector-to-llvm=enable-arm-sve \
+  --convert-to-llvm --reconcile-unrealized-casts -o predicate-llvm.mlir
+mlir-translate --mlir-to-llvmir predicate-llvm.mlir
+```
 
-There are two layers of operations:
+The mask is constructed from a comparison against a limit. Look
+for the SVE `whilelt`, `fadd` and `fmul` intrinsics and the
+`<vscale x 4 x float>` result type. On a native **AArch64 host
+with SVE support**, the next command prints `1.600000e+01`:
 
-- User-facing `arm_sve.*` operations such as `arm_sve.sdot`,
-  `arm_sve.masked.addf`, and `arm_sve.convert_to_svbool`.
-- Lower-level `arm_sve.intr.*` operations that map closely to LLVM Arm SVE
-  intrinsics.
+```bash
+mlir-runner predicate-llvm.mlir --mattr=+sve --entry-point-result=f32
+```
 
-Most compiler pipelines prefer the first layer until LLVM export. The
-intrinsic layer is the bridge to LLVM.
+Change the mask length from 2 to 3 and rebuild. Lane 2 now
+participates, so the difference becomes zero. Change it to 1 and
+the difference is also zero, for a different reason: neither of
+the two observed lanes participates. A test that checks only
+one of these zero results would miss an implementation that
+ignores the predicate entirely.
 
-## Core Concepts
+## Core concepts
 
 ### Scalable Vector Types
 
@@ -88,7 +126,7 @@ SVE values use scalable vector types from the builtin/vector type system:
 
 The bracketed dimension is multiplied by `vscale` at runtime.
 
-### Predicates And svbool
+### Predicates and svbool
 
 SVE predicates are masks. MLIR models SVE predicate masks as scalable vectors of
 `i1`.
@@ -117,7 +155,7 @@ LLVM backend. The dialect therefore has conversion operations:
 
 These are critical for legal memory representation of predicate values.
 
-### Friendly Ops And Intrinsic Ops
+### Friendly Ops and Intrinsic Ops
 
 Many `arm_sve` operations have a friendlier operation and a corresponding
 intrinsic operation:
@@ -133,9 +171,12 @@ IR is already close to LLVM translation.
 
 ## Operations
 
-Arm SVE defines 42 operations.
+::: {.op-index dialect="arm_sve"}
+:::
 
-### Predicate And Storage Operations
+Arm SVE defines 44 operations.
+
+### Predicate and Storage Operations
 
 - `arm_sve.convert_to_svbool`: Converts an SVE predicate mask such as
   `vector<[4]xi1>` or `vector<2x[8]xi1>` to a full `svbool` shape with trailing
@@ -164,8 +205,12 @@ on inactive lanes.
 
 These are SVE-specific because inactive lane behavior is part of the operation.
 
-### Dot Product And Matrix Multiply Operations
+### Dot Product and Matrix Multiply Operations
 
+- `arm_sve.fmla`: Fused multiply-add by an indexed element. Each
+  128-bit segment uses the element at that index in its own
+  segment of the second source. Doubling the vector length
+  does not make all lanes read from the first segment.
 - `arm_sve.sdot`: Signed integer dot product and accumulate. It interprets
   signless integer operands as signed.
 - `arm_sve.udot`: Unsigned integer dot product and accumulate. It interprets
@@ -200,6 +245,7 @@ high-level IR.
 - `arm_sve.intr.mul`: Masked integer multiply intrinsic.
 - `arm_sve.intr.sdiv`: Masked signed integer divide intrinsic.
 - `arm_sve.intr.udiv`: Masked unsigned integer divide intrinsic.
+- `arm_sve.intr.fmla.lane`: Indexed multiply-add in its intrinsic form.
 - `arm_sve.intr.fadd`: Masked floating-point add intrinsic.
 - `arm_sve.intr.fsub`: Masked floating-point subtract intrinsic.
 - `arm_sve.intr.fmul`: Masked floating-point multiply intrinsic.
@@ -220,7 +266,7 @@ high-level IR.
 - `arm_sve.intr.zip.x2`: Two-way zip intrinsic.
 - `arm_sve.intr.zip.x4`: Four-way zip intrinsic.
 
-## Types And Attributes
+## Types and Attributes
 
 The dialect does not define custom MLIR types or attributes.
 
@@ -285,7 +331,12 @@ The C++ transformation entry points are:
 - `populateLegalizeVectorStoragePatterns`: Populates the storage legalization
   patterns used by `arm-sve-legalize-vector-storage`.
 
-## Conversions And Lowering Paths
+The transform descriptor
+`transform.apply_patterns.arm_sve.vector_contract_to_indexed_fmla`
+selects patterns for the indexed multiply-add case. A vector
+contraction by itself does not require that instruction.
+
+## Conversions and lowering
 
 Arm SVE does not have a standalone `convert-arm-sve-to-llvm` pass. Its LLVM
 lowering path is integrated with vector-to-LLVM conversion.
@@ -332,7 +383,7 @@ reconcile-unrealized-casts
 
 The exact pipeline depends on the surrounding dialects.
 
-## Example IR
+## More examples
 
 ### Signed Dot Product
 
@@ -370,7 +421,7 @@ module {
 Inactive lanes keep the first arithmetic operand, not an arbitrary passthrough
 value.
 
-### Predicate Conversion For Storage
+### Predicate Conversion for Storage
 
 ```mlir
 module {
@@ -384,7 +435,7 @@ module {
 
 This is the key idea behind legalizing smaller SVE predicates for memory.
 
-### Zip And Predicate Select
+### Zip and Predicate Select
 
 ```mlir
 module {
@@ -420,11 +471,11 @@ module {
 
 This op is already in the intrinsic-facing layer.
 
-## How To Use It
+## How to Use It
 
-As a beginner, do not start a compiler pipeline by inventing `arm_sve` IR. Start
-from `linalg`, `vector`, or another target-independent dialect. Let target
-selection and lowering decide when Arm SVE is appropriate.
+Keep contractions and loops in `linalg` or `vector` while choosing a
+target. Once you need a precise inactive-lane policy or a particular
+Arm instruction, check that the configured hardware supports it.
 
 Use direct Arm SVE ops when writing tests or target-specific lowering patterns:
 
@@ -441,7 +492,32 @@ When lowering to LLVM, enable Arm SVE support through vector-to-LLVM options
 and run storage legalization before final LLVM conversion if predicates or
 SVE-vector memory are involved.
 
-## Gotchas
+## Carry the lesson into a real loop
+
+Suppose a buffer has ten samples and the operation is a pointwise
+update. With four lanes, the starting offsets are 0, 4 and 8.
+With eight lanes they are 0 and 8. Both schedules finish with two
+active lanes. A vector-length-agnostic loop needs a runtime step,
+for example `4 * vector.vscale` in conceptual notation, and a
+predicate derived from the remaining element count.
+
+An unmasked load of the whole final vector followed by a masked
+add can already have read past the array. Use a memory operation
+with suitable mask or padding semantics, and guard the final
+store too. Conversely, if you later reduce the vector, the
+inactive lanes may still hold old values. Explicitly select a
+reduction identity or restrict the reduction to active lanes.
+Preserving a previous value is not the same as contributing zero.
+
+The example keeps the predicate local and returns only a
+scalar. That choice also avoids asking a generic JIT calling
+wrapper to load a short scalable predicate from memory. If
+predicates cross a storage boundary, inspect the
+`arm-sve-legalize-vector-storage` pass and the `svbool`
+conversion examples. A mask that is legal in a register isn't
+necessarily directly loadable using the same type.
+
+## Common mistakes
 
 - `vector<[4]xf32>` is not four lanes. It is `4 * vscale` lanes.
 - `vector<[16]xi1>` has special meaning as `svbool`, the full predicate
@@ -460,7 +536,7 @@ SVE-vector memory are involved.
 - `arm_sve.intr.*` ops are late-lowering artifacts. Seeing them early usually
   means the IR has become target-specific too soon.
 
-## What It Implies In A Compiler Pipeline
+## Pipeline decisions
 
 Arm SVE indicates target commitment. Once IR contains `arm_sve`, generic vector
 optimization may no longer apply cleanly because the operations encode specific
@@ -481,24 +557,24 @@ legality first. Many failures are not about the arithmetic operation itself,
 but about whether the predicate or scalable vector type can be represented
 legally at the next lowering stage.
 
-## Source Map
+## Source references
 
-- `mlir/include/mlir/Dialect/ArmSVE/IR/ArmSVE.td`: Dialect definition,
+- [`mlir/include/mlir/Dialect/ArmSVE/IR/ArmSVE.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/ArmSVE/IR/ArmSVE.td): Dialect definition,
   constraints, user-facing ops, and intrinsic-facing ops.
-- `mlir/lib/Dialect/ArmSVE/IR/ArmSVEDialect.cpp`: Dialect registration and
+- [`mlir/lib/Dialect/ArmSVE/IR/ArmSVEDialect.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/ArmSVE/IR/ArmSVEDialect.cpp): Dialect registration and
   generated op/type hookup.
-- `mlir/include/mlir/Dialect/ArmSVE/Transforms/Passes.td`: Arm SVE pass
+- [`mlir/include/mlir/Dialect/ArmSVE/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/ArmSVE/Transforms/Passes.td): Arm SVE pass
   definitions.
-- `mlir/lib/Dialect/ArmSVE/Transforms/LegalizeVectorStorage.cpp`: Predicate and
+- [`mlir/lib/Dialect/ArmSVE/Transforms/LegalizeVectorStorage.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/ArmSVE/Transforms/LegalizeVectorStorage.cpp): Predicate and
   scalable-vector storage legalization.
-- `mlir/lib/Dialect/ArmSVE/Transforms/LegalizeForLLVMExport.cpp`: Rewrites from
+- [`mlir/lib/Dialect/ArmSVE/Transforms/LegalizeForLLVMExport.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/ArmSVE/Transforms/LegalizeForLLVMExport.cpp): Rewrites from
   user-facing Arm SVE ops to intrinsic-facing ops for LLVM export.
-- `mlir/lib/Dialect/ArmSVE/Transforms/LowerContractToSVEPatterns.cpp`:
+- [`mlir/lib/Dialect/ArmSVE/Transforms/LowerContractToSVEPatterns.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/ArmSVE/Transforms/LowerContractToSVEPatterns.cpp):
   `vector.contract` lowering to I8MM and BF16 SVE operations.
-- `mlir/include/mlir/Dialect/ArmSVE/Transforms/Transforms.h`: Pattern
+- [`mlir/include/mlir/Dialect/ArmSVE/Transforms/Transforms.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/ArmSVE/Transforms/Transforms.h): Pattern
   population and LLVM export target configuration APIs.
-- `mlir/include/mlir/Dialect/ArmSVE/TransformOps/ArmSVEVectorTransformOps.td`:
+- [`mlir/include/mlir/Dialect/ArmSVE/TransformOps/ArmSVEVectorTransformOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/ArmSVE/TransformOps/ArmSVEVectorTransformOps.td):
   Transform dialect pattern descriptor operations.
-- `mlir/include/mlir/Conversion/Passes.td`: `convert-vector-to-llvm`,
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td): `convert-vector-to-llvm`,
   `convert-vector-to-arm-sme`, and Arm feature options that interact with
   ArmSVE lowering.

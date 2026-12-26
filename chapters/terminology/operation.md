@@ -1,252 +1,310 @@
 # Operation
 
-An MLIR operation is the smallest *owned unit of program meaning*. It is not
-merely an instruction. A module, a function declaration, a loop, a branch, a
-matrix multiplication, an allocation, and a machine instruction can all be
-operations. This single representation is what lets MLIR describe a program at
-many abstraction levels without switching to a different IR framework.
+A screen displays 250 units of brightness. Add 10 and an eight-bit
+counter wraps around to 4. For a brightness control we want the opposite
+behavior. The display should stay at its maximum of 255. The compiler
+needs two pieces of information from the addition, the low eight bits and
+whether the mathematical sum exceeded 255.
 
-The useful mental model is this: an operation is a typed node in a graph, with
-an optional nested program inside it. Its operands connect it to values already
-available; its results introduce values other operations may use; its attributes
-and properties record static facts; its regions hold nested control or bodies;
-and its verifier states the conditions under which the node is meaningful.
+One MLIR operation can produce both. This makes it a useful first example
+of how to read an operation, find its definition and decide when a pass
+can replace it.
 
 ```mlir
-%sum = arith.addi %left, %right : i32
-```
-
-This line creates one `arith.addi` operation. `%left` and `%right` are its
-operands, `%sum` is its result, and `i32` is the result type. In contrast, this
-operation owns an entire program fragment:
-
-```mlir
-scf.for %i = %c0 to %n step %c1 {
-  %x = memref.load %buffer[%i] : memref<?xi32>
-  memref.store %x, %output[%i] : memref<?xi32>
+func.func @saturating_add(%x: i8, %y: i8) -> i8 {
+  %max = arith.constant 255 : i8
+  %low, %carry = arith.addui_extended %x, %y : i8, i1
+  %answer = arith.select %carry, %max, %low : i8
+  return %answer : i8
 }
 ```
 
-`scf.for` is still one operation. Its loop body is stored in a region owned by
-that operation. That distinction is central: passes can reason about a loop as
-a single semantic object while still traversing its body when necessary.
+An **operation** is the unit of IR that a compiler can construct, inspect,
+move or replace. There are five in this example if we count the function
+itself. The body contains a constant, an extended addition, a selection
+and a return. The function owns all four through its body. The addition
+owns two results. It uses the function arguments without owning them.
+These two relationships, containment and data flow, answer different
+questions when a pass changes the program.
 
-## The Complete Shape Of An Operation
+## Name, summary and description
 
-The generic form makes the pieces visible when a custom syntax hides them:
+The name `arith.addui_extended` has a namespace, `arith`, and a mnemonic,
+`addui_extended`. Look for that mnemonic in
+[ArithOps.td](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Arith/IR/ArithOps.td#L314).
+The record is named `Arith_AddUIExtendedOp`. The generated C++ class is
+`mlir::arith::AddUIExtendedOp`. All three names point to the same operation
+kind. Searching for the printed name alone can miss the source because
+TableGen assembles the dialect prefix and mnemonic from separate records.
+
+MLIR calls this way of describing operations **ODS**, the Operation
+Definition Specification. TableGen reads the records at compiler build time
+and generates code and documentation. At runtime each occurrence of
+the addition is an *instance* with particular arguments, results and a
+source location. Many instances share one definition.
+
+The ODS `summary` is a short index entry. It tells us to expect a sum and
+an overflow bit. The `description` tells us exactly which overflow counts.
+For operands of width N, imagine adding them as unsigned numbers with one
+extra bit. The low N bits form the first result. The extra bit forms the
+second. Work through three cases at N = 8.
+
+| Inputs | Exact sum | Low byte | Carry | Output of the select |
+|---|---|---|---|---|
+| 12 and 10 | 22 | 22 | 0 | 22 |
+| 127 and 1 | 128 | 128 | 0 | 128 |
+| 250 and 10 | 260 | 4 | 1 | 255 |
+
+The middle row distinguishes unsigned carry from signed overflow. A
+signed eight-bit integer cannot represent positive 128, but this operation
+sets no carry. The type `i8` alone cannot settle the question. You need
+the operation's semantics. Neither the summary nor the long description
+is stored as a string on every addition.
+
+## Operands and the two result positions
+
+The **operands** of the addition are `%x` and `%y`. Each is a use of an
+existing SSA value. The **results** are new SSA definitions. Result zero
+is `%low` of type `i8`. Result one is `%carry` of type `i1`. Notice how the
+select rearranges them. It reads the carry first, then the maximum value,
+then the low byte. Position has meaning on both sides of a use.
+
+Open the [arithmetic lookup](../arith.md#operation-index) and
+filter for `addui overflow`. The definition calls the two results
+`sum` and `overflow`. Our program calls them `%low` and `%carry`.
+The first pair names fields in the operation definition; the
+second pair names values at one use of the operation. You can
+rename `%carry` to `%too_bright` throughout this function without
+changing the definition or the generated C++ accessor.
+
+To see this in the underlying representation, run
+`mlir-opt brightness.mlir --mlir-print-op-generic` on [the example file](../../examples/brightness.mlir).
+Here are the two central lines with descriptive operand names.
 
 ```mlir
-%0 = "arith.addi"(%left, %right) : (i32, i32) -> i32
+%pair:2 = "arith.addui_extended"(%x, %y) : (i8, i8) -> (i8, i1)
+%answer = "arith.select"(%pair#1, %max, %pair#0) : (i1, i8, i8) -> i8
 ```
 
-Conceptually, an operation has the following shape:
+`%pair:2` is a convenient way to name two separate results. `%pair#1`
+refers to the second one. There is no tuple extraction operation here.
+A pass can follow the uses of one result independently of the other.
+That is exactly what the simplification later in this chapter needs.
+
+Other operations choose different arities. A store can have zero results
+and still perform an essential write. A call can have as many arguments
+and results as its signature requires. In ODS, optional and variadic
+operand groups describe how the flat operand list splits into logical
+parts. When several groups can vary in size, generated accessors may
+consult segment sizes. Using the accessor for a group avoids guessing
+where the next group starts.
+
+## Attributes, properties and locations
+
+The constant in this function has no input SSA values. Its payload
+is the integer **attribute** `255 : i8`. It produces an SSA value so
+other operations can use that constant and a computed byte through the
+same operand API. A printer may show this payload as `-1 : i8`. Both
+spellings denote exactly eight one-bits. The saturating logic interprets
+that bit pattern as the maximum unsigned byte.
+
+With generic printing the constant can appear as follows.
+
+```mlir
+%max = "arith.constant"() <{value = -1 : i8}> : () -> i8
+```
+
+The part between `<{` and `}>` is the printed representation of the
+operation's **properties**. A registered operation may store inherent data
+in a generated C++ structure. A field in that structure can itself contain
+an attribute, as `value` does here. Separately, a dictionary in braces
+can carry discardable, dialect-qualified metadata. Consider a pass
+rebuilding a comparison. Losing a tracking annotation can damage profiling.
+Losing the predicate changes which inputs compare true. Use the generated
+accessors for the semantic fields, and decide separately which additional
+metadata the new operation should inherit.
+
+An operation also carries a **location**. It may point to a source
+expression or combine several origins. A pass replacing this entire
+calculation can preserve the location of the source expression that asked
+for saturation. See [Source Location and Source Maps](source-map.md) for
+a diagnosis where this choice determines which line a user sees.
+
+## Regions and successors
+
+Suppose computing one alternative required a memory read that is safe
+only when the carry is clear. `arith.select` chooses between *already
+available* values. Placing a load before that select would execute it even
+on the path where the value was unnecessary. We need control over which
+operations execute.
+
+```mlir
+func.func @lookup_or_max(%x: i8, %y: i8, %table: memref<256xi8>) -> i8 {
+  %low, %carry = arith.addui_extended %x, %y : i8, i1
+  %answer = scf.if %carry -> (i8) {
+    %max = arith.constant 255 : i8
+    scf.yield %max : i8
+  } else {
+    %pos = arith.index_castui %low : i8 to index
+    %byte = memref.load %table[%pos] : memref<256xi8>
+    scf.yield %byte : i8
+  }
+  return %answer : i8
+}
+```
+
+This variant looks up the sum in a table on the clear-carry path. With
+a table holding the identity mapping, it produces the original brightness
+values. A different table could implement a display correction. The full
+256-entry table makes every low byte a valid position. If the table had
+only 200 entries, checking the carry would still allow position 220.
+We would need a separate bound check.
+
+The `scf.if` operation owns two **regions**. Each contains the work to
+perform for one choice. Each `scf.yield` hands an `i8` back to the parent.
+The parent makes exactly one result available outside the regions.
+The memory read can stay inside the second region even though the
+returned value is needed outside.
+
+Lower with `--convert-scf-to-cf` and look for `cf.cond_br`. It names two
+**successors**, blocks in the surrounding region. The branch records
+which blocks control can reach. Ownership of those blocks stays with the
+region. A pass that moves a branch into another region must rebuild its
+control-flow edges. A pass that moves an entire `scf.if` must instead
+check the availability of values captured by its nested operations.
+
+## Traits, interfaces and effects
+
+The extended addition's definition declares `Commutative`. For this
+operation, swapping the inputs preserves both the sum and the carry. A
+generic simplifier can use that **trait** to put a constant on a preferred
+side. Swapping the data alternatives of the select would change the
+answer, so sharing two `i8` inputs is insufficient justification.
+
+An **interface** supplies methods that generic code can call. For example,
+a pass interested in memory can query `MemoryEffectOpInterface`. The
+extended addition declares `Pure`, combining freedom from memory effects
+with permission to speculate. The table load reads memory. Moving it
+across a write to the same element can change the byte observed. Moving
+it to a path where its address is invalid can also introduce a fault.
+Memory effects and permission to execute early answer different questions.
+The [Side Effects](side-effects.md) chapter works through that distinction.
+
+## Builders and generated C++ methods
+
+In C++, an `Operation *` exposes generic structure. A typed wrapper
+provides the names used by the operation definition. Suppose a pass has
+an `OpBuilder` named `builder` with an insertion point before the intended
+user, a location `loc` and two available values `x` and `y` of type `i8`.
+
+```cpp
+auto add = mlir::arith::AddUIExtendedOp::create(builder, loc, x, y);
+mlir::Value low = add.getSum();
+mlir::Value carry = add.getOverflow();
+mlir::Operation *node = add.getOperation();
+```
+
+The **builder** in the ODS record takes the sum type from the left operand
+and derives the corresponding boolean shape for the carry. With two
+`vector<4xi8>` operands, the intended results are `vector<4xi8>` and
+`vector<4xi1>`. Each lane gets its own carry. A single scalar flag would
+lose which lanes to clamp.
+
+`getSum()` and `getOverflow()` are generated from the named results.
+`node->getResult(1)` reaches the same carry through the generic API.
+The wrapper holds a reference to the underlying operation. Erasing that
+operation invalidates the wrapper and handles to its results.
+
+ODS also permits **extra C++ methods**. In this example
+`extraClassDeclaration` declares `getIterationShapeToUnroll()`. Its
+[implementation](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Arith/IR/ArithOps.cpp#L563)
+returns the vector shape for a vector sum and no shape for a scalar.
+A user of the vector unrolling interface can ask the question without
+writing a separate test for every arithmetic operation. That method
+computes an answer on demand. It contributes no new operand or stored
+attribute to the printed addition.
+
+The [picture lab](dialect.md#build-the-picture-dialect) puts
+generated and handwritten methods next to each other in a much
+smaller record. `getLimitAttr()` is generated from the field
+named `limit`. `getSignedLimit()` is an extra method that reads
+the signed integer from that attribute. You can put a breakpoint
+in the latter without changing any MLIR syntax.
+
+## Verifier, parser and printer
+
+The **parser** reads the spelling and resolves names such as `%x`.
+The **assembly format** explains how a compact spelling maps to fields.
+The addition prints two operands and two result types. Its type
+relationship allows the parser to recover the operand types from the sum.
+The **printer** performs the other direction and may choose fresh names.
+
+Try changing the sum type in the example to `i16` while leaving the
+arguments as `i8`. The custom parser now expects `%x` to be an `i16`
+and reports the conflict with its declaration. To isolate a different
+error, keep the operands explicit in generic form and request an
+inconsistent sum type.
 
 ```text
-operation name
-  operands       values consumed from the enclosing scope
-  results        new SSA values produced by the operation
-  attributes     immutable compile-time data in an attribute dictionary
-  properties     structured inherent data, stored separately from attributes
-  regions        nested CFGs or structured bodies
-  successors     destination blocks for explicit branches
-  location       source or generated-code provenance
+%pair:2 = "arith.addui_extended"(%x, %y) : (i8, i8) -> (i16, i1)
 ```
 
-Not every operation uses every field. `arith.addi` has operands and one result,
-but no regions or successors. `func.func` has attributes and one region. A
-`cf.cond_br` has operands and successors but normally no results or regions.
-An operation must not be judged by how instruction-like its printed form looks.
+The text describes a possible operation layout. The operation's
+**verifier** rejects the unequal input and sum types. ODS generates
+checks from constraints such as `AllTypesMatch`. More complicated
+operations can define custom verification methods for relationships
+that depend on several fields or the contents of a region.
+Builders make common cases convenient, but a transformation can still
+supply inconsistent operands. Run verification close to the edit.
 
-### Names Define Ownership, Not Just Spelling
+## Folder and canonicalization patterns
 
-Operation names conventionally have the form `dialect.mnemonic`, such as
-`tensor.extract`, `gpu.launch`, or `llvm.call`. The prefix identifies the
-dialect that defines the operation’s verification rules, builders, parsing,
-printing, and semantics. Two operations with similar names from different
-dialects are not automatically interchangeable: `tensor.extract` reads a
-value-like tensor, while `memref.load` reads mutable storage and therefore has
-different ordering and aliasing implications.
+Change the right operand to a constant zero of type `i8`. For every
+defined byte `x`, the sum is `x` and the unsigned carry is false.
+The [folder](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Arith/IR/ArithOps.cpp#L576)
+can report both replacements, one existing value and one constant
+attribute. The surrounding infrastructure can materialize a constant
+operation when a user needs an SSA value. It can then simplify the
+select. No new arithmetic expression is needed.
 
-Operation names are stable IR identifiers, not C++ class names. In C++, an
-operation is usually represented by a generated wrapper such as
-`arith::AddIOp`; generic tooling may instead work with the base `Operation`
-class and inspect its `OperationName`. This is why a generic pass can walk an
-unknown dialect without hard-coding every operation class.
-
-## Operands And Results Form The Dataflow Graph
-
-An operand is a use of a `Value` already defined in a valid enclosing scope. A
-result is a new SSA definition. The operation owns its results, but it does not
-own its operands: those values belong to the operations or blocks that defined
-them.
+Now leave both inputs unknown but return only the low byte.
 
 ```mlir
-%a = arith.constant 4 : i32
-%b = arith.constant 5 : i32
-%c = arith.addi %a, %b : i32
-%d = arith.muli %c, %b : i32
-```
-
-The graph is `%a` and `%b` into `addi`, then `%c` and `%b` into `muli`. There
-is no mutable variable named `%c`; its printed name is just a readable handle
-for one definition. Replacing all uses of `%c` means rewriting graph edges, not
-assigning to a variable.
-
-Results may be zero, fixed-count, variadic, or variadic in groups. A store has
-zero results because its observable outcome is an effect on memory. An
-operation can return several values without inventing a tuple:
-
-```mlir
-%quotient, %remainder = arith.divui_extended %x, %y : i32
-```
-
-The operation definition determines result arity and type relationships. A
-verifier might require the two operands and result to have the same integer
-type, or it may infer result types from operands. Never infer a semantic rule
-from punctuation alone; consult the dialect operation definition or generated
-dialect documentation.
-
-## Static Data: Attributes And Properties
-
-Attributes are immutable compiler-time objects, not values that flow through
-the program. A symbol name, a comparison predicate, an affine map, a dense
-constant payload, and a fast-math flag are all examples. They normally print in
-an operation’s attribute dictionary or in its custom syntax.
-
-```mlir
-%c = arith.constant 42 : i64
-%cmp = arith.cmpi sgt, %x, %c : i64
-```
-
-`42` is represented by an attribute in the constant operation. `sgt` is an
-attribute selecting the comparison predicate. Neither is an SSA operand. If a
-predicate must be calculated at runtime, it needs to be represented by a value
-and operations that define its behavior instead.
-
-Properties are a newer representation for operation-specific structured data.
-They have much the same conceptual role as *inherent* attributes, but MLIR can
-store and access them through generated C++ property structures rather than
-through the generic attribute dictionary. This is an implementation and API
-improvement, not a new runtime data channel. When learning IR, treat a property
-as static operation configuration; when writing dialect code, follow the local
-dialect’s ODS pattern rather than mixing properties and attributes casually.
-
-## Regions And Successors Describe Control Structure
-
-Regions provide lexical nesting. A region contains blocks; blocks contain
-operations. Function bodies, loop bodies, conditional branches, GPU kernels,
-and transform programs are all commonly modeled as regions. An operand used in
-a nested region must be visible from an enclosing scope or be introduced as a
-block argument.
-
-```mlir
-%answer = scf.if %predicate -> (i32) {
-  %one = arith.constant 1 : i32
-  scf.yield %one : i32
-} else {
-  %zero = arith.constant 0 : i32
-  scf.yield %zero : i32
+func.func @wrapping_add(%x: i8, %y: i8) -> i8 {
+  %low, %carry = arith.addui_extended %x, %y : i8, i1
+  return %low : i8
 }
 ```
 
-`scf.if` owns two regions. Each region has a terminating `scf.yield`; the
-yielded values become the results of the enclosing operation. This is not an
-implicit convention: the operation verifier enforces the relationship between
-the result types and the yielded values.
+Run `mlir-opt --canonicalize` on this version. The result contains
+`arith.addi`. The inputs still vary, so there is no constant answer.
+A [canonicalization pattern](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Arith/IR/ArithCanonicalization.td#L148)
+checks that the carry has no uses and builds the cheaper expression for
+the low bits. The original brightness function fails that match because
+the carry controls its select. Try the 250-plus-10 case again to see the
+mistake an unconditional replacement would introduce.
 
-Successors instead model explicit control-flow edges between blocks. A
-`cf.cond_br` owns two successor references and may pass values to block
-arguments at each destination. Structured control-flow operations often use
-regions and dedicated terminators rather than raw successors; lower-level
-control-flow dialects expose successors directly. Both forms are operations,
-but they preserve different amounts of structure for later passes.
+Return to the [arithmetic lookup](../arith.md#operation-index).
+Search for `addui fold` and inspect `Arith_AddUIExtendedOp`. The
+two custom hooks, `fold` and `getCanonicalizationPatterns`, explain
+why one pass could perform both experiments. The first can replace
+a sum with an existing operand. The second registers a pattern that
+can build a different operation. Neither field says the rewrite
+will succeed on every input. For that you had to check the right
+operand in one experiment and the uses of the carry in the other.
 
-## Traits, Interfaces, And Effects
+## Follow both results through lowering
 
-Traits and interfaces let generic infrastructure ask useful questions without
-knowing a dialect’s exact operation names. A trait is generally a declarative,
-static fact attached to an operation definition: `IsTerminator`,
-`SameOperandsAndResultType`, or `Symbol` are typical examples. Traits can also
-contribute verification or helper behavior.
+In this example, `mlir-opt brightness.mlir --convert-to-llvm`
+turns the extended add into an LLVM intrinsic returning a single structure.
+Two `llvm.extractvalue` operations recover fields 0 and 1. The select still
+uses field 1 to choose between 255 and field 0. Counting results by eye
+can be misleading across a conversion. Tracking each result to its
+consumer shows whether the information survived.
 
-An interface is a C++ contract that an operation can implement. For example,
-the memory-effects interface lets analysis ask whether an operation reads,
-writes, allocates, or frees a resource. Call and region interfaces similarly
-give generic infrastructure a way to reason about behavior. Interfaces are
-important because a pass should usually ask “does this operation write memory?”
-rather than maintain a fragile list of every store-like operation across every
-dialect.
-
-Effects are semantic facts, not decoration. An `arith.addi` is normally pure;
-two identical adds can often be merged. A `memref.store` writes memory; moving
-or deleting it may change the program. A call may have unknown effects until
-an interface, summary, or interprocedural analysis proves otherwise. The
-difference drives dead-code elimination, code motion, common-subexpression
-elimination, and many transformation legality decisions.
-
-## Construction, Verification, And Simplification
-
-In dialect source, an operation is normally declared in ODS/TableGen. The
-declaration specifies operands, results, attributes, regions, traits,
-interfaces, assembly format, and generated accessors. It may also declare:
-
-- **builders**, which construct valid-looking operation instances from C++;
-- **a verifier**, which checks constraints requiring more than local type
-  matching;
-- **a folder**, which can replace an operation with constants or existing
-  values during local simplification;
-- **canonicalization patterns**, which express semantics-preserving rewrites.
-
-Builders are convenience APIs, not a substitute for verification. A builder
-can make a malformed operation if its inputs are invalid or if a hand-written
-builder omits a required invariant. Verifiers are the boundary that protects
-the rest of the compiler from malformed IR. In debug builds and tools, call or
-enable verification after constructing nontrivial IR; a transformation that
-leaves invalid IR behind may fail much later in an unrelated pass.
-
-For example, a binary arithmetic operation may verify element-type and shape
-compatibility, fold a constant expression, and canonicalize an algebraic
-identity. These are separate mechanisms. Folding is local and often
-constant-driven; canonicalization is pattern-based and can replace a larger
-expression. Neither gives permission to apply a mathematically appealing
-rewrite that changes overflow, NaN, rounding, aliasing, or side-effect
-semantics.
-
-## Reading And Writing Operations
-
-Every operation has a generic textual representation. Dialects may also use a
-declarative assembly format or custom parser/printer methods to make the
-common form concise. The generic form is invaluable when learning a new
-operation because it exposes the exact operand list, result types, attributes,
-successors, and regions without relying on a friendly syntax.
-
-```mlir
-%0 = "arith.addi"(%left, %right) : (i32, i32) -> i32
-```
-
-When writing a pass, prefer generated accessors such as `getLhs()` and
-`getRhs()` for known operation classes, and use generic operand/result APIs
-when the pass intentionally works across dialects. Do not parse printed MLIR
-text to learn an operation’s fields; the in-memory IR API and interfaces are
-the authoritative representation.
-
-## A Practical Reading Routine
-
-When encountering an unfamiliar operation, answer these questions in order:
-
-1. What dialect owns it, and what abstraction does that dialect preserve?
-2. Which inputs are SSA operands and which facts are static attributes or
-   properties?
-3. What values does it define, and what types or shape relationships must hold?
-4. Does it own regions or name CFG successors?
-5. What effects, traits, and interfaces constrain transformations around it?
-6. What does its verifier guarantee and what does its terminator require?
-
-That routine turns a line of opaque IR into a semantic object a compiler pass
-can safely analyze or transform.
-
-## Related Concepts
-
-Continue with [Value](value.md), [Type](type.md), [Attribute](attribute.md),
-[Region](region.md), [Trait](trait.md), [Interface](interface.md), and
-[Verification](verification.md).
+This is a way to approach any unfamiliar operation. Find the definition,
+trace one example through its results, and change one assumption to see
+what verification or simplification depends on it. Continue with
+[Dialect](dialect.md) for registration, [Value](value.md) for use lists,
+or the [ODS reference](https://mlir.llvm.org/docs/DefiningDialects/Operations/)
+for the full set of declaration fields.

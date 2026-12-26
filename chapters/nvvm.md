@@ -1,90 +1,147 @@
 # `nvvm` Dialect
 
-## Beginner Summary
+A kernel should write the numbers 0 through 127. Instead the
+first 32 slots look right and the other 96 have never been
+touched. This is a useful moment to read NVVM. You can ask a
+precise question about the address calculation: does it use
+only the thread's position **inside a block**, or does it also
+include the block's position in the grid?
 
-The `nvvm` dialect is MLIR's NVIDIA-specific GPU target dialect.
+The `nvvm` dialect extends the [LLVM dialect](llvm.md) with
+operations and attributes for NVIDIA devices. It gives names
+to special registers, synchronization operations, address-space
+sensitive instructions and kernel metadata. At this level, a
+matrix multiply may already be a particular intrinsic, and a
+high-level `gpu.global_id` can become an ordinary expression over
+several hardware quantities. It is a convenient place to examine
+those commitments before generating device code.
 
-It models operations that are close to NVIDIA's NVVM IR, LLVM NVPTX intrinsics,
-and PTX instructions. Generic GPU concepts such as blocks, threads, barriers,
-warp collectives, async copies, tensor-core instructions, and special registers
-become concrete NVIDIA operations in this dialect.
+## Derive a global index
 
-Think of `nvvm` as the point where the compiler has stopped saying "some GPU"
-and has started saying "NVIDIA GPU with a particular PTX/NVVM feature set."
+Here is [sequence.mlir](../examples/sequence.mlir). It is a
+device module, with no host allocation or launch. Assume a
+one-dimensional grid of **four blocks of 32 threads** and a
+writable allocation of 128 `i32` elements in global memory. The
+known block size is a promise about the launch, not a request for
+the compiler to add a bounds test.
 
-Most users should not start a pipeline by writing NVVM. Higher-level IR usually
-flows through `gpu`, `nvgpu`, `vector`, `math`, and `llvm` first, then lowers to
-`nvvm` before final LLVM/PTX emission.
-
-## Why This Dialect Exists
-
-Generic GPU IR is intentionally portable. For example, `gpu.thread_id x` means
-"the current thread's x coordinate" without committing to CUDA, HIP, SPIR-V, or
-any specific target.
-
-NVIDIA GPUs have many target-specific features that need a lower-level
-representation:
-
-- PTX special registers such as thread id, block id, lane id, warp id, timers,
-  and cluster ids.
-- NVIDIA-specific warp collectives such as shuffle, vote, match, elect, and
-  redux.
-- CTA, warp, cluster, proxy, and memory barrier instructions.
-- `cp.async`, TMA, and mbarrier operations.
-- WMMA, MMA, WGMMA, sparse MMA, block-scale MMA, and fifth-generation tensor
-  core operations.
-- NVVM address spaces and kernel attributes.
-- Inline PTX escape hatches for instructions that are not represented directly.
-
-The `nvvm` dialect exists so MLIR can represent those NVIDIA-specific decisions
-while still keeping the IR typed, verifiable, and connected to the rest of the
-MLIR lowering pipeline.
-
-## When It Matters
-
-The `nvvm` dialect matters late in a CUDA/NVIDIA GPU compilation pipeline.
-
-Typical pipeline shape:
-
-```text
-linalg / tensor / scf / vector
-  -> tiling, mapping, vectorization, bufferization
-  -> gpu.module / gpu.func / gpu.launch_func
-  -> nvgpu for NVIDIA-specific structured GPU operations
-  -> convert-gpu-to-nvvm
-  -> convert-nvgpu-to-nvvm
-  -> convert-math-to-nvvm
-  -> llvm-optimize-for-nvvm-target
-  -> convert-nvvm-to-llvm
-  -> LLVM dialect translation and NVPTX/PTX code generation
+```mlir
+gpu.module @counters {
+  gpu.func @sequence(%out : memref<128xi32, 1>) kernel
+      attributes {known_block_size = array<i32: 32, 1, 1>} {
+    %id = gpu.global_id x
+    %value = arith.index_cast %id : index to i32
+    memref.store %value, %out[%id] : memref<128xi32, 1>
+    gpu.return
+  }
+}
 ```
 
-It is also the dialect you inspect when debugging whether GPU lowering selected
-the right NVIDIA primitive: the right special register, memory space, barrier,
-async copy, or tensor-core instruction should be visible here.
+```bash
+mlir-opt examples/sequence.mlir \
+  --pass-pipeline='builtin.module(gpu.module(convert-gpu-to-nvvm,canonicalize,cse))'
+```
 
-## When To Use It
+The nested pipeline matters: it targets the device module inside
+the outer builtin module. Find `llvm.store` and work backwards
+through its address, past `llvm.getelementptr` to the add and
+multiply. These are the three reads that feed them:
 
-Use `nvvm` when your IR already targets NVIDIA GPUs and must express a PTX or
-NVVM-specific operation.
+| Register read | Meaning | Example value |
+|---|---|---|
+| `nvvm.read.ptx.sreg.ctaid.x` | Which block am I in? | 2 |
+| `nvvm.read.ptx.sreg.ntid.x` | How many threads span x in this block? | 32 |
+| `nvvm.read.ptx.sreg.tid.x` | Which thread am I along x in this block? | 5 |
 
-Use it for:
+Block numbers start at zero. Two whole blocks precede this one,
+so its thread 5 writes `2 * 32 + 5 = 69`. The index is in
+**elements**; the byte displacement for a four-byte element is
+276. Multiplying by four yourself before indexing the memref would
+scale twice.
 
-- Reading NVIDIA special registers.
-- Representing CUDA/NVIDIA warp-level collectives.
-- Expressing CTA, warp, cluster, memory, proxy, and mbarrier synchronization.
-- Modeling asynchronous copies and tensor memory accelerator operations.
-- Lowering NVIDIA matrix instructions such as WMMA, MMA, WGMMA, and tcgen05.
-- Carrying NVVM address spaces, target attributes, and kernel metadata.
-- Emitting inline PTX for NVIDIA instructions that need a direct escape hatch.
+In the generated function the 32-bit register values are extended
+for the address calculation. The stored data is truncated back
+to 32 bits. These conversions serve different consumers: the
+pointer calculation needs an index and the buffer holds `i32`.
+Here all 128 values fit in both. For large grids revisit the
+arithmetic width as well as the final stored type.
 
-Do not use `nvvm` as the first representation of portable GPU work. Start with
-`gpu`, `scf`, `vector`, `linalg`, or `nvgpu` where possible, then lower to
-`nvvm` when the target is known.
+### Diagnose a repeated block
 
-## Core Concepts
+Trace thread 5 in each block. Its correct indices are 5, 37, 69
+and 101. Replacing `gpu.global_id` with `gpu.thread_id` gives
+5 four times. Four writers would contend for the same address
+and other positions would never be initialized. A test launch of
+just **one block** hides the error completely.
 
-### NVVM Is Target-Specific
+Try that substitution in a scratch copy and inspect the result
+without launching it. After cleanup the block ID and block size
+are no longer needed. Adding a barrier would not restore the
+missing term in the address.
+
+## Find the index in PTX
+
+With the NVPTX backend enabled, request assembly instead of a
+compiled binary. This part does not require an NVIDIA device.
+
+```bash
+mlir-opt examples/sequence.mlir \
+  --gpu-lower-to-nvvm-pipeline='cubin-chip=sm_80 cubin-format=isa'
+```
+
+Open the `assembly` string in `gpu.binary`. In this build the
+multiplication uses `mul.wide.u32` with an immediate 32. The load
+of the block width disappeared. More surprisingly, the addition
+became `or.b64`. Did the compiler change the calculation?
+
+Write 64 and 5 in binary: `1000000` and `0000101`. Every block
+base is a multiple of 32, so its low five bits are zero. Every
+local ID is less than 32, so **only** those five bits can be set.
+There is no possible carry. Bitwise OR produces `1000101`, or 69,
+the same result as addition. The next shift by two makes the byte
+offset 276. The `st.global.b32` stores the index, not that offset.
+Compare the [AMD instruction sequence](rocdl.md#read-the-amd-instructions)
+for the same source.
+
+This reasoning depends on the known extent. For width 24, block
+1 and local ID 8, the sum is 32 but `24 | 8` is 24. Do not replace
+the addition by OR in the general algorithm.
+
+## Run and check the kernel
+
+[run-sequence.mlir](../examples/run-sequence.mlir) adds a host
+function around the same kernel. The host fills device memory with
+`-1` before the launch. No valid output is negative, so even an
+unwritten slot at index zero can be detected. After copying the
+buffer back, the host counts positions where `actual[i] != i`.
+
+On Linux this command needs a compatible NVIDIA GPU and driver,
+a build with NVPTX and `MLIR_ENABLE_CUDA_RUNNER=ON`, and
+`MLIR_LIB` set to the directory containing `libmlir_cuda_runtime.so`.
+
+```bash
+mlir-opt examples/run-sequence.mlir --gpu-async-region \
+  --gpu-lower-to-nvvm-pipeline='cubin-chip=sm_80 cubin-format=isa' |
+  mlir-runner --shared-libs="$MLIR_LIB/libmlir_cuda_runtime.so" \
+    --entry-point-result=i32
+```
+
+The driver compiles the embedded PTX for the device. The
+[async region pass](gpu.md#when-may-the-host-read-the-result)
+makes the stream dependencies explicit for this lowering. The
+integer printed by `mlir-runner` is the **number of mismatches**,
+not the last value written. With four blocks it is `0`.
+
+In a scratch copy, change only `%blocks` from 4 to 3. Predict
+the count before running again. Indices 0 through 95 are written,
+but the last 32 slots still contain `-1`. The result is `32`.
+This is a safe way to test the checker: launching *more* than
+four blocks would write past the allocation because the kernel
+has no bounds guard.
+
+## Core concepts
+
+### NVVM is Target-Specific
 
 `nvvm` is not a portable GPU abstraction. It represents NVIDIA semantics.
 
@@ -97,7 +154,7 @@ That has two consequences:
 The `#nvvm.target` attribute can verify whether the operations in a GPU module
 are compatible with the selected chip.
 
-### It Depends On The LLVM Dialect
+### It Depends on the LLVM Dialect
 
 The NVVM dialect depends on the LLVM dialect. You will frequently see:
 
@@ -127,7 +184,7 @@ You may also see the attribute form, such as `#nvvm.memory_space<global>` or
 `#nvvm.memory_space<shared>`, when memory space metadata is carried as an
 attribute.
 
-### Kernel And Target Metadata
+### Kernel and Target Metadata
 
 The dialect defines attributes used to mark NVIDIA kernels and tune launches:
 
@@ -171,7 +228,7 @@ It is useful for target features that need an exact PTX instruction before a
 structured MLIR op exists. It is also a tradeoff: inline PTX is less portable,
 harder for MLIR to analyze, and usually belongs at the very end of lowering.
 
-## Types And Attributes
+## Types and Attributes
 
 The dialect does not introduce a large standalone type system. It mostly uses
 LLVM dialect types and NVVM attributes.
@@ -197,14 +254,20 @@ look up the attribute family that operation uses.
 
 ## Operations
 
-The dialect has 208 operations. The catalog below groups every operation by
-feature family.
+::: {.op-index dialect="nvvm"}
+:::
+
+The lookup contains 228 operations. Use the families below to
+decide which part of a kernel an operation controls. Presence in
+the dialect does not guarantee support on a particular GPU.
 
 ### Special Register Reads
 
 Thread, block, grid, lane, warp, SM, cluster, timer, shared-memory-size, and
 environment-register reads:
 
+- `nvvm.read.ptx.sreg.locality.domain.id`,
+  `nvvm.read.ptx.sreg.locality.domain.supplemental.sm`
 - `nvvm.read.ptx.sreg.tid.x`, `nvvm.read.ptx.sreg.tid.y`,
   `nvvm.read.ptx.sreg.tid.z`
 - `nvvm.read.ptx.sreg.ntid.x`, `nvvm.read.ptx.sreg.ntid.y`,
@@ -255,7 +318,11 @@ environment-register reads:
   `nvvm.read.ptx.sreg.envreg28`, `nvvm.read.ptx.sreg.envreg29`,
   `nvvm.read.ptx.sreg.envreg30`, `nvvm.read.ptx.sreg.envreg31`
 
-### Floating-Point Math And Format Conversion
+### Floating-Point Math and Format Conversion
+
+`nvvm.mulf` performs multiplication. For comparisons,
+`nvvm.compare.and.set` produces a mask: do not assume that a
+true result has the integer value 1.
 
 Floating-point arithmetic and approximations:
 
@@ -281,7 +348,7 @@ Packed low-precision conversions:
 - `nvvm.convert.f8x2.to.f16x2`, `nvvm.convert.f8x2.to.bf16x2`
 - `nvvm.convert.s2f6x2.to.bf16x2`
 
-### Warp, Vote, Reduction, And Control Operations
+### Warp, Vote, Reduction, and Control Operations
 
 Warp-level collectives and small control operations:
 
@@ -301,7 +368,7 @@ Warp-level collectives and small control operations:
 - `nvvm.breakpoint`
 - `nvvm.inline_ptx`
 
-### Barriers, Fences, And Cluster Synchronization
+### Barriers, Fences, and Cluster Synchronization
 
 CTA, warp, cluster, memory, and proxy synchronization:
 
@@ -321,6 +388,7 @@ CTA, warp, cluster, memory, and proxy synchronization:
 
 Memory barrier object operations:
 
+- `nvvm.mbarrier.check_layout`
 - `nvvm.mbarrier.init`
 - `nvvm.mbarrier.inval`
 - `nvvm.mbarrier.expect_tx`
@@ -335,7 +403,7 @@ Memory barrier object operations:
 - `nvvm.mbarrier.try_wait`
 - `nvvm.mbarrier.try_wait.parity`
 
-### Async Copy, TMA, And Memory Movement
+### Async Copy, TMA, and Memory Movement
 
 Asynchronous copy and bulk memory operations:
 
@@ -358,7 +426,23 @@ Asynchronous copy and bulk memory operations:
 - `nvvm.mapa`
 - `nvvm.tensormap.replace`
 
-### Matrix And Tensor-Core Operations
+Three decisions are easy to conflate in a large kernel:
+
+- **Where to move data:** `nvvm.store.async.global` and
+  `nvvm.store.async.shared` have different destinations.
+  `nvvm.cp.async.bulk.tensor.global.shared.cta.override` and
+  `nvvm.cp.async.bulk.tensor.reduce.override` provide tensor
+  map overrides for a transfer or reduction.
+- **What metadata describes the allocation:**
+  `nvvm.tensormap.query.alloc_class_large` and
+  `nvvm.tensormap.replace.alloc_class` inspect or change the
+  tensor map's allocation class.
+- **What to bring into cache or retain:** `nvvm.prefetch.valid_addr`,
+  `nvvm.applypriority.async.bulk`, `nvvm.applypriority.async.bulk.tensor`
+  and `nvvm.applypriority.async.bulk.tensor.override` describe cache
+  behavior. A cache priority request is not a completion barrier.
+
+### Matrix and Tensor-Core Operations
 
 Matrix load/store and movement:
 
@@ -382,6 +466,13 @@ Warp-group MMA operations:
 - `nvvm.wgmma.mma_async`
 - `nvvm.wgmma.commit.group.sync.aligned`
 - `nvvm.wgmma.wait.group.sync.aligned`
+
+For structured sparsity, distinguish `nvvm.sparse.compress` and
+`nvvm.sparse.decompress` from consumers such as
+`nvvm.tcgen05.mma.decompress_b` and
+`nvvm.tcgen05.mma.block_scale.decompress_b`. The latter expect
+a compressed B matrix. `nvvm.tcgen05.ld.red.spcompress`
+combines a tensor-memory load with sparse compression.
 
 Fifth-generation tensor-core operations:
 
@@ -438,7 +529,7 @@ Important options include:
 registers and barriers. `convert-nvgpu-to-nvvm` handles NVIDIA-specific
 structured operations such as async copies, mbarriers, and matrix instructions.
 
-### Optimizing For NVVM
+### Optimizing for NVVM
 
 `llvm-optimize-for-nvvm-target` currently optimizes LLVM/NVVM-shaped IR for the
 NVVM target. One important pattern expands `llvm.fdiv` on `f16` into a faster
@@ -447,7 +538,7 @@ refinement before truncating back to fp16.
 
 This pass is target-aware cleanup near the LLVM/NVVM boundary.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 The final direct conversion pass is:
 
@@ -472,7 +563,7 @@ gpu.func / gpu.thread_id / gpu.barrier / nvgpu.*
   -> LLVM NVPTX backend / PTX tooling
 ```
 
-## Example IR
+## More examples
 
 ### Reading Thread Coordinates
 
@@ -483,7 +574,12 @@ func.func @thread_x() -> i32 {
 }
 ```
 
-### Barrier And Warp Vote
+### Barrier and Warp Vote
+
+Assume the block reaches the barrier collectively and the mask names
+participating lanes that execute the ballot with the same mask. The
+barrier and vote have different scopes. A partial warp mask cannot
+make a conditionally skipped block barrier correct.
 
 ```mlir
 llvm.func @warp_vote(%mask: i32, %pred: i1) -> i32 {
@@ -495,6 +591,9 @@ llvm.func @warp_vote(%mask: i32, %pred: i1) -> i32 {
 
 ### Floating-Point NVVM Operation
 
+An approximate root is a numerical choice, not simply the spelling of
+a generic square root. Check the accuracy requirements and input domain.
+
 ```mlir
 func.func @fast_add(%x: f32, %y: f32) -> f32 {
   %sum = nvvm.addf %x, %y : f32
@@ -503,7 +602,11 @@ func.func @fast_add(%x: f32, %y: f32) -> f32 {
 }
 ```
 
-### Async Copy From Global To Shared
+### Async Copy from Global to Shared
+
+For suitably aligned pointers, the operand 16 here counts bytes. A
+wait for this thread’s copy group does not replace any required
+synchronization with consumers in other threads.
 
 ```mlir
 func.func @async_copy(%dst: !llvm.ptr<3>, %src: !llvm.ptr<1>) {
@@ -515,46 +618,56 @@ func.func @async_copy(%dst: !llvm.ptr<3>, %src: !llvm.ptr<1>) {
 }
 ```
 
-## Mental Model
+## What does the compiler know about the launch?
 
-Read NVVM IR as "NVIDIA GPU assembly-level intent, still in MLIR form."
+The lowered kernel carries `nvvm.kernel` and block-size metadata.
+The register reads in this example have ranges. The notation
+`range <i32, 0, 32>` uses an exclusive upper bound, so thread 31
+is possible and thread 32 is not. The range `[32, 33)` on the
+size contains only 32. The latter fact comes from the known
+launch size, not merely the existence of a maximum.
 
-- `gpu` decides that code runs on a GPU.
-- `nvgpu` expresses NVIDIA-specific structured GPU operations.
-- `nvvm` expresses the final NVIDIA primitive: the special register, barrier,
-  warp operation, async copy, or tensor-core instruction.
-- LLVM translation and NVPTX code generation turn those primitives into LLVM
-  intrinsics, inline PTX, and final PTX/cubin artifacts.
+Change the promised block size to `[64, 1, 1]` in the source's
+`array<i32: ...>` syntax and rerun the command. You should find
+`[0, 64)` and `[64, 65)`. To cover the same 128 values the host
+would now have to launch **two** blocks. Four blocks would
+write past the allocation. A metadata change is not a standalone
+performance tweak when the host and kernel share a launch contract.
 
-The closer you are to `nvvm`, the less portable the IR is and the more precise
-the target contract becomes.
+For comparison, follow [the same function on AMD](rocdl.md).
+To see an instruction that came from a deliberate NVIDIA-specific
+choice rather than a portable GPU operation, inspect the
+[warp fragment example](nvgpu.md). Neither the output of the
+pipeline above nor the presence of `nvvm.kernel` alone is an
+executable device image. Target selection, code generation,
+packaging and the host launch are separate steps.
 
-## Gotchas
+## Common mistakes
 
-### NVVM Is Not Portable GPU IR
+### NVVM is Not Portable GPU IR
 
 If you want one pipeline that can target NVIDIA, AMD, SPIR-V, and other GPU
 backends, keep most transformations above NVVM. Use NVVM only after selecting
 the NVIDIA path.
 
-### SM Requirements Are Real
+### SM Requirements are Real
 
 Some operations are not legal on older NVIDIA architectures. Attach and verify
 `#nvvm.target` early enough to catch mismatches before code generation.
 
-### Address Spaces Must Match The Instruction
+### Address Spaces Must Match the Instruction
 
 Many operations require pointers in a specific address space. For example,
 `nvvm.cp.async.shared.global` copies from global memory to shared memory and
 uses pointer types such as `!llvm.ptr<1>` and `!llvm.ptr<3>`.
 
-### Inline PTX Is Powerful But Opaque
+### Inline PTX is Powerful But Opaque
 
 `nvvm.inline_ptx` can express almost anything PTX can express, but it hides
 semantics from MLIR analyses and transformations. Prefer structured NVVM ops
 when they exist.
 
-### Many Ops Are Generated By Lowering
+### Many Ops are Generated by Lowering
 
 Most programmers should not hand-write `nvvm.mma.*`, `nvvm.cp.async.*`, or
 `nvvm.tcgen05.*` from scratch. These are usually produced by `nvgpu`, `gpu`,
@@ -565,20 +678,20 @@ or target-specific lowering passes.
 Seeing LLVM structs, LLVM pointer address spaces, and `llvm.func` around NVVM
 ops is expected. This dialect is already near the LLVM lowering boundary.
 
-## Source Map
+## Source references
 
 Use these source files when you want to inspect or update the dialect:
 
 | Area | File |
 | --- | --- |
-| Dialect definition | `mlir/include/mlir/Dialect/LLVMIR/NVVMDialect.td` |
-| Operations and attributes | `mlir/include/mlir/Dialect/LLVMIR/NVVMOps.td` |
-| Enum attributes | `mlir/include/mlir/Dialect/LLVMIR/NVVMEnums.td` |
-| SM requirement traits | `mlir/include/mlir/Dialect/LLVMIR/NVVMRequiresSMTraits.td` |
-| Dialect implementation | `mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp` |
-| SM trait implementation | `mlir/lib/Dialect/LLVMIR/IR/NVVMRequiresSMTraits.cpp` |
-| NVVM optimization pass | `mlir/lib/Dialect/LLVMIR/Transforms/OptimizeForNVVM.cpp` |
-| GPU-to-NVVM conversion tests | `mlir/test/Conversion/GPUToNVVM/` |
-| NVGPU-to-NVVM conversion tests | `mlir/test/Conversion/NVGPUToNVVM/` |
-| NVVM-to-LLVM conversion tests | `mlir/test/Conversion/NVVMToLLVM/` |
-| Dialect tests | `mlir/test/Dialect/LLVMIR/nvvm*.mlir` and `mlir/test/Dialect/LLVMIR/nvvm/` |
+| Dialect definition | [`mlir/include/mlir/Dialect/LLVMIR/NVVMDialect.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/LLVMIR/NVVMDialect.td) |
+| Operations and attributes | [`mlir/include/mlir/Dialect/LLVMIR/NVVMOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/LLVMIR/NVVMOps.td) |
+| Enum attributes | [`mlir/include/mlir/Dialect/LLVMIR/NVVMEnums.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/LLVMIR/NVVMEnums.td) |
+| SM requirement traits | [`mlir/include/mlir/Dialect/LLVMIR/NVVMRequiresSMTraits.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/LLVMIR/NVVMRequiresSMTraits.td) |
+| Dialect implementation | [`mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp) |
+| SM trait implementation | [`mlir/lib/Dialect/LLVMIR/IR/NVVMRequiresSMTraits.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/LLVMIR/IR/NVVMRequiresSMTraits.cpp) |
+| NVVM optimization pass | [`mlir/lib/Dialect/NVVM/Transforms/OptimizeForNVVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/NVVM/Transforms/OptimizeForNVVM.cpp) |
+| GPU-to-NVVM conversion tests | [`mlir/test/Conversion/GPUToNVVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/GPUToNVVM) |
+| NVGPU-to-NVVM conversion tests | [`mlir/test/Conversion/NVGPUToNVVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/NVGPUToNVVM) |
+| NVVM-to-LLVM conversion tests | [`mlir/test/Conversion/NVVMToLLVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/NVVMToLLVM) |
+| Dialect tests | `mlir/test/Dialect/LLVMIR/nvvm*.mlir` and [`mlir/test/Dialect/LLVMIR/nvvm/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/LLVMIR/nvvm) |

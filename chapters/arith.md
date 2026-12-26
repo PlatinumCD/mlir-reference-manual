@@ -1,62 +1,92 @@
 # `arith` Dialect
 
-## Beginner Summary
+Take two gray pixels with intensities 240 and 200. Their average
+should be 220. An eight-bit addition followed by division by two
+gives **92**. The code can be valid MLIR, run to completion and
+produce the wrong image.
 
-The `arith` dialect is MLIR's basic arithmetic dialect. It holds integer arithmetic, floating-point arithmetic, bitwise operations, comparisons, casts, constants, and selects.
+To find the bug, write down the value after each instruction.
+An ordinary eight-bit addition keeps the low eight bits of 440,
+which is 184. Dividing that by two gives 92. An average always fits
+between its inputs, but the sum used to calculate it might not.
+The `arith` dialect makes each of these choices visible: the width
+of the calculation, how to interpret the bits and which rounding
+or overflow behavior the compiler can assume.
 
-For a beginner, `arith` is the dialect you expect to see almost everywhere. It is the scalar math layer that other dialects build on:
+## Widen before the information is lost
 
-- `linalg` regions use `arith.addf`, `arith.mulf`, `arith.cmpi`, and friends to describe element computations.
-- `scf` loops use `arith.constant`, `arith.addi`, and `arith.cmpi` for loop math and conditions.
-- `memref`, `tensor`, and lowering pipelines use `arith.index_cast`, integer arithmetic, and constants for indexing.
-- Target conversions lower `arith` into LLVM, SPIR-V, EmitC, AMDGPU, ArmSME, or runtime calls.
+Here is [mean.mlir](../examples/mean.mlir). The contract is the
+floor of the average of two **unsigned** bytes.
 
-Most `arith` operations work on scalars, vectors, and tensors. On vectors and tensors, the operation applies elementwise.
+```mlir
+func.func @mean(%left: i8, %right: i8) -> i8 {
+  %a = arith.extui %left : i8 to i16
+  %b = arith.extui %right : i8 to i16
+  %sum = arith.addi %a, %b : i16
+  %two = arith.constant 2 : i16
+  %average = arith.divsi %sum, %two : i16
+  %pixel = arith.trunci %average : i16 to i8
+  return %pixel : i8
+}
+```
 
-## Why This Dialect Exists
+The two extensions put zeros above the eight bits. This preserves
+240 and 200 as nonnegative numbers. The 16-bit sum is 440, the
+integer quotient is 220, and the final truncation discards only
+zeros. Widening the sum *after* a byte addition would faithfully
+preserve 184 and get us nowhere.
 
-MLIR needs a shared, target-independent way to represent basic math. Without `arith`, every dialect would need its own addition, comparison, cast, and constant operations. That would make optimization and lowering much harder.
+Why is a signed division in an unsigned pixel calculation? For this
+particular program we can justify it with a range proof.
 
-The `arith` dialect exists to provide:
+| Value | Smallest | Largest | Reason |
+|---|---|---|---|
+| `%a` or `%b` | 0 | 255 | Zero-extension of one byte. |
+| `%sum` | 0 | 510 | Addition fits even in the signed range of `i16`. |
+| `%average` | 0 | 255 | Division by a positive two rounds nonnegative values down. |
+| `%pixel`, read unsigned | 0 | 255 | No nonzero bits were removed. |
 
-- A common arithmetic vocabulary for integer, index, and floating-point values.
-- Elementwise arithmetic on vectors and tensors.
-- Explicit signed versus unsigned integer behavior.
-- Explicit floating-point comparison predicates, fast-math flags, and rounding modes.
-- Casts between integer, index, and floating-point types.
-- A stable source for canonicalization, constant folding, range analysis, and target conversion.
+A signless `i16` describes a bit width. It does not force every
+consumer to interpret the high bit as a sign. Here the high bit
+cannot be set anyway, so both divisions agree.
 
-The dialect assumes integers are bitvectors using two's complement representation. Unless an operation says otherwise, poison inputs produce poison outputs, and vector or tensor poison behavior is elementwise.
+## Make a pass prove it
 
-## When It Matters
+```bash
+mlir-opt examples/mean.mlir --arith-unsigned-when-equivalent
+```
 
-The `arith` dialect matters in almost every nontrivial MLIR pipeline:
+The output contains `arith.divui` in place of `arith.divsi`.
+The pass has enough information to justify an unsigned operation.
+Now change both `arith.extui` operations to `arith.extsi` and run
+the same pass. It leaves the signed division alone.
 
-- In frontend lowering, it expresses literal constants and basic scalar computation.
-- In high-level tensor code, it appears inside `linalg.generic` bodies.
-- In loop code, it computes induction-derived values and conditions.
-- In buffer and index code, it casts between `index` and fixed-width integers.
-- In optimization, it enables constant folding, canonicalization, integer range analysis, and narrowing.
-- In target lowering, it is one of the main dialects converted to LLVM, SPIR-V, EmitC, or target-specific dialects.
+To see why, the bit pattern for 240 represents -16 when interpreted
+as a signed byte, and 200 represents -56. The new sum is -72.
+Signed division gives -36. Unsigned division reads the same 16
+bits as 65,464 and gives 32,732. Those are different intermediate
+values even if some later operation happens to discard the high
+bits. Choose the extension that describes your input, rather than
+one that happens to trigger a desired optimization.
 
-## When To Use It
+## Decide what happens at a boundary
 
-Use `arith` when you need target-independent scalar or elementwise math:
+Our code rounds 1 and 2 down to 1. If the required rule is to round
+half up, adding one to the *wide* sum before dividing is enough in
+this range. The largest numerator is now 511, which still fits.
+For a guarantee of exact division on every input, the pair 1 and 2
+is already a counterexample. The `exact` flag would be an invalid
+promise.
 
-- Use integer ops for fixed-width integer and `index` arithmetic.
-- Use floating-point ops for target-independent float math.
-- Use comparison ops to produce `i1`, vector-of-`i1`, or tensor-of-`i1` conditions.
-- Use cast ops to change between integer widths, index, and floating-point types.
-- Use `arith.select` for value selection without control-flow branching.
+A different image operation might increase brightness and clamp at
+255. That problem wants a carry, not a mean.
+[The extended-add example](terminology/operation.md) preserves the
+carry as a second result. Ordinary wrapping arithmetic, an explicit
+carry and a no-overflow promise describe three different programs.
+Choose one by asking what the user should see when the intermediate
+calculation does not fit.
 
-Avoid using `arith` for:
-
-- Memory access. Use `memref`, `tensor`, or bufferization dialects.
-- Structured loops. Use `scf`, `affine`, or another control-flow dialect.
-- Target intrinsics. Lower to target dialects such as LLVM, SPIR-V, AMDGPU, or ArmSME when target details matter.
-- High-level algebraic structure. Use `linalg`, `tensor`, `vector`, or domain dialects before reducing everything to scalar math.
-
-## Core Concepts
+## Core concepts
 
 ### Elementwise Semantics
 
@@ -68,15 +98,15 @@ arith.addi : vector<4xi32> means four independent i32 additions.
 
 This is why `arith` appears both in scalar loop bodies and in vectorized IR.
 
-### Signed Versus Unsigned
+### Signed versus Unsigned
 
-Integer values in MLIR are signless by default, so the operation chooses signed or unsigned interpretation:
+The ordinary `arith` integer operands here use signless types, so the operation chooses a signed or unsigned interpretation:
 
 - Signed examples: `arith.divsi`, `arith.remsi`, `arith.maxsi`, `arith.minsi`, signed `arith.cmpi` predicates like `slt`.
 - Unsigned examples: `arith.divui`, `arith.remui`, `arith.maxui`, `arith.minui`, unsigned `arith.cmpi` predicates like `ult`.
 - Bitwise operations such as `arith.andi`, `arith.ori`, and `arith.xori` do not need signedness.
 
-### Overflow And Exact Flags
+### Overflow and Exact Flags
 
 Some integer operations can carry overflow flags:
 
@@ -84,9 +114,9 @@ Some integer operations can carry overflow flags:
 - `overflow<nuw>` means no unsigned wrap.
 - `overflow<nsw, nuw>` means both assumptions hold.
 
-Some division and shift operations can carry `exact`, meaning the operation has no discarded nonzero remainder or shifted-out bits. These flags are promises to the optimizer. If the promise is false, the result can become poison or undefined in later lowering.
+Some division and shift operations can carry `exact`, meaning the operation has no discarded nonzero remainder or shifted-out bits. These flags are promises to the optimizer. A violated no-wrap or exactness promise produces [poison](ub.md) under the corresponding operation's rules. It does not request an overflow check. Division by zero is a separate case of immediate undefined behavior.
 
-### Floating-Point Flags And Rounding
+### Floating-Point Flags and Rounding
 
 Floating-point operations may carry:
 
@@ -112,7 +142,10 @@ Important Arith attributes include:
 
 ## Operations
 
-### Constants And Selection
+::: {.op-index dialect="arith"}
+:::
+
+### Constants and Selection
 
 - `arith.constant` creates an integer, index, floating-point, vector, tensor, or other typed constant value.
 - `arith.select` chooses between two values using an `i1`, vector-of-`i1`, or tensor-of-`i1` condition.
@@ -137,7 +170,7 @@ Important Arith attributes include:
 - `arith.mulsi_extended` computes signed multiplication and returns low and high halves.
 - `arith.mului_extended` computes unsigned multiplication and returns low and high halves.
 
-### Bitwise And Shift Operations
+### Bitwise and Shift Operations
 
 - `arith.andi` computes bitwise and.
 - `arith.ori` computes bitwise or.
@@ -156,18 +189,41 @@ Important Arith attributes include:
 - `arith.remf` computes floating-point remainder.
 - `arith.maximumf` computes a maximum with NaN propagation semantics.
 - `arith.minimumf` computes a minimum with NaN propagation semantics.
-- `arith.maxnumf` computes a maximum-number style operation that handles NaN differently from `maximumf`.
-- `arith.minnumf` computes a minimum-number style operation that handles NaN differently from `minimumf`.
+- `arith.maxnumf` and `arith.minnumf` prefer the number when just one argument is NaN. They may choose either sign when comparing the two zeros.
+- `arith.maximumnumf` and `arith.minimumnumf` also prefer the number, but order negative zero below positive zero unless flags relax that requirement.
 - `arith.flush_denormals` flushes denormal floating-point values to zero.
 
-### Integer Min And Max
+A rewrite that replaces a maximum with a comparison and a
+select can change the answer. Try this with `mlir-opt --canonicalize`:
+
+```mlir
+func.func @edges() -> (f32, f32, f32) {
+  %nan = arith.constant 0x7FC00000 : f32
+  %f = arith.constant 4.0 : f32
+  %minus = arith.constant -0.0 : f32
+  %plus = arith.constant 0.0 : f32
+  %a = arith.maximumf %nan, %f : f32
+  %b = arith.maximumnumf %nan, %f : f32
+  %c = arith.minimumnumf %plus, %minus : f32
+  return %a, %b, %c : f32, f32, f32
+}
+```
+
+The folded return values are NaN, 4 and **negative** zero.
+The first two calls differ only in how they handle the quiet
+NaN. For the last one, the sign is observable: dividing 1.0
+by the result distinguishes negative from positive infinity
+under ordinary IEEE floating-point semantics. Check fast-math
+flags before relying on either distinction.
+
+### Integer Min and Max
 
 - `arith.maxsi` computes signed integer maximum.
 - `arith.maxui` computes unsigned integer maximum.
 - `arith.minsi` computes signed integer minimum.
 - `arith.minui` computes unsigned integer minimum.
 
-### Casts Between Integer, Index, And Float
+### Casts Between Integer, Index, and Float
 
 - `arith.extsi` sign-extends an integer to a wider integer type.
 - `arith.extui` zero-extends an integer to a wider integer type and can carry `nneg`.
@@ -203,7 +259,7 @@ Native Arith transformations include:
 
 Arith also participates in canonicalization, constant folding, integer range inference, value bounds inference, bufferization interfaces, and sharding interfaces.
 
-## Conversions/Lowering Paths
+## Conversions and lowering
 
 Important conversion passes include:
 
@@ -227,7 +283,7 @@ A typical lowering flow is:
 3. Expansion or emulation passes rewrite operations the target cannot directly support.
 4. Target conversion lowers Arith to LLVM, SPIR-V, EmitC, AMDGPU, ArmSME, or runtime calls.
 
-## Example IR
+## More examples
 
 This example shows integer arithmetic with overflow and exactness flags.
 
@@ -276,21 +332,21 @@ func.func @vector_ops(%a: vector<4xi32>, %b: vector<4xi32>, %mask: vector<4xi1>)
 }
 ```
 
-## Mental Model
+## Check a proposed simplification
 
-Think of `arith` as MLIR's target-independent calculator. It does not allocate memory, own control flow, or describe high-level algorithms. It computes values.
+Could we avoid widening by dividing each pixel by two first? Try
+the pair 255 and 255. The exact average is 255. Two independently
+rounded halves add to only 254. In general each odd input loses
+half a unit; two losses add to a full pixel level. This is an error
+in the algebra of rounded operations, not a limitation of MLIR.
 
-The dialect is small in concept but precise in semantics. The hard parts are not addition or multiplication themselves. The hard parts are:
+For a regression test, include two large even inputs, two odd
+inputs, a mixed pair, and zero. Separately verify the representation
+that a target requires after [lowering](terminology/lowering.md).
+A pass can preserve all those answers while changing the operation
+used for division.
 
-- Whether an integer operation is signed or unsigned.
-- Whether overflow is allowed to happen.
-- Whether division or shift is exact.
-- Whether floating-point operations can ignore NaNs, signed zero, infinities, or reassociation rules.
-- Whether a cast preserves sign, zero-extends, truncates, rounds, or reinterprets bits.
-
-If you keep those details straight, Arith IR is usually straightforward to read.
-
-## Gotchas
+## Common mistakes
 
 - Signless integer types do not imply signed behavior. The op or predicate chooses signed versus unsigned interpretation.
 - Overflow flags are promises. Do not add `nsw`, `nuw`, or `exact` unless the producer can prove them.
@@ -303,35 +359,33 @@ If you keep those details straight, Arith IR is usually straightforward to read.
 - Most operations work elementwise on vectors and tensors, so a scalar-looking op name can still represent many lane operations.
 - The dialect does not support manipulating `i0` values.
 
-## Source Map
+## Source references
 
-Primary source files:
-
-- `mlir/include/mlir/Dialect/Arith/IR/ArithBase.td`
-- `mlir/include/mlir/Dialect/Arith/IR/ArithOps.td`
-- `mlir/include/mlir/Dialect/Arith/IR/ArithOpsInterfaces.td`
-- `mlir/lib/Dialect/Arith/IR/ArithOps.cpp`
-- `mlir/lib/Dialect/Arith/IR/ArithCanonicalization.td`
-- `mlir/include/mlir/Dialect/Arith/Transforms/Passes.td`
-- `mlir/lib/Dialect/Arith/Transforms/`
-- `mlir/include/mlir/Conversion/Passes.td`
-- `mlir/lib/Conversion/ArithToLLVM/`
-- `mlir/lib/Conversion/ArithToSPIRV/`
-- `mlir/lib/Conversion/ArithToEmitC/`
-- `mlir/lib/Conversion/ArithToAMDGPU/`
-- `mlir/lib/Conversion/ArithToArmSME/`
-- `mlir/lib/Conversion/ArithToAPFloat/`
-- `mlir/lib/Conversion/TosaToArith/`
+- [`mlir/include/mlir/Dialect/Arith/IR/ArithBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Arith/IR/ArithBase.td)
+- [`mlir/include/mlir/Dialect/Arith/IR/ArithOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Arith/IR/ArithOps.td)
+- [`mlir/include/mlir/Dialect/Arith/IR/ArithOpsInterfaces.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Arith/IR/ArithOpsInterfaces.td)
+- [`mlir/lib/Dialect/Arith/IR/ArithOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Arith/IR/ArithOps.cpp)
+- [`mlir/lib/Dialect/Arith/IR/ArithCanonicalization.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Arith/IR/ArithCanonicalization.td)
+- [`mlir/include/mlir/Dialect/Arith/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Arith/Transforms/Passes.td)
+- [`mlir/lib/Dialect/Arith/Transforms/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Arith/Transforms)
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td)
+- [`mlir/lib/Conversion/ArithToLLVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ArithToLLVM)
+- [`mlir/lib/Conversion/ArithToSPIRV/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ArithToSPIRV)
+- [`mlir/lib/Conversion/ArithToEmitC/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ArithToEmitC)
+- [`mlir/lib/Conversion/ArithToAMDGPU/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ArithToAMDGPU)
+- [`mlir/lib/Conversion/ArithToArmSME/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ArithToArmSME)
+- [`mlir/lib/Conversion/ArithAndMathToAPFloat/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ArithAndMathToAPFloat)
+- [`mlir/lib/Conversion/TosaToArith/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/TosaToArith)
 
 Useful tests:
 
-- `mlir/test/Dialect/Arith/ops.mlir`
-- `mlir/test/Dialect/Arith/canonicalize.mlir`
-- `mlir/test/Dialect/Arith/constant-fold.mlir`
-- `mlir/test/Dialect/Arith/expand-ops.mlir`
-- `mlir/test/Dialect/Arith/int-range-opts.mlir`
-- `mlir/test/Dialect/Arith/emulate-wide-int.mlir`
-- `mlir/test/Dialect/Arith/emulate-unsupported-floats.mlir`
-- `mlir/test/Conversion/ArithToLLVM/`
-- `mlir/test/Conversion/ArithToSPIRV/`
-- `mlir/test/Conversion/ArithToEmitC/`
+- [`mlir/test/Dialect/Arith/ops.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Arith/ops.mlir)
+- [`mlir/test/Dialect/Arith/canonicalize.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Arith/canonicalize.mlir)
+- [`mlir/test/Dialect/Arith/constant-fold.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Arith/constant-fold.mlir)
+- [`mlir/test/Dialect/Arith/expand-ops.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Arith/expand-ops.mlir)
+- [`mlir/test/Dialect/Arith/int-range-opts.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Arith/int-range-opts.mlir)
+- [`mlir/test/Dialect/Arith/emulate-wide-int.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Arith/emulate-wide-int.mlir)
+- [`mlir/test/Dialect/Arith/emulate-unsupported-floats.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Arith/emulate-unsupported-floats.mlir)
+- [`mlir/test/Conversion/ArithToLLVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/ArithToLLVM)
+- [`mlir/test/Conversion/ArithToSPIRV/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/ArithToSPIRV)
+- [`mlir/test/Conversion/ArithToEmitC/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/ArithToEmitC)

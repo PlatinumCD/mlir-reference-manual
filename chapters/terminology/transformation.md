@@ -1,75 +1,149 @@
 # Transformation
 
-A transformation changes MLIR while preserving a stated semantic contract. The
-word includes local simplification, loop tiling, bufferization, dialect lowering,
-inlining, outlining, and target legalization. The important question is not
-whether the printed IR changed; it is what behavior and invariants the new IR
-must preserve.
+Our target can compare integers and choose between them. It has no
+instruction for signed maximum. Replacing one maximum with two
+operations makes the IR longer. Is that progress?
 
-## Start With Preconditions And Postconditions
+A **transformation** is a change to the IR with a purpose and a
+correctness obligation. For a target lowering, progress may mean that
+the next tool can express the computation at all. For a simplification,
+it may mean that many equivalent expressions become one recognizable
+form. In either case you need a way to check what the new program does.
 
-Every transformation needs an input contract and an output contract. A pattern
-that folds add x, 0 requires an operation whose arithmetic semantics permit the
-identity. A bufferization pass requires a defined ownership and aliasing model.
-A lowering pass requires a target dialect and type conversion that can represent
-the original values.
+## State the rule in terms of a result
 
-The postcondition is equally important. A lowering from a high-level dialect
-may promise that no illegal operations remain. A canonicalization pass may
-promise a simpler equivalent form but not a globally minimal program. Stating
-these boundaries prevents a pass from accidentally becoming responsible for
-unrelated cleanup.
+Here is the input of the [sample pass](pass.md).
 
-## Preserve More Than Result Values
+```mlir
+func.func @larger(%x: i32, %y: i32) -> i32 {
+  %m = arith.maxsi %x, %y : i32
+  return %m : i32
+}
+```
 
-Correctness includes types, control flow, effects, symbol references, locations,
-attributes, regions, and any dialect-specific invariants. Replacing a result
-with an equivalent value is insufficient if the old operation allocated memory,
-wrote a resource, carried fast-math flags, or owned a region with required
-terminators.
+We want the result to be the greater of the operands interpreted as
+signed 32-bit integers. The target's comparison produces a one-bit
+answer. The select can turn that bit into the winning input value.
 
-For a structured loop, changing an iterated value requires synchronized edits to
-the loop operands, body block arguments, yield operands, and operation results.
-For a branch, adding a destination argument requires every predecessor to pass
-one. These are graph transformations with consistency conditions, not line
-edits.
+```mlir
+func.func @larger(%x: i32, %y: i32) -> i32 {
+  %flag = arith.cmpi sgt, %x, %y : i32
+  %m = arith.select %flag, %x, %y : i32
+  return %m : i32
+}
+```
 
-## Use The Rewriter At The Right Level
+A short proof covers all ordinary integer inputs. If `x > y`, the flag
+is true and the result is `x`. If `x < y`, it is false and the result
+is `y`. If `x = y`, the false arm selects `y` and both inputs have the
+same bits. The comparison and select do not introduce a memory access
+or a new path through the program. For poison inputs the integer
+comparison propagates poison to the condition, so the select cannot
+silently choose a defined alternative in place of the original poisoned
+maximum.
 
-Rewrite patterns use PatternRewriter so insertion, replacement, erasure, and
-listener notifications stay coherent. Larger passes can use IR rewriters and
-CFG utilities. Direct list manipulation is appropriate only when the pass owns
-all resulting bookkeeping, including analysis invalidation and dominance.
+There is no subtraction in that proof. An alternative implementation
+might test whether `x - y` is positive. In 32 bits, choose the greatest
+positive signed integer for `x` and -1 for `y`. Their mathematical
+difference is 2,147,483,648, whose low 32 bits represent the most
+negative signed integer. The subtraction test picks the wrong winner.
+A direct signed comparison avoids introducing that overflow case.
 
-Build the replacement before erasing the original. Redirect uses through the
-rewriter, then erase only when no live results or required nested ownership
-remain. This ordering keeps diagnostics local and avoids transient dangling IR.
+## Use examples that distinguish tempting mistakes
 
-## Legality And Profitability Are Different
+Each row below has a purpose. Test a rewrite against the error it
+could realistically make.
 
-A legal transformation preserves semantics. A profitable transformation also
-improves a chosen goal such as runtime, memory traffic, code size, or later
-lowering opportunity. Many legal rewrites are not universally profitable:
-unrolling can expose vectorization but increase code size; fusion can reduce
-memory traffic but raise register pressure.
+| `x` | `y` | Expected | What the case checks |
+|---|---|---|---|
+| 7 | 3 | 7 | The true arm returns the left operand. |
+| 3 | 7 | 7 | The false arm returns the right operand. |
+| -2 | 3 | 3 | A mistaken unsigned comparison would choose -2. |
+| -8 | -2 | -2 | Negative inputs remain negative when both are negative. |
+| 4 | 4 | 4 | The equal case still yields a defined input. |
+| 2,147,483,647 | -1 | 2,147,483,647 | A wrapped subtraction can reverse the ordering. |
 
-Keep these decisions separate. A conversion target decides what must be
-rewritten to reach a dialect boundary. A cost model decides which of several
-legal forms is preferable. Confusing them makes pipelines brittle and hard to
-tune.
+You can execute a test locally. [run.mlir](../../examples/maximum/run.mlir)
+contains the original function and an entry point that supplies the
+third pair of inputs.
 
-## Verification Is The Feedback Loop
+```mlir
+func.func @larger(%x: i32, %y: i32) -> i32 {
+  %m = arith.maxsi %x, %y : i32
+  return %m : i32
+}
 
-Verify after new transformations, minimize failing IR, and test both matching
-and non-matching cases. A transformation test should show the intended before
-and after form, plus boundary cases where it must decline to rewrite. Tests for
-incorrect use counts, dynamic shapes, multiple blocks, unknown effects, and
-symbol visibility are usually more valuable than another happy-path example.
+func.func @main() -> i32 {
+  %a = arith.constant -2 : i32
+  %b = arith.constant 3 : i32
+  %answer = func.call @larger(%a, %b) : (i32, i32) -> i32
+  return %answer : i32
+}
+```
 
-## Related Concepts
+With the sample [`manual-opt` executable](pass.md) built and the LLVM
+tools on your path, run the transformed program.
 
-[Rewrite Pattern](rewrite-pattern.md), [Pattern Rewriter](pattern-rewriter.md),
-and [Dialect Conversion](dialect-conversion.md) cover common mechanisms.
-[Analysis](analysis.md) supplies proof obligations; [Verification](verification.md)
-checks the resulting IR.
+```bash
+build/maximum/manual-opt examples/maximum/run.mlir --require-no-signed-max |
+  mlir-opt --convert-to-llvm |
+  mlir-runner -e main -entry-point-result=i32
+```
 
+The result is 3. To compare the original on this target, run
+`mlir-opt examples/maximum/run.mlir --convert-to-llvm | mlir-runner -e main -entry-point-result=i32`.
+This backend can lower both representations, so it serves as a useful
+test environment even though the teaching target accepts fewer operations.
+Change the inputs in `@main` to try the other rows.
+
+## Decide what must stay outside the rule
+
+The actual pattern matches `arith.maxsi` on scalar `i32` values.
+An `i16` maximum has similar mathematical behavior, but the teaching
+target only has an implementation for the wider scalar. A pass could
+extend both operands, compare at 32 bits, and choose the original
+16-bit winner. That would be a different transformation with its own
+decision about sign extension and its own tests.
+
+A vector maximum would need a vector of decision bits. A floating
+maximum would need a precise rule for NaNs and signed zeros.
+A result with the right shape is insufficient evidence that those
+cases agree. The [rewrite pattern](rewrite-pattern.md) makes its
+supported domain explicit so the next person extending it can see
+which proof is missing.
+
+## Preserve the computation around a match
+
+In the example the result flows directly to one return. In a real
+program the maximum could feed a store, another addition and a branch.
+A correct replacement updates *every* use in scope. Creating a select
+before the old maximum puts it after both available input definitions
+and before the original users. Replacing the old result through a
+[pattern rewriter](pattern-rewriter.md) keeps the use lists and the
+driver's worklist consistent.
+
+Inspect other information too. A comparison derived from a source
+expression should carry a useful location. An operation with additional
+attributes may need a policy for preserving them. If a proposed rewrite
+moves a load or duplicates a call, the proof must include memory,
+ordering and possible execution on new paths. A calculation that is
+safe to replace in place may be unsafe to execute earlier.
+
+## Measure the right outcome
+
+After expansion the sample uses two arithmetic operations instead of
+one. The target's restriction can justify that cost. A target with a
+native maximum may prefer the original form. In fact,
+[canonicalization](canonicalization.md) recognizes the compare and
+select and may reconstruct the maximum.
+
+Choose a test for each obligation. An execution test catches incorrect
+answers. A structural test checks that the unsupported operation is
+gone at the exact handoff. A negative test checks that unexpected
+types are either preserved or diagnosed according to the pass's promise.
+The [example checks](../../examples/maximum/test.sh) exercise both
+sides of that distinction.
+
+The next chapter runs the two directions of this transformation in
+opposite orders. It shows why a correct local rewrite can still leave
+a pipeline with the wrong final representation.

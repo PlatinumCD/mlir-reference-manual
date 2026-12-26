@@ -1,30 +1,72 @@
 # IREE `flow` Dialect
 
-The IREE `flow` dialect is the compiler layer where high-level tensor programs become explicit units of executable work. It is not a source language dialect like Torch or StableHLO, and it is not yet the low-level runtime dialect. Instead, it is the middle layer that says: these tensor operations belong together, this is the data that crosses the boundary, this is the symbolic workload, and this is the executable entry point that later compiler phases will schedule and allocate.
+How many times does the host need to ask a device to do work
+for the [channel bias](../examples/ecosystem/channel-bias.mlir)?
+The input has a broadcast and an addition. It is natural to count
+two operations and predict two launches, with a temporary array
+between them. IREE can do the job with **one** dispatch and no
+separate broadcast result crossing the dispatch boundary.
 
-For a beginner, the most useful way to read Flow is as the "dispatch planning" dialect in IREE. Earlier compiler stages may still look like ordinary tensor, linalg, or model-level operations. Later stages such as Stream and HAL need explicit resources, command ordering, devices, and executables. Flow is the bridge between those worlds. It keeps value-semantic tensors long enough for MLIR analyses and fusion to work, while adding explicit dispatch boundaries so the compiler can decide what work should run together.
+The Flow dialect lets you see IREE's answer while the program
+still has tensor types. It separates the code that **requests**
+a piece of work from the code that **implements** it. Use this
+stage to investigate fusion and the amount of data crossing
+between pieces of work. Use [Stream](iree-stream.md) to ask
+where the storage comes from and when it is safe to use.
 
-## When Flow Is Important
+## Compare two stops on the same compilation
 
-Flow matters when you want to understand how IREE turns tensor code into device work. If you are debugging why two `linalg` operations fused, why a dispatch was outlined, why a tensor copy appeared, or why a dynamic shape was captured, Flow is usually one of the first dialects to inspect.
+These chapters use `iree-compile` with the portable
+[VMVX](iree-vmvx.md) backend and a build with StableHLO input.
+Each command starts from the same **original file**. The output
+of one stop isn't the input to the next.
 
-Use Flow when you are working inside the IREE compiler after input conversion and dispatch creation. It is useful for compiler developers writing fusion, dispatch formation, tracing, executable outlining, tensor-shape cleanup, or flow-to-stream conversion logic. It is usually not the dialect an application author writes by hand. An application generally sends StableHLO, TOSA, Torch, or another input form to IREE and lets the compiler create Flow.
+```bash
+iree-compile examples/ecosystem/channel-bias.mlir \
+  --iree-hal-target-backends=vmvx --compile-to=input -o input.mlir
+iree-compile examples/ecosystem/channel-bias.mlir \
+  --iree-hal-target-backends=vmvx --compile-to=flow -o flow.mlir
+```
 
-Flow is needed because ordinary tensor IR does not say enough about dispatch execution. A `linalg.matmul` on tensors tells us the computation, but it does not by itself say what device dispatch contains it, how many workgroups it needs, which tensor dimensions must be carried across the boundary, which output aliases an input, or where the dispatch executable lives. Flow adds those missing compiler-level contracts.
+In `input.mlir` find the two `linalg.generic` bodies. The first
+reads the length-three vector and yields each entry across two
+rows. The second adds that expanded value to the matrix. In
+`flow.mlir` search from the bottom up:
 
-## How It Fits In IREE
+1. `util.func public @bias` imports the two arguments. The host
+   side of the computation now has one `flow.dispatch` taking
+   `tensor<2x3xf32>` and `tensor<3xf32>` and returning
+   `tensor<2x3xf32>`. No second matrix is passed in for the bias.
+2. Follow the nested symbol reference, written like
+   `@container::@entry`. The first name identifies a
+   `flow.executable`; the second selects an exported entry
+   inside it. A similar name in a different container need not
+   refer to the same code.
+3. In the nested module find the implementation of that entry.
+   It has two read-only [dispatch tensors](iree-iree_tensor_ext.md)
+   and one write-only destination. The host sees a returned
+   tensor, while the device code stores to its assigned output.
+4. Inside the fused `linalg.generic`, the map for the bias is
+   `(d0,d1) -> (d1)`. This missing row index accounts for the
+   entire broadcast. The scalar body now needs just an add.
 
-In IREE's VM transform pipeline, the broad order is:
+Take `[1,2]` as a check. The maps select matrix element `[1,2]`
+and bias element `[2]`. With the [bridge inputs](external-ecosystem.md)
+the store must make 36 visible in the last position. Fusion
+changed the implementation but left this test unchanged.
 
-1. Input conversion and preprocessing legalize frontend IR.
-2. Dispatch creation forms `flow.dispatch.region` and lowers it to `flow.dispatch.workgroups`.
-3. The Flow pipeline outlines dispatch workgroups into `flow.executable` operations and replaces the inline work with `flow.dispatch`.
-4. The Stream pipeline starts with `iree-stream-conversion`, which converts Flow and other supported input dialects into Stream.
-5. HAL and VM lowering continue toward runtime commands, executable targets, and bytecode.
+## Don't count workgroups by counting dispatches
 
-This means Flow is where the compiler still thinks in tensors, but has already started making runtime-shaped decisions. Workloads are symbolic, device choices are not final, and buffer allocation has not happened yet.
+Find `flow.executable.export`. Its count region returns three
+indices for the launch grid. The VMVX dump uses
+`iree_tensor_ext.dispatch.workgroup_count_from_slice` as a
+placeholder for a later decision. One dispatch site does not
+mean one workgroup, six workgroups, or one physical core. Even
+a single site inside a loop can run many times. To measure
+launch overhead, first find the sites here, then check the
+runtime execution count.
 
-## Core Ideas
+## Reading a dispatch signature
 
 Flow is based on value semantics at the boundaries. A `flow.dispatch` consumes tensor values and produces tensor values. Inside a `flow.dispatch.workgroups` body, those tensors are represented as dispatch tensors that can be loaded and stored by workgroups. This split lets the outer program remain SSA-like and easy to analyze while the inner dispatch body can model tiled parallel execution.
 
@@ -34,9 +76,12 @@ Workgroup count is also explicit but not always fully resolved in Flow. A dispat
 
 Flow also represents memory and placement hints at a tensor level. Operations such as `flow.tensor.barrier`, `flow.tensor.transfer`, and `flow.tensor.encode` do not allocate buffers directly, but they communicate scheduling, affinity, and layout constraints that later stages must respect.
 
-## Operation Inventory
+## Operation reference
 
-Flow has 39 operations in the local IREE source tree.
+::: {.op-index dialect="flow"}
+:::
+
+The 41 Flow operations are grouped by the roles they play before and after outlining.
 
 ### Dispatch and Executable Ops
 
@@ -104,11 +149,11 @@ These are important for model weights and other externally stored parameter data
 
 These operations show that Flow is not only about single-device kernels. It can also represent distributed or multi-participant tensor communication before later lowering maps those operations to stream/runtime mechanisms.
 
-## Transformations and Conversions
+## Transformations and conversions
 
-The local source separates Flow-related transformations into two important sets: DispatchCreation passes and Flow passes.
+Two groups of passes shape the dispatch boundary.
 
-DispatchCreation creates and prepares dispatches. It starts from tensor/linalg-style computation and forms Flow dispatch regions and workgroups.
+DispatchCreation groups tensor computations, then makes their inputs, outputs and workgroup structure explicit.
 
 - `iree-dispatch-creation-fusion-preprocessing` prepares IR for fusion.
 - `iree-dispatch-creation-bitcast-unsupported-element-types` inserts Flow bitcasts around dispatch boundaries for element types unsupported by HAL.
@@ -173,59 +218,47 @@ Flow also provides two transform-dialect extension operations:
 
 These are not `flow.*` operations, but they are important if you are using MLIR's transform dialect to script or control IREE dispatch formation.
 
-## What Flow Implies
+## Change the question without changing the inputs
 
-Seeing Flow in IR implies that IREE has crossed from "what tensor computation exists" into "how the compiler wants to package computation." A `flow.dispatch.region` implies a candidate fused computation. A `flow.dispatch.workgroups` implies that the candidate has been turned into an isolated workgroup dispatch body. A `flow.dispatch` implies that the body has been outlined and is now called as an executable entry point.
+Compile [row-totals.mlir](../examples/ecosystem/row-totals.mlir),
+which consumes the bias sum in a reduction.
 
-Flow also implies that later stages still have major work to do. Buffers are not fully allocated, device command buffers are not fully scheduled, and target executables are not fully lowered. Workgroup size and workload information may still be symbolic. Tied operands communicate aliasing and in-place update opportunities, but the actual memory plan belongs to later Stream and HAL lowering.
-
-This is why Flow is a good dialect for learning IREE's compiler architecture. It exposes the shape of execution without hiding everything inside runtime calls, but it is still high-level enough that you can read tensor values, dispatch boundaries, dynamic dimensions, and fusion decisions directly.
-
-## How To Read Flow IR
-
-Start by finding `flow.dispatch.region`, `flow.dispatch.workgroups`, and `flow.dispatch`. These tell you where the compiler has partitioned computation.
-
-Then inspect the operands and result types. Dynamic dimensions in braces are part of the ABI between the host program and dispatch body. If a result is written as tied to an input, the compiler is preserving an in-place or aliasing relationship.
-
-Inside `flow.dispatch.workgroups`, look for `flow.dispatch.workgroup.id`, `flow.dispatch.workgroup.count`, and `flow.dispatch.workgroup.size`. These tell you whether the body is written in terms of the symbolic grid. You should not expect final device-specific launch details here.
-
-Finally, look for `flow.tensor.barrier`, `flow.tensor.transfer`, and `flow.tensor.encode`. These are clues about placement, scheduling, copy boundaries, and layout. They often explain why two operations did not fuse or why a copy appears later.
-
-## Minimal Example
-
-This simplified fragment shows the two main shapes of Flow. First, work is represented inline as a dispatch region:
-
-```mlir
-%result = flow.dispatch.region -> (tensor<4xf32>) {
-  %empty = flow.tensor.empty : tensor<4xf32>
-  flow.return %empty : tensor<4xf32>
-}
+```bash
+iree-compile examples/ecosystem/row-totals.mlir \
+  --iree-hal-target-backends=vmvx --compile-to=flow -o row-flow.mlir
 ```
 
-After dispatch-region conversion, the work becomes an isolated workgroup dispatch:
+In the tested configuration, this also becomes one dispatch.
+The interesting change is **inside** it. Look for one parallel
+and one reduction iterator, an add that forms the biased value
+and another that accumulates it. The host receives only two
+numbers, not six. If an application also returns the biased
+matrix, it must preserve all six elements for that additional
+user. Reusing the same fusion plan is no longer an automatic
+win. Recomputing a cheap expression and storing an intermediate
+have different costs.
 
-```mlir
-%result = flow.dispatch.workgroups[%n](%input)
-    : (tensor<?xf32>{%n}) -> tensor<?xf32>{%n} = {
-  %x = flow.dispatch.workgroup.id[0] : index
-  %count = flow.dispatch.workgroup.count[0] : index
-  flow.return
-}
+For a second comparison, compile
+[dynamic-add.mlir](../examples/ecosystem/dynamic-add.mlir):
+
+```bash
+iree-compile examples/ecosystem/dynamic-add.mlir \
+  --iree-hal-target-backends=vmvx --compile-to=flow -o dynamic-flow.mlir
 ```
 
-After outlining, the body is moved into a `flow.executable`, an entry point is exposed with `flow.executable.export`, and the host-side program calls it with `flow.dispatch`.
+The shape is now `tensor<?xf32>`. Find the braces next to each
+tensor type on the dispatch line. They carry the runtime length.
+Trace the result length back to an input rather than guessing
+it from the symbol name. The two arrays must still have equal
+lengths for the source addition. A pair of question marks in
+the source type is not itself a proof of equality. Next, follow
+how that dynamic length becomes a byte count in
+[Stream](iree-stream.md).
 
-## Beginner Checklist
+## Sources and tests
 
-When studying Flow, ask these questions:
-
-- What dispatch regions did the compiler form?
-- Which operands cross each dispatch boundary?
-- Which dynamic dimensions are carried explicitly?
-- Are results tied to operands?
-- Did tensor ops become `flow.tensor.*` operations?
-- Were encodings, barriers, or transfers inserted?
-- Did `flow.dispatch.workgroups` get outlined into `flow.executable` plus `flow.dispatch`?
-- Is the next phase expected to convert this to Stream with `iree-stream-conversion`?
-
-If you can answer those questions, you understand the main job of the Flow dialect: it turns high-level tensor dataflow into explicit dispatch dataflow that IREE can lower into asynchronous runtime execution.
+- [Dialect definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/Flow/IR/FlowOps.td)
+- [Elementwise fusion choices](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/DispatchCreation/ElementwiseOpFusion.cpp)
+- [From captures to explicit workgroup operands](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/DispatchCreation/ConvertDispatchRegionsToWorkgroups.cpp)
+- [Before and after executable outlining](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/outline_dispatch_regions.mlir)
+- [How two dispatch sites can share code](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/deduplicate_executables.mlir)

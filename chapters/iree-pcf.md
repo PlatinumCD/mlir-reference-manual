@@ -1,171 +1,83 @@
 # IREE `pcf` Dialect
 
-## Beginner Summary
+A worker computes four values for the last tile of an output array.
+Only two slots remain. The worker needs to know **where** it may write;
+the next stage needs to know **when** it may read. A pointer alone
+answers neither question.
 
-The IREE `pcf` dialect is a parallel control-flow dialect used inside IREE
-code generation.
+IREE uses parallel control flow (`pcf`) during code generation to keep the
+workers, their slices of a result, and the synchronization requirements
+visible together. This lets a transformation move computation into the
+worker that will use it, or combine two writes, before it must choose
+specific allocations and barriers. A `!pcf.sref` is a shaped reference
+within this model. Read its shape, its scope and any synchronization
+information before trying to replace it with a [memref](memref.md).
 
-PCF stands for parallel control flow. It is not a frontend dialect and it is not
-the final target representation. It is an intermediate layer for saying:
-"these workers execute this region, these values are shared through scoped
-references, and these writes need well-defined synchronization before the IR
-turns into ordinary control flow and memory operations."
+## Publish just the last two values
 
-The central idea is that parallel code needs more information than a plain loop.
-An ordinary `scf.for` or `scf.forall` can describe iteration, but it does not by
-itself say which hardware scope owns memory, when workers must synchronize, or
-how a parallel write to a result tensor becomes a concrete buffer update. PCF
-adds that missing structure.
-
-## Why This Dialect Exists
-
-IREE lowers tensor programs to executable code for CPUs, GPUs, and other
-accelerators. During that lowering, the compiler must represent nested
-parallelism, temporary buffers, thread-local or workgroup-local memory, result
-updates, and synchronization.
-
-The `pcf` dialect exists to hold those ideas before the compiler commits to a
-lower-level representation.
-
-It fills a gap between:
-
-- high-level tensor and loop IR, such as `linalg`, `tensor`, and `scf.forall`;
-- low-level memory and control-flow IR, such as `memref`, `scf`, `cf`, and
-  target-specific GPU dialects.
-
-PCF is especially useful because it separates three concerns that are often
-mixed together too early:
-
-- how work is split among workers;
-- what memory is visible at a given parallel scope;
-- when writes to shared data are synchronized.
-
-That separation gives IREE room to fuse producers and consumers, bufferize
-parallel results, resolve synchronization tokens, and only then lower to
-concrete loops, branches, barriers, and memrefs.
-
-## When It Matters
-
-You will usually see `pcf` in the middle of IREE codegen, after high-level
-parallel work has been exposed and before final structural lowering.
-
-A typical path looks like this:
-
-```text
-linalg/tensor/scf
-  -> tiling and distribution
-  -> scf.forall or similar parallel structure
-  -> pcf.generic / pcf.loop with pcf.sref values
-  -> fusion and write composition
-  -> resolve PCF tokens
-  -> convert pcf.sref to memref
-  -> lower structural PCF to scf/cf
-  -> target-specific codegen
-```
-
-For a beginner, the important thing is that PCF is not a general-purpose
-parallel programming dialect. It is an IREE compiler-internal dialect for
-lowering parallel tensor work while preserving enough information about
-parallel scopes and synchronization.
-
-## When To Use It
-
-Use `pcf` when you are working inside IREE codegen and need to preserve
-parallel execution structure across bufferization and fusion.
-
-Use it for:
-
-- representing a region executed by a hardware or logical parallel scope;
-- representing explicit parallel loops with scoped worker IDs;
-- modeling result tensors as scoped references during bufferization;
-- expressing reads and writes to slices of scoped references;
-- carrying synchronization intent until a later pass resolves it;
-- lowering from `scf.forall` toward ordinary `scf` and `cf`.
-
-Do not use `pcf` as a frontend IR. A frontend should normally emit higher-level
-tensor, linalg, stablehlo, torch, or input dialect IR and let IREE's pipelines
-introduce PCF when it is useful.
-
-Do not use it as final target IR either. After the PCF lowering passes run, the
-remaining program should be expressed with concrete control-flow and memory
-dialects.
-
-## Core Concepts
-
-### Parallel Scopes
-
-PCF operations carry a scope attribute. A scope says what kind of workers are
-executing the operation and how to query worker IDs, worker counts, barriers,
-allocation memory space, and preferred allocation alignment.
-
-The dialect defines a `ScopeAttrInterface` so different IREE targets or
-codegen layers can provide their own scope semantics. The built-in
-`#pcf.sequential` scope is the simplest case: it represents a single worker and
-returns worker count `1` and worker ID `0`.
-
-### Scoped References
-
-The main PCF type is `!pcf.sref`, short for shaped reference.
-
-A shaped reference is like a shaped handle to memory whose physical layout is
-not yet fixed. It carries:
-
-- a shape;
-- an element type;
-- an allocation scope;
-- an optional synchronization scope.
-
-This lets PCF talk about memory before it is committed to a particular
-`memref` layout or memory space.
-
-Example shape:
+[partial-tile.mlir](../examples/ecosystem/partial-tile.mlir) uses one
+worker. That eliminates scheduling as a variable while we study how a
+worker contributes to a result. The function updates an existing buffer;
+it does not return a new tensor.
 
 ```mlir
-!pcf.sref<?x?xf32, #pcf.sequential>
+func.func @tail(%dst: memref<6xi32>) {
+  pcf.generic scope(#pcf.sequential)
+      execute(%tile = %dst)[%worker: index, %count: index]
+          : (!pcf.sref<6xi32, #pcf.sequential>) -> (memref<6xi32>) {
+    %data = arith.constant dense<[21, 22, 23, 24]> : vector<4xi32>
+    pcf.write_slice %data into %tile[4] [2] [1]
+        : vector<4xi32> into !pcf.sref<6xi32, #pcf.sequential>
+    pcf.return
+  }
+  return
+}
 ```
 
-The type means "a ranked reference to `f32` elements with dynamic two-dimensional
-shape, allocated at the sequential PCF scope." Later, `iree-pcf-convert-sref-to-
-memref` turns this into concrete `memref` types.
+Read the two lines after `scope` together. The worker's `%tile` is tied
+to `%dst`, not a fresh allocation. The scope supplies a worker number
+and a worker count. They are 0 and 1 here. The shaped reference covers
+the **whole** six-element destination. The brackets on `write_slice`
+restrict this particular contribution to offset 4, size 2, stride 1.
 
-### Synchronization Scopes
+Starting with `[10, 11, 12, 13, 14, 15]`, the expected contents are
+`[10, 11, 12, 13, 21, 22]`. Neither 23 nor 24 has a destination.
+`pcf.return` has no operands: the worker has already communicated its
+contribution through the reference. This is different from
+`scf.yield` forwarding a loop-carried value to the next iteration.
 
-PCF also defines a `SyncScopeAttrInterface`. Synchronization scope attributes
-describe what concrete synchronization state is needed for a shaped reference.
+## Remove one abstraction at a time
 
-The built-in `#pcf.sync_on_return` attribute means that the shaped reference is
-synchronized when control returns from workers at the same scope. In practical
-terms, it preserves the idea that writes become visible after the parallel
-region finishes and any required scope barrier has happened.
+Run these commands from the manual root. The first produces an
+intermediate file so you can see which part of the contract has already
+been implemented.
 
-### Structural Parallel Operations
+```bash
+iree-opt examples/ecosystem/partial-tile.mlir \
+  --pass-pipeline='builtin.module(iree-pcf-resolve-tokens,iree-pcf-convert-sref-to-memref)' \
+  -o storage.mlir
+iree-opt storage.mlir \
+  --pass-pipeline='builtin.module(iree-pcf-lower-structural-pcf,canonicalize)'
+```
 
-PCF has two main structural operations:
+In `storage.mlir`, `pcf.generic` still groups the worker instructions,
+but `%tile` has disappeared. Find `memref.subview` with the three
+bracketed lists `[4] [2] [1]`. The two-element view starts at physical
+offset 4. A `vector.transfer_write` begins at **zero within that view**.
+Adding 4 again at the transfer would count the offset twice.
 
-- `pcf.generic`: run a region over workers provided by a scope.
-- `pcf.loop`: run a region over an explicit iteration count, mapped through a
-  scope.
-
-Both operations can produce tensor or memref results. Inside their bodies,
-result values are represented as `pcf.sref` block arguments. Body code reads
-from and writes to those references with PCF slice operations.
-
-### Results And Tied Initial Values
-
-PCF results can be tied to input values. This is similar in spirit to
-destination-passing style: an initial tensor or memref provides the starting
-contents, and the PCF operation returns the final state.
-
-If a result is not tied to an input, the PCF operation can allocate it itself,
-using dynamic size operands when the result shape has dynamic dimensions.
-
-This is why PCF is useful during bufferization. It gives the compiler an
-explicit place to reason about whether a parallel result aliases an existing
-buffer or needs new storage.
+In the second dump, only ordinary arithmetic, memref, vector and function
+operations remain. A one-worker scope needs no parallel loop in the final
+function. Inspect the transfer's bounds: the four-element source did not
+shrink, and the compiler did not promise that all four lanes fit.
+The size of the destination view is what protects the tail here.
 
 ## Operations
 
-The IREE PCF dialect currently defines these operations:
+::: {.op-index dialect="pcf"}
+:::
+
+Start with the region operations, then trace references through their reads and writes.
 
 | Operation | Purpose |
 | --- | --- |
@@ -303,7 +215,7 @@ state through tied or allocated `pcf.sref` values. This is why PCF writes use
 `pcf.write_slice` rather than returning tensor values directly from each
 worker.
 
-## Attributes And Interfaces
+## Attributes and Interfaces
 
 PCF's attributes are small, but they are central to the dialect.
 
@@ -315,12 +227,11 @@ PCF's attributes are small, but they are central to the dialect.
 | `ScopeAttrInterface` | Lets scope attributes provide worker IDs, worker counts, barriers, memory spaces, and alignments. |
 | `SyncScopeAttrInterface` | Lets sync attributes expand to concrete state and enqueue synchronization behavior for writes. |
 
-The important beginner lesson is that PCF does not hard-code one hardware
-scope. It asks scope attributes how to materialize worker IDs, counts, barriers,
+PCF asks scope attributes how to materialize worker IDs, counts, barriers,
 and memory spaces. That is what lets the same structural dialect serve CPU,
 GPU, and accelerator lowering paths.
 
-## Transformations And Conversions
+## Transformations and conversions
 
 PCF has both transformations that optimize PCF IR and conversions that lower it
 away.
@@ -411,7 +322,7 @@ useful for understanding the intended lowering patterns from `scf.forall` to
 PCF, but they should not be confused with stable user-facing pipeline entry
 points.
 
-## Conversions In The Pipeline
+## Conversions in the Pipeline
 
 A useful way to remember PCF lowering is:
 
@@ -428,49 +339,34 @@ The order matters. If structural PCF were lowered before tokens and shaped
 refs were resolved, the compiler would lose the structured information needed
 to decide where synchronization and memory conversion belong.
 
-## What It Implies
+## A synchronization requirement you can see
 
-Seeing `pcf` in IR implies that the program is in an IREE-specific codegen
-stage. The compiler is no longer just optimizing abstract tensors, but it has
-not yet fully committed to ordinary loops and concrete buffers.
+In a scratch copy, change both occurrences of `!pcf.sref<6xi32,
+#pcf.sequential>` to `!pcf.sref<6xi32, sync(#pcf.sequential)>`.
+Stop after just the first pass:
 
-It also implies that result values may be represented indirectly through
-`pcf.sref` block arguments. Beginners often expect region terminators to return
-results directly. PCF usually does not work that way. Workers write slices into
-scoped references, and the parent operation snapshots the final state.
+```bash
+iree-opt sync-tail.mlir --pass-pipeline='builtin.module(iree-pcf-resolve-tokens)'
+```
 
-Finally, PCF implies that synchronization is still a first-class concern. A
-plain `memref` cannot say "this buffer is synchronized when all workers of this
-scope return." A `pcf.sref` can carry that information until the relevant pass
-turns it into concrete barrier or memory behavior.
+The reference loses its `sync(...)` wrapper and `pcf.generic` gains
+`sync true`. The obligation moved from the type to the operation. It
+has **not** been discharged. With the rest of this particular pipeline,
+structural lowering diagnoses `failed to construct requested barrier`:
+the sequential scope in this example does not provide the requested
+barrier construction.
 
-## Common Mistakes
+That failure makes the order of transformations concrete. Resolving
+a token is a bookkeeping step; producing a valid target synchronization
+mechanism is a separate step. In a real multi-worker kernel, check
+which scope provides the barrier and which workers must reach it.
+Dropping the requirement just to eliminate the diagnostic could let
+another worker read an unfinished tile.
 
-Do not treat `pcf.sref` as just another spelling of `memref`. It is a temporary
-scoped reference with unresolved layout, memory space, and synchronization.
+## Sources and tests
 
-Do not expect `pcf.return` to carry values. Parallel results are expressed
-through writes to result references.
-
-Do not lower structural PCF too early. Token resolution and shaped-reference
-conversion need to happen first.
-
-Do not assume every scope means GPU threads. The dialect is designed around an
-interface so different scopes can model sequential execution, CPU-style
-parallelism, GPU workgroups, or other accelerator levels.
-
-## Source Map
-
-| Topic | Source path |
-| --- | --- |
-| Dialect, `pcf.sref`, and attributes | `IREE/iree/compiler/src/iree/compiler/Codegen/Dialect/PCF/IR/PCFBase.td` |
-| Operations | `IREE/iree/compiler/src/iree/compiler/Codegen/Dialect/PCF/IR/PCFOps.td` |
-| Scope and sync interfaces | `IREE/iree/compiler/src/iree/compiler/Codegen/Dialect/PCF/IR/PCFInterfaces.td` |
-| Operation implementation | `IREE/iree/compiler/src/iree/compiler/Codegen/Dialect/PCF/IR/PCFOps.cpp` |
-| Pass declarations | `IREE/iree/compiler/src/iree/compiler/Codegen/Dialect/PCF/Transforms/Passes.td` |
-| Reusable transform helpers | `IREE/iree/compiler/src/iree/compiler/Codegen/Dialect/PCF/Transforms/Transforms.h` |
-| Token resolution | `IREE/iree/compiler/src/iree/compiler/Codegen/Dialect/PCF/Transforms/ResolveTokens.cpp` |
-| Shaped-reference conversion | `IREE/iree/compiler/src/iree/compiler/Codegen/Dialect/PCF/Transforms/ConvertSRefToMemRef.cpp` |
-| Structural lowering | `IREE/iree/compiler/src/iree/compiler/Codegen/Dialect/PCF/Transforms/LowerStructuralPCF.cpp` |
-| Bufferization external models | `IREE/iree/compiler/src/iree/compiler/Codegen/Dialect/PCF/ExternalInterfaces/BufferizationExternalModels.cpp` |
-| Tests | `IREE/iree/compiler/src/iree/compiler/Codegen/Dialect/PCF/IR/test` and `IREE/iree/compiler/src/iree/compiler/Codegen/Dialect/PCF/Transforms/test` |
+- [Dialect definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/PCF/IR/PCFOps.td)
+- [Shaped references, scopes and synchronization attributes](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/PCF/IR/PCFBase.td)
+- [How synchronization becomes a property of the region](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/PCF/Transforms/test/resolve_tokens.mlir)
+- [Partial vector writes and subviews](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/PCF/Transforms/test/convert_sref_to_memref.mlir#L170)
+- [Scope-specific control flow and barrier construction](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/PCF/Transforms/LowerStructuralPCF.cpp)

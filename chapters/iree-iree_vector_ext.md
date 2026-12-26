@@ -1,40 +1,90 @@
 # IREE `iree_vector_ext` Dialect
 
-The IREE `iree_vector_ext` dialect is a small codegen dialect for vector operations that IREE needs before those ideas are available, or convenient, in upstream MLIR's `vector` dialect. It is not a general replacement for `vector`. It is a staging area for IREE-specific vector layout, distributed-vector materialization, indexed gather/scatter transfers, and vectorized arg-reductions.
+Suppose a kernel needs four elements from one row of a matrix. The first
+column number comes from a list, the second request is disabled, and two
+requests may name the same column. A four-element contiguous load would be
+short, fast, and wrong. Expanding to four independent branches would express
+the answer, but a later vectorizer would have to rediscover that all four
+requests belong together.
 
-For a beginner, the key idea is that IREE codegen often needs to talk about two related but different things at once: the mathematical vector shape of a value, and the way that vector is mapped onto hardware execution resources such as subgroups, threads, and per-thread elements. The standard `vector` dialect gives a broad vocabulary for vector computation. `iree_vector_ext` adds the extra vocabulary IREE needs while lowering those computations toward target-specific code.
+`iree_vector_ext` keeps the group, the address calculation, and the active
+lanes visible together. It sits between the tensor computation and the vector
+instructions available to a particular target. It also records how a logical
+vector is divided among threads. **Which element does a lane need?** and
+**Which thread owns it?** are separate questions. You can work out the first
+without knowing anything about a GPU.
 
-The dialect depends on MLIR's `affine` and `vector` dialects. That is visible in the operation design: `iree_vector_ext.transfer_gather` and `iree_vector_ext.transfer_scatter` use affine maps to describe indexing, and the lowering passes eventually rewrite custom operations into ordinary `vector` plus `scf` and `arith` operations where possible.
+## Trace one masked read
 
-## Why This Dialect Exists
+In [masked-pick.mlir](../examples/ecosystem/masked-pick.mlir), imagine
+filling the matrix in row-major order with the numbers 0 through 23.
+Row 1 contains 8 through 15. Indices start at zero.
 
-The main reason for `iree_vector_ext` is codegen experimentation without forcing every idea into upstream MLIR immediately. IREE needs to represent layout conversions, SIMT/SIMD boundary materializations, vector gathers and scatters with richer indexing maps, and arg-reduction patterns. Some of those constructs are temporary; others encode IREE-specific hardware mapping knowledge.
+```mlir
+func.func @pick(%matrix: tensor<3x8xf32>) -> vector<4xf32> {
+  %row = arith.constant 1 : index
+  %start = arith.constant 0 : index
+  %indices = arith.constant dense<[6, 1, 1, 4]> : vector<4xindex>
+  %pad = arith.constant -1.0 : f32
+  %mask = arith.constant dense<[true, false, true, false]> : vector<4xi1>
+  %v = iree_vector_ext.transfer_gather %matrix[%row, %start]
+      [%indices : vector<4xindex>], %pad, %mask <
+        indexing_maps = [affine_map<(d0)[s0] -> (0, s0)>,
+                         affine_map<(d0)[s0] -> (d0)>,
+                         affine_map<(d0)[s0] -> (d0)>]
+      > : tensor<3x8xf32>, vector<4xf32>, vector<4xi1>
+  return %v : vector<4xf32>
+}
+```
 
-This matters because vector codegen is not only about element type and shape. On GPU-like targets, a vector may be distributed across subgroups and threads. The compiler needs to remember how a logical value is packed, distributed, and later reassembled. The `#iree_vector_ext.nested_layout` attribute is the main layout object for that purpose. It describes a vector through levels such as subgroup tile, batch tile, outer tile, thread tile, element tile, subgroup strides, and thread strides.
+Start with an output lane number `d0`. Map two says where to look in the
+index vector. Its entry becomes the symbol `s0` in map one. Map one gives
+the displacement **from** the base coordinates `[1, 0]`. Its first result
+is zero, so we stay in row 1. The last map selects a bit of the mask.
+For an inactive lane we take the padding value; we do not need a memory
+read to produce that result.
 
-The dialect is also useful because it delays a lowering decision. For example, `iree_vector_ext.transfer_gather` can describe a gather from a tensor or memref where some dimensions are contiguous, some are gathered by index vectors, and some are broadcast. Later, a pass can rewrite the simple cases to `vector.gather`, `vector.transfer_read`, or smaller unrolled forms.
+| Lane | Index | Enabled? | Value and reason |
+|---:|---:|:---:|:---|
+| 0 | 6 | yes | 14, at row 1, column 6 |
+| 1 | 1 | no | -1, the padding value |
+| 2 | 1 | yes | 9, at row 1, column 1 |
+| 3 | 4 | no | -1, the padding value |
 
-## When To Use It
+With all mask bits set, the result would be `[14, 9, 9, 12]`. Reading
+column 1 twice is fine. Reversing this into a scatter of four distinct
+values would give two competing writes to the same cell. The gather's
+validity does not establish that the reverse operation is valid. Also,
+the mask comes from the program: a padding operand does not itself check
+that every enabled index is in bounds.
 
-Use `iree_vector_ext` when reading IREE's codegen pipeline around vectorization, GPU distribution, or vector transfer lowering. You will usually encounter it after tensor and linalg-level code has been tiled or vectorized, but before final target-specific vector lowering.
+## What the ordinary Vector dialect can express
 
-It is especially important when a design needs explicit vector layouts. `iree_vector_ext.to_layout` says that a shaped value should be interpreted with a particular layout. The layout may describe how an undistributed vector maps to subgroups and threads, or whether a conversion requires shared memory.
+Run this from the manual root with IREE's optimizer:
 
-It is also important around indexed access patterns. Standard `vector.transfer_read` and `vector.transfer_write` cover many contiguous and permuted transfers, and standard `vector.gather` and `vector.scatter` cover some indexed cases. `iree_vector_ext.transfer_gather` and `iree_vector_ext.transfer_scatter` give IREE a richer intermediate form while it decides whether an access can lower to one of those standard operations.
+```bash
+iree-opt examples/ecosystem/masked-pick.mlir \
+  --pass-pipeline='builtin.module(func.func(iree-vector-ext-lower-transfer-gather-scatter-to-vector))'
+```
 
-Avoid using this dialect as a beginner-facing source IR. It is meant for compiler internals. If you are writing high-level programs, you should expect IREE to introduce these operations for you.
+Look for `vector.gather`. The indices and mask are still vectors. The scalar
+`-1` has become a vector of four `-1` values, the pass-through operand
+that supplies inactive lanes. The maps disappeared because the address
+calculation now fits the more specific operation. That does not promise
+one hardware instruction; the target still has to implement this gather.
 
-## Core Concepts
+Try a column instead: set `%row` to 0, use indices `[2, 1, 1, 0]` and
+replace `(0, s0)` with `(s0, 0)`. Now the expected result is
+`[16, -1, 8, -1]`. The same command leaves `transfer_gather` in place.
+This pattern needs the indirect dimension **last**. A successful optimizer
+exit means the pass ran; it is not proof that every operation matched.
+When reading a dump, check which map result contains the symbol before
+looking for a missing pass.
 
-The first concept is layout. A `#iree_vector_ext.nested_layout` attribute maps a vector shape to a hierarchy inspired by GPU execution. It can talk about subgroups per workgroup, threads per subgroup, and elements per thread. The layout is not just a comment; `iree_vector_ext.to_layout` verifies that the layout is valid for the shaped value.
+## Operation reference
 
-The second concept is conversion between execution views. `iree_vector_ext.to_simd` and `iree_vector_ext.to_simt` are temporary materialization operations for conversions between distributed and non-distributed vectors. They preserve element type, and their folders cancel back-to-back inverse conversions.
-
-The third concept is indexed vector transfer. `iree_vector_ext.transfer_gather` reads a vector from a shaped source. `iree_vector_ext.transfer_scatter` writes a vector into a shaped destination. Both use an `indexing_maps` array. The first map describes how vector dimensions and index-vector symbols map to the base tensor or memref. Later maps describe how each index vector is indexed from the vector iteration space. An optional final map describes the mask.
-
-The fourth concept is vectorized arg-reduction. `iree_vector_ext.arg_compare` reduces a vector along one dimension and returns both the selected value and the selected index. The user supplies a comparator region, and that region must yield one `i1` using `iree_vector_ext.yield`.
-
-## Operation Inventory
+::: {.op-index dialect="iree_vector_ext"}
+:::
 
 | Operation | What It Means |
 | --- | --- |
@@ -46,7 +96,7 @@ The fourth concept is vectorized arg-reduction. `iree_vector_ext.arg_compare` re
 | `iree_vector_ext.arg_compare` | Performs a vectorized arg-reduction along one dimension. It returns the chosen values and the corresponding indices. The comparator region decides whether the new candidate wins over the current accumulator. |
 | `iree_vector_ext.yield` | Terminates the comparator region inside `iree_vector_ext.arg_compare`. It must yield exactly one `i1` predicate. |
 
-## Transformations And Conversions
+## Transformations and conversions
 
 | Pass or Pattern | Role |
 | --- | --- |
@@ -58,8 +108,6 @@ The fourth concept is vectorized arg-reduction. `iree_vector_ext.arg_compare` re
 | `populateLowerArgCompareToVectorPatterns` | Pattern helper used by the arg-compare lowering pass. It rewrites arg-compare operations into standard vector, SCF, and arithmetic IR. |
 
 ## Indexed Transfer Semantics
-
-The most important operations for this dialect are the indexed transfers. Their `indexing_maps` attribute is the part that beginners should learn slowly.
 
 For `iree_vector_ext.transfer_gather`, the base operand is the shaped source. The offsets give the starting point. The result is a vector. The first affine map maps result-vector dimensions and index-vector symbols to source dimensions. A dimension expression means "walk this source dimension along with the vector." A symbol expression means "look up this source dimension through an index vector." A constant zero means "broadcast this source dimension from the base offset."
 
@@ -87,19 +135,25 @@ This layout matters for GPU codegen because a logical vector may be split across
 
 `iree_vector_ext.to_layout` is the operation that attaches this layout to a shaped value. If the value has tensor semantics, `iree-vector-ext-fold-unit-extent-dims` can temporarily drop unit dimensions, project the layout, and then rebuild the original shape. This is useful because many vector layouts become simpler after dimensions of size one are removed.
 
-## How To Read It In IREE IR
+## Carry the winning index with the value
 
-Start by finding `iree_vector_ext.to_layout`. That tells you where IREE is assigning a hardware-aware vector layout. Read the layout attribute before reading the surrounding arithmetic; otherwise the vector shape alone may be misleading.
+There is a similar reason to delay expansion of `arg_compare`. Consider
+a maximum over `[3, 9, 9, 4]`, starting below every element. The candidate
+at index 1 beats 3. At index 2 the **values** compare equal. A strict
+greater-than predicate keeps index 1; a greater-or-equal predicate picks
+index 2. Both reductions return 9. A test that prints only the maximum
+will miss this difference.
 
-Next, look for `iree_vector_ext.to_simd` and `iree_vector_ext.to_simt`. These are usually materialization artifacts around type conversion. If they appear back to back as inverse conversions, canonicalization can often fold them away.
+Now place that tile at offset 20 of a larger axis. Implicit indices with
+`index_base` equal to 20 should report 21 or 22. Explicit indices might
+instead name an entirely different set of original positions. Test the
+pair of results, include a tie, and use a nonzero tile offset. These three
+choices distinguish a wrong predicate from a missing base adjustment and
+from a transformation that updated only one accumulator.
 
-Then inspect transfer operations. If a transfer has no index vectors and only contiguous maps, expect it to become `vector.transfer_read` or `vector.transfer_write`. If it has one suitable index vector, expect the named lowering pass to target `vector.gather` or `vector.scatter`. If it has multiple index vectors or higher-rank structure, expect unrolling and other cleanup patterns first.
+## Sources and tests
 
-Finally, inspect `iree_vector_ext.arg_compare` regions as reductions. The operation is not just comparing two vectors. It reduces along a selected dimension, carries an index accumulator, and uses the region as a scalar comparator.
-
-## What It Implies
-
-`iree_vector_ext` implies that the compiler is in a late, codegen-oriented part of the pipeline. It is no longer just proving tensor semantics; it is deciding how vector work maps onto target execution. Seeing this dialect usually means layout, gather/scatter legality, masks, and target lowering constraints are now relevant.
-
-It also shows a common MLIR design pattern: use a project dialect to carry precise intermediate meaning, then lower back to standard dialects when the operation becomes expressible there. In this case, the final destination is often standard `vector`, `scf`, and `arith` IR, followed by the normal IREE target codegen pipeline.
-
+- [Dialect definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/VectorExt/IR/VectorExtOps.td)
+- [Map restrictions and construction of the pass-through vector](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/VectorExt/Transforms/LowerTransferGatherScatterToVector.cpp#L28)
+- [Expected vector rewrites](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/VectorExt/Transforms/test/lower_transfer_gather_scatter_to_vector.mlir)
+- [Verifier diagnostics for malformed transfers](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/VectorExt/IR/test/invalid.mlir)

@@ -1,127 +1,148 @@
 # Block
 
-A block is an ordered list of operations with an optional ordered list of block
-arguments. It is MLIR’s basic unit of local sequencing. In a control-flow
-region, blocks are conventional basic blocks connected by branch successors. In
-a structured region, a block is often simply the body of a function, loop, or
-conditional branch.
+A conditional branch sends control to one of two destinations. What
+could it possibly achieve if both destinations were the same block?
+Read the arguments on each edge.
 
 ```mlir
-^entry(%x: i32):
-  %one = arith.constant 1 : i32
-  %next = arith.addi %x, %one : i32
-  cf.br ^exit(%next : i32)
-^exit(%result: i32):
-  func.return %result : i32
-```
-
-`^entry` and `^exit` are blocks. `%x` and `%result` are block arguments. The
-operations in each block execute in printed order, subject to the semantics of
-the surrounding dialect and control-flow graph.
-
-## Blocks Are Where SSA Merges
-
-Block arguments are MLIR’s representation for values arriving along control
-flow edges. They play the role traditionally assigned to SSA phi nodes, but
-they live at the destination block rather than in a special operation.
-
-```mlir
-cf.cond_br %test, ^then(%a : i32), ^else(%b : i32)
-^then(%chosen: i32):
-  cf.br ^join(%chosen : i32)
-^else(%chosen: i32):
-  cf.br ^join(%chosen : i32)
-^join(%merged: i32):
-  %out = arith.addi %merged, %merged : i32
-```
-
-Each successor edge supplies operands matching the destination arguments by
-position and type. `%merged` is not assigned imperatively; it is one SSA
-definition whose incoming value is chosen by the predecessor edge. If a pass
-adds a block argument, it must update *every* predecessor edge. This is one of
-the most common ways to accidentally create invalid CFG IR.
-
-## Ordered Operations And Terminators
-
-Within a block, an operation normally may only use values defined earlier in
-the same block or visible from enclosing scopes. A terminator ends a block’s
-operation list when its parent region uses control flow or structured-region
-rules. `cf.br`, `cf.cond_br`, `func.return`, `scf.yield`, and `scf.condition`
-are examples, but each dialect defines which terminator belongs in which
-context.
-
-Do not move an operation after a terminator. Do not append ordinary operations
-to a terminated block. A block can be empty only when its parent operation and
-region rules allow it. The `IsTerminator` trait and parent-operation verification
-are how MLIR enforces much of this structure.
-
-Structured dialects sometimes hide block labels because a region has one entry
-block and no explicit branches in its friendly syntax. The block still exists.
-For example, the body of `scf.for` has a block whose arguments include the
-induction variable and any loop-carried values:
-
-```mlir
-scf.for %i = %lower to %upper step %step {
-  %value = memref.load %data[%i] : memref<?xi32>
-  // The body is a block even though its label is elided.
+func.func @pick(%take: i1, %a: i32, %b: i32) -> i32 {
+  cf.cond_br %take, ^join(%a : i32), ^join(%b : i32)
+^join(%chosen: i32):
+  return %chosen : i32
 }
 ```
 
-## Entry Blocks And Region Semantics
+For `true, 4, 9` this returns 4. For `false, 4, 9` it returns 9.
+The branch chooses which value enters `^join`. A drawing with one arrow
+from the entry to the join would hide the most important detail in the
+function.
 
-The first block of a region is its entry block. Whether a region permits zero,
-one, or many blocks is defined by its owning operation. A function body may
-contain a CFG with many blocks. The body of `scf.for` is generally single-block
-structured IR. A graph-like region may permit arbitrary block connections;
-single-block regions make stronger lexical guarantees useful for transformations.
+## A block has an input list and an operation list
 
-An entry block is not always reached by an explicit branch. For a function or
-structured operation, invoking the enclosing operation enters its entry block.
-Its arguments are supplied by the function call or enclosing operation’s
-operands according to that operation’s semantics. This relationship is checked
-by the owning operation, not by a generic promise that all regions work alike.
+In a control-flow region a block is a stretch of operations entered at
+the beginning. Its arguments become available together. Execution proceeds
+in order until a terminator determines what happens next. Look again at
+`@pick`. There are two blocks, even though only one has a printed label.
 
-## Manipulating Blocks In A Pass
+The **entry block** begins at the opening brace. Its three arguments are
+printed with the function signature. A call to this function supplies
+their values. The only operation in the block is `cf.cond_br`. That
+branch consumes a condition and carries one operand on each outgoing
+edge. The two edges happen to point to the same block.
 
-At the C++ level, a block owns intrusive lists of operations and block-argument
-objects. Rewriters provide safe APIs to insert operations before/after an
-operation, split a block, merge blocks, or replace branches. These actions are
-not cosmetic. Splitting a block changes dominance and may require a branch;
-merging blocks may require forwarding arguments; erasing a block requires
-removing incoming branches and ensuring no live uses remain.
+The **join block** starts at `^join(%chosen: i32)`. The argument
+`%chosen` is a fresh definition. A jump on the true edge binds it to
+`%a`. A jump on the false edge binds it to `%b`. The return consumes it.
+The name `^join` is for readers. The IR keeps a reference to the actual
+destination block.
 
-Use the control-flow utilities or `PatternRewriter`/`IRRewriter` APIs rather
-than manually splicing lists unless your pass explicitly owns CFG maintenance.
-After structural edits, run verification and, where relevant, invalidate or
-recompute dominance, liveness, and alias analyses. Analyses that cache the old
-CFG are no longer trustworthy.
+This is MLIR's usual way to express a control-dependent value. If you
+know LLVM IR, you may expect a `phi` instruction. In MLIR the destination
+declares the input and incoming branches supply it. That arrangement also
+handles several values that change simultaneously.
 
-## A Worked CFG Example
+## Why the edge matters more than the predecessor
 
-This function selects the larger input using block arguments:
+Remove the arguments from only the second edge in `@pick`.
+
+```text
+cf.cond_br %take, ^join(%a : i32), ^join
+```
+
+The verifier for this example reports that successor number 1 has zero
+operands but its target has one argument. It numbers the destinations
+from zero, so the problem is on the false edge. The first edge is still
+correct. A pass that finds the one predecessor block and repairs just
+the first matching destination would leave the bug in place.
+
+When inspecting an unfamiliar branch in C++, look at
+`BranchOpInterface`. It exposes the operand mapping for a *successor
+index*. In the simple `cf` cases, the forwarded operands supply the
+arguments directly. Other branch-like operations can produce part of
+the destination's input themselves. Account for those produced
+arguments before indexing into the forwarded list. See the
+[successor operand API](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Interfaces/ControlFlowInterfaces.h).
+
+## Follow a backedge through two trips
+
+A loop is where simultaneous binding becomes especially useful.
+Imagine you need to exchange two readings each time a device changes
+mode. We represent the number of changes as a nonnegative `index`.
 
 ```mlir
-func.func @maximum(%a: i32, %b: i32) -> i32 {
-  %is_larger = arith.cmpi sgt, %a, %b : i32
-  cf.cond_br %is_larger, ^take_a, ^take_b
-^take_a:
-  cf.br ^done(%a : i32)
-^take_b:
-  cf.br ^done(%b : i32)
-^done(%winner: i32):
-  return %winner : i32
+func.func @exchange(%n: index, %a: i32, %b: i32) -> (i32, i32) {
+  %zero = arith.constant 0 : index
+  %one = arith.constant 1 : index
+  cf.br ^test(%n, %a, %b : index, i32, i32)
+^test(%left: index, %x: i32, %y: i32):
+  %more = arith.cmpi ne, %left, %zero : index
+  cf.cond_br %more, ^swap, ^exit
+^swap:
+  %next = arith.subi %left, %one : index
+  cf.br ^test(%next, %y, %x : index, i32, i32)
+^exit:
+  return %x, %y : i32, i32
 }
 ```
 
-There is no mutable local `winner` and no explicit phi instruction. The
-predecessor branches agree that `^done` needs one `i32`; the block argument
-provides the merged definition. Converting this into `scf.if` may preserve the
-same dataflow while recovering structured control flow. Lowering `scf.if` often
-performs the inverse transformation, creating blocks and branches.
+At the header `^test`, make a row in a table every time the branch
+arrives. Use the values *before* the jump for every operand on that edge.
 
-## Related Concepts
+| Edge just taken | `%left` | `%x` | `%y` | Next block |
+|---|---|---|---|---|
+| Entry to test | 2 | 4 | 9 | `^swap` |
+| First backedge | 1 | 9 | 4 | `^swap` |
+| Second backedge | 0 | 4 | 9 | `^exit` |
 
-[Value](value.md) explains SSA definitions and uses. [Region](region.md)
-explains block ownership. [Function](function.md) and [Control Flow](../cf.md)
-show two common block contexts; [Verification](verification.md) covers the
-structural checks that catch malformed CFG edits.
+The first backedge passes the old `%y` and the old `%x`. Two sequential
+assignments `x = y` followed by `y = x` would lose the original 4.
+The block argument model expresses the exchange without an artificial
+temporary. A target that eventually performs sequential register moves
+must still implement that exchange correctly.
+
+Why can `^exit` use `%x` and `%y` directly? The header dominates the
+exit. Every path reaching the return has entered the header, even for
+zero trips. If you added a shortcut from the entry straight to the exit,
+those definitions would no longer dominate the return. You could give
+the exit two arguments and supply them on both incoming edges.
+
+## Where a block ends
+
+A **terminator** marks the last operation in a conventional control-flow
+block. A branch transfers control to another block in the same region.
+A return exits the function. A yield can hand a value to the containing
+operation. `ub.unreachable` expresses that execution must never reach
+that point. Adding an operation after a terminator produces invalid
+structure, even if the added operation has no uses.
+
+Sometimes there is no terminator in the printed text. A structured
+operation may let the parser insert an implicit terminator. Other owners,
+including `builtin.module`, can permit a single block without one.
+`--mlir-print-op-generic` helps distinguish an elided operation from
+one that genuinely does not exist. [Region](region.md) explains why
+a graph block can also have different ordering rules.
+
+## Editing the graph
+
+Suppose a pass wants to guard the decrement in `^swap`. Splitting the
+block before the decrement gives the old block a prefix and the new block
+the tail, including the existing branch to `^test`. With
+`rewriter.splitBlock` the pass still has to supply control flow out of
+the prefix. It must decide what the failing guard means and how the new
+paths supply values to any join. A split alone leaves the job incomplete.
+
+Going the other way, a merge must replace each argument of the block
+being merged with a value valid at the insertion point. Check the
+predecessor and successor restrictions of
+[`mergeBlocks` and `inlineBlockBefore`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/IR/PatternMatch.h).
+After changing edges, revisit any cached reachability or dominance facts.
+A correct splice of operation lists can still leave an incorrect program.
+
+For a smaller experiment, run `mlir-opt pick.mlir --canonicalize` on the
+first function. In the build used here the entire decision becomes
+`%v = arith.select %take, %a, %b : i32` followed by a return.
+Both candidates were already available and there was no intervening work
+on either edge. A branch selecting between a store and a call would
+require reasoning about whether either action may execute. Compare
+[`cf`](../cf.md) with [`scf`](../scf.md) for more ways to represent that
+choice.

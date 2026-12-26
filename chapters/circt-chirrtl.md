@@ -1,87 +1,90 @@
 # CIRCT `chirrtl` Dialect
 
-## Beginner Summary
+You can describe a four-entry memory by saying "read the element at
+this address" and "when write is asserted, store these eight bits."
+A concrete memory interface needs more detail: how many ports, which
+direction each port carries data, what drives each enable, and when
+the read data is valid. The `chirrtl` dialect keeps the first description
+around long enough for CIRCT to infer the second.
 
-The CIRCT `chirrtl` dialect is a small companion dialect to FIRRTL for
-high-level behavioral memories.
+This is a temporary layer inside the [FIRRTL](circt-firrtl.md) flow.
+Its five operations are enough to describe behavioral memories and
+their accesses. If you already have a `firrtl.mem` with explicit ports,
+you are looking at the result of this decision or at an input that
+already specified it.
 
-It models memories before the compiler has decided exactly what FIRRTL memory
-ports they need. A CHIRRTL memory starts as a behavioral object, and separate
-operations declare and access ports. Later, the `firrtl-lower-chirrtl` pass
-infers the concrete port kinds and rewrites the CHIRRTL memory into standard
-FIRRTL memory operations.
+## Infer two different ports on one memory
 
-Think of `chirrtl` as the "memory inference" layer for FIRRTL. It lets frontend
-or imported FIRRTL-style IR say "there is a memory, and here are its port
-uses," then lets the compiler determine whether each port is read-only,
-write-only, read-write, or debug.
-
-## Why This Dialect Exists
-
-Hardware memories are not just arrays. Their observable behavior depends on
-ports, clocks, enable signals, read latency, write latency, masks, write modes,
-read-under-write behavior, and whether a port is used for reads, writes, or
-both.
-
-In source-level FIRRTL and Chisel-style designs, memory intent can be more
-behavioral than structural. A designer may describe a memory and use a port,
-while the compiler is still expected to infer the exact FIRRTL memory port
-shape.
-
-The `chirrtl` dialect exists to hold that pre-inference representation.
-
-It fills the gap between:
-
-- high-level memory declarations that are easy for a frontend to emit;
-- standard FIRRTL `firrtl.mem` operations with fully determined port bundles;
-- later CIRCT lowering to HW, SV, or generated memory modules.
-
-Without CHIRRTL, a frontend would need to eagerly know whether each memory port
-is read, write, read-write, or debug. CHIRRTL lets CIRCT derive that from actual
-uses.
-
-## When It Matters
-
-You will see `chirrtl` early in CIRCT FIRRTL pipelines, before memory lowering
-has completed.
-
-A typical path looks like this:
+In [store.fir](../examples/circt/store.fir) the memory has four
+locations, each storing eight bits. Two bits suffice to select a
+location. Both port declarations say `infer`.
 
 ```text
-CHIRRTL memory ops
-  -> firrtl-lower-chirrtl
-  -> standard FIRRTL memories and ports
-  -> firrtl-flatten-memory / firrtl-lower-memory / memory cleanup
-  -> FIRRTLToHW
-  -> HW/SV
+FIRRTL version 4.0.0
+circuit Store:
+  public module Store:
+    input clk : Clock
+    input addr : UInt<2>
+    input data : UInt<8>
+    input write : UInt<1>
+    output q : UInt<8>
+
+    smem cells : UInt<8>[4], undefined
+    node ra = addr
+    infer mport rd = cells[ra], clk
+    connect q, rd
+    when write:
+      infer mport wr = cells[addr], clk
+      connect wr, data
 ```
 
-The dialect matters most when debugging memory behavior. If a memory port is
-inferred incorrectly, or if a port is never enabled, the issue is usually
-visible around `chirrtl.memoryport` and `chirrtl.memoryport.access` before
-`firrtl-lower-chirrtl` rewrites them.
+Ignore the port names for a moment. In `connect q, rd`, the port supplies
+the value. In `connect wr, data`, the port is the destination. The uses
+tell you the directions even if you rename both ports. The write is
+conditional; the read address node is defined outside the conditional.
+Keep that node in the first experiment.
 
-## When To Use It
+```bash
+firtool examples/circt/store.fir --parse-only -o ports.mlir
+circt-opt ports.mlir \
+  --pass-pipeline='builtin.module(firrtl.circuit(firrtl.module(firrtl-lower-chirrtl)))' \
+  -o explicit.mlir
+firtool examples/circt/store.fir --ir-fir -o normalized.mlir
+```
 
-Use `chirrtl` when representing FIRRTL/Chisel-style behavioral memories whose
-ports still need inference.
+The middle command nests the pass under `firrtl.circuit` and then
+`firrtl.module`. Giving a module-level pass to a driver at the wrong
+level can leave the input unchanged. Verify the **postcondition**:
+`chirrtl.seqmem` and both `chirrtl.memoryport` declarations should have
+given way to one `firrtl.mem` with two port bundles.
 
-Use it for:
+| File | Evidence to look for |
+|---|---|
+| `ports.mlir` | A four-entry `!chirrtl.cmemory`. Each port produces data and a separate access handle. |
+| `explicit.mlir` | Port names `rd` and `wr`, read and write latencies of 1, and subfields for each port. The write data and mask are driven in the conditional. |
+| `normalized.mlir` | The write enable is connected to the input `write`. The read is enabled independently. |
 
-- combinational memories with read latency `0` and write latency `1`;
-- sequential memories with read and write latency `1`;
-- memory ports whose final kind can be inferred from reads and writes;
-- debug ports that observe memory contents;
-- FIRRTL import paths that preserve high-level memory intent.
+The read port's data field points **out** of the memory, while the
+write port's data field points **in**. A write mask is separate from the
+address. It says which parts of the selected element are written. A
+single byte treated as one element only needs a single mask bit here.
 
-Do not use `chirrtl` once the memory interface is already structural. At that
-point, use regular FIRRTL memory operations.
+## Predict a trace without relying on a collision
 
-Do not use it as a generic memory abstraction for software-like arrays. It is
-hardware-memory specific and depends on FIRRTL types, clocks, directions, and
-memory semantics.
+At a rising edge, request a write of 42 to location 2. The circuit
+simultaneously addresses location 2 on the read side. The memory is
+declared `undefined` for read-under-write. Do not assert either the
+old or the new byte for that read. At the next opportunity turn off
+the write and request location 2 again. Check 42 on the response to
+**that** read, respecting the one-cycle read latency.
 
-## Core Concepts
+For a controlled change, replace `smem cells : UInt<8>[4], undefined`
+with `cmem cells : UInt<8>[4]`. In the lowered memory, read latency
+becomes 0 and write latency remains 1. The address and data widths
+are unchanged. A testbench aligned to the old read latency can now
+compare the correct data to the wrong request.
+
+## Core concepts
 
 ### Behavioral Memories
 
@@ -118,9 +121,9 @@ The port can become:
 - `ReadWrite`, if the data is both read and written;
 - deleted, if the port is unused and has no meaningful inferred direction.
 
-This is the main service CHIRRTL provides.
+Read the uses before assigning a direction to an inferred port.
 
-### Combinational And Sequential Memories
+### Combinational and Sequential Memories
 
 CHIRRTL distinguishes:
 
@@ -158,6 +161,9 @@ intent until the compiler can make these port and enable decisions.
 | `!chirrtl.cmemoryport` | Token-like handle for a declared memory port. |
 
 ## Operations
+
+::: {.op-index dialect="chirrtl"}
+:::
 
 The CHIRRTL dialect currently defines five operations:
 
@@ -256,7 +262,7 @@ It takes a CHIRRTL memory and returns a FIRRTL reference type. In lowering, it
 becomes a debug port on the generated FIRRTL memory. Use it for observation and
 debugging paths rather than normal read/write hardware behavior.
 
-## Transformations And Conversions
+## Transformations and conversions
 
 ### `firrtl-lower-chirrtl`
 
@@ -312,56 +318,37 @@ has been lowered:
 - `firrtl-lower-memory`: lowers FIRRTL memory operations to generated modules;
 - `firrtl-add-seqmem-ports`: adds extra ports to lowered memory modules when
   annotations request it;
-- `firrtl-mem-to-reg-of-vec`: implements combinational memories with registers
-  and vectors;
-- `firrtl-to-hw` / FIRRTLToHW conversion: eventually lowers FIRRTL structures
+- `lower-firrtl-to-hw` / FIRRTLToHW conversion: eventually lowers FIRRTL structures
   toward CIRCT HW and SV.
 
-The important ordering point is that CHIRRTL comes before these. It first turns
-behavioral memory and port inference into ordinary FIRRTL memory structure.
+These passes consume the explicit memory structure produced by CHIRRTL lowering.
 
-## What It Means In A Pipeline
+## A node that looks redundant
 
-Seeing `chirrtl` in IR means the compiler is still preserving behavioral memory
-intent.
+Remove `node ra = addr` from a scratch copy and use `cells[addr]`
+directly in the read declaration. Run the first two steps again.
+This version of the pass warns `memory port is never enabled`.
+The address bits are identical. Why did changing the expression
+change the enable?
 
-The IR is saying:
+For this sequential read-only port the implementation uses the
+**definition of the address** to infer where it should assert the
+enable. For a named node it can attach the enable at the node.
+For a wire or register it looks for non-invalid drivers. A module
+input is a block argument with no defining operation in the body.
+In this case the pass does not find the enable point.
 
-- this is a memory with a type and depth;
-- these operations declare possible ports;
-- these uses imply whether a port is read, write, or read-write;
-- the compiler still needs to create the exact FIRRTL memory port bundle.
+This is a specific inference rule, not a general hardware requirement
+that an input address pass through a buffer. It is also an example of
+why a seemingly harmless cleanup can be wrong **before** lowering.
+Compare the generated enable connections, not just the expression
+feeding `addr`. Once the enable has been made explicit, subsequent
+simplification need not reconstruct that source-level information.
 
-Once `firrtl-lower-chirrtl` runs, the IR becomes less behavioral and more
-structural. The memory has explicit FIRRTL ports, fields, masks, enables, and
-latencies.
+## Sources and tests
 
-## Common Mistakes
-
-Do not confuse `chirrtl.combmem` with a final hardware memory. It is a
-behavioral memory declaration waiting for lowering.
-
-Do not expect `chirrtl.memoryport.access` to be the actual read or write. The
-read or write is inferred from how the port data value is used elsewhere.
-
-Do not assume an inferred port will always become read-only. If the same port
-data is both read and written, lowering creates a read-write port.
-
-Do not leave CHIRRTL around late in the pipeline. Most later FIRRTL and HW
-passes expect standard FIRRTL memory operations, not CHIRRTL memory inference
-ops.
-
-## Source Map
-
-| Topic | Source path |
-| --- | --- |
-| Dialect definition | `circt/include/circt/Dialect/FIRRTL/CHIRRTLDialect.td` |
-| CHIRRTL types | `circt/include/circt/Dialect/FIRRTL/CHIRRTLTypes.td` |
-| CHIRRTL operations | `circt/include/circt/Dialect/FIRRTL/CHIRRTLOps.td` |
-| Dialect implementation | `circt/lib/Dialect/FIRRTL/CHIRRTLDialect.cpp` |
-| Type implementation | `circt/lib/Dialect/FIRRTL/CHIRRTLTypes.cpp` |
-| Lowering pass declaration | `circt/include/circt/Dialect/FIRRTL/Passes.td` |
-| CHIRRTL lowering implementation | `circt/lib/Dialect/FIRRTL/Transforms/LowerCHIRRTL.cpp` |
-| Related FIRRTL memory lowering | `circt/lib/Dialect/FIRRTL/Transforms/LowerMemory.cpp` |
-| FIRRTL to HW conversion | `circt/lib/Conversion/FIRRTLToHW/LowerToHW.cpp` |
-| Tests | `circt/test/Dialect/FIRRTL/lower-chirrtl.mlir` and `circt/test/Dialect/FIRRTL/lower-chirrtl-errors.mlir` |
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/FIRRTL/CHIRRTL.td)
+- [How sequential read enables are inferred](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/lib/Dialect/FIRRTL/Transforms/LowerCHIRRTL.cpp#L445)
+- [Why node and wire cleanup must respect enable inference](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/firtool/chirrtl.fir)
+- [Port direction and access lowering](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/FIRRTL/lower-chirrtl.mlir)
+- [Malformed memory accesses](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/FIRRTL/lower-chirrtl-errors.mlir)

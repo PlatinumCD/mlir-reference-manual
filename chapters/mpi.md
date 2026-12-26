@@ -1,114 +1,119 @@
 # `mpi` Dialect
 
-## Beginner Summary
+Two processes collect a sample each. Rank 0 has 1 and rank 1 has 2.
+Both processes need the ordered pair `[1, 2]`. What should the
+receive buffer hold on *each* process: one integer because it sent
+one, or two because everyone contributed?
 
-The `mpi` dialect models Message Passing Interface operations in MLIR.
+The **Message Passing Interface** (MPI) connects processes that
+cannot assume ordinary loads from each other's memory. The `mpi`
+dialect makes the communicator, buffer types, message matching and
+collective operation visible to the compiler. It still takes a
+distributed algorithm to decide who participates and how much
+storage is required.
 
-MPI is a standard library interface for distributed-memory parallel programs.
-Instead of one process sharing memory with all other workers, each process has
-its own address space and communicates by sending and receiving messages.
+## Trace a two-process collective
 
-The `mpi` dialect gives MLIR operations for:
-
-- Initializing and finalizing MPI.
-- Getting `MPI_COMM_WORLD`.
-- Querying process rank and world size.
-- Splitting communicators.
-- Blocking send and receive.
-- Nonblocking send and receive handles.
-- Waiting on requests.
-- Barriers.
-- Collective communication such as all-gather, all-reduce, and
-  reduce-scatter-block.
-- Checking MPI return values.
-
-Think of `mpi` as MLIR's distributed-process communication dialect. It sits
-between higher-level distributed IR, such as `shard`, and lower-level calls to
-an actual MPI implementation.
-
-## Why This Dialect Exists
-
-MPI is a C library API. Raw MPI calls expose ABI details:
-
-- How `MPI_Comm` is represented.
-- How predefined datatypes are represented.
-- How predefined reduction operations are represented.
-- How `MPI_COMM_WORLD` is accessed.
-- How Open MPI and MPICH differ.
-- How memref buffers become raw pointers and element counts.
-
-The `mpi` dialect hides those ABI details behind MLIR types and operations.
-
-For example, a pass can create:
+The complete [gather.mlir](../examples/gather.mlir) initializes MPI,
+checks that the world contains exactly two processes, gathers
+the pair, reduces the sum, checks the answers on each process and
+finalizes MPI. Here is the central fragment. The surrounding
+function supplies the world communicator, constants and rank.
 
 ```mlir
-mpi.allreduce(%send, %recv, MPI_SUM, %comm)
-  : memref<16xf32>, memref<16xf32>
+%value = arith.addi %r, %one : i32
+%send = memref.alloca() : memref<1xi32>
+%recv = memref.alloca() : memref<2xi32>
+memref.store %value, %send[%zero] : memref<1xi32>
+mpi.allgather(%send, %recv, %world)
+    : memref<1xi32>, memref<2xi32>
 ```
 
-without immediately deciding whether the final target uses MPICH-style integer
-handles or Open MPI global symbols.
+Each process has its own allocations. Rank 0 writes 1 in its
+send buffer and rank 1 writes 2. After the collective, each receive
+buffer holds both contributions in rank order. For this equal-count
+gather the number of elements received **from each rank** is one.
+The total capacity needed is two. With four ranks contributing
+three elements each, each receive buffer needs twelve elements.
+See the [MPI_Allgather interface](https://docs.open-mpi.org/en/main/man-openmpi/man3/MPI_Allgather.3.html)
+for the distinction between count per sender and total storage.
 
-This lets higher-level distributed transformations describe communication in a
-target-independent way, then lower to concrete MPI calls later.
+Why check the process count before the collective? The example
+uses fixed-size buffers. Every participant obtains the same world
+size, so they either all enter the gather or all take the rejection
+path. If only rank zero entered the collective, it could wait for
+participants that never arrive. A valid MLIR type does not prove
+global agreement on communication order.
 
-## When It Matters
+## Compile and run both ranks
 
-The `mpi` dialect matters when an MLIR pipeline represents communication
-between distributed processes.
+The example selects Open MPI with the module's `dlti` property.
+Use a Bash shell, an LLVM build with `mlir-opt`, `mlir-translate` and `llc`, and an Open MPI
+installation with matching `mpicc` and `mpiexec`. These commands
+produce a native executable in a local build directory.
 
-It commonly appears in flows like:
-
-```text
-shard distributed operations
-  -> convert-shard-to-mpi
-  -> mpi.comm_world, mpi.comm_rank, mpi.allreduce, mpi.send, mpi.recv, ...
-  -> convert-to-llvm
-  -> LLVM dialect calls to MPI_Init, MPI_Comm_rank, MPI_Allreduce, ...
-  -> native code linked with an MPI implementation
+```bash
+set -eo pipefail
+mkdir -p build/mpi
+mlir-opt examples/gather.mlir --convert-to-llvm --reconcile-unrealized-casts |
+  mlir-translate --mlir-to-llvmir -o build/mpi/gather.ll
+grep -q '@ompi_mpi_comm_world' build/mpi/gather.ll
+grep -q '@ompi_mpi_op_sum' build/mpi/gather.ll
+llc -filetype=obj -relocation-model=pic build/mpi/gather.ll -o build/mpi/gather.o
+mpicc build/mpi/gather.o -o build/mpi/gather
+mpiexec -n 2 build/mpi/gather
 ```
 
-It is especially relevant for:
+The program prints nothing on success. Each process checks
+that its pair is `[1, 2]` and its sum is 3, then returns status
+zero. A wrong pair or sum produces status one. With a single process,
+the example skips communication, finalizes MPI and returns status
+two. The launcher may report a nonzero process exit as a job error.
+These are intentional checks in the example, not standard MPI
+error codes.
 
-- Distributed tensor and array programs.
-- SPMD-style process grids.
-- Lowering `shard` communication to MPI.
-- Modeling point-to-point communication.
-- Modeling collective communication.
-- Preserving MPI concepts before choosing an ABI.
-- Generating code for MPICH-compatible or Open MPI-compatible environments.
+The two `grep` checks stop the script **before linking** if the
+generated LLVM IR lacks the expected Open MPI communicator or
+sum operator. Inspect `build/mpi/gather.ll`. This revision passes
+`ptr @ompi_mpi_comm_world` to `MPI_Comm_size` and
+`ptr @ompi_mpi_op_sum` to `MPI_Allreduce`.
 
-The dialect is still described by its own source as under active development.
-Treat it as useful compiler infrastructure, not as a fully complete MPI 4.0
-surface.
+Why check the IR if the linker can find `MPI_Comm_size`?
+MPICH and Open MPI can expose the **same function name** with
+different handle representations. An older spelling such as
+`module attributes {dlti.map = ...}` can parse but fail to set
+the property this lowering queries. The default integer handle
+is not an Open MPI communicator pointer. A program can link
+successfully and fail on its first communicator query. Compare
+the [DLTI example](dlti.md) and the
+[implementation selector](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/MPIToLLVM/MPIToLLVM.cpp#L420)
+when changing toolchains.
 
-## When To Use It
+## Choose the communication from the answer you need
 
-Use the `mpi` dialect when your IR needs explicit distributed communication.
+Compare the second collective in the same file:
 
-Use it for:
+```mlir
+%sum = memref.alloca() : memref<1xi32>
+mpi.allreduce(%send, %sum, MPI_SUM, %world)
+    : memref<1xi32>, memref<1xi32>
+```
 
-- Communicator handles.
-- Rank and size queries.
-- Blocking sends and receives.
-- Nonblocking sends and receives.
-- Collectives over memref buffers.
-- Communicator splits for subgroups.
-- Translating `shard` operations into concrete communication.
-- Lowering to MPI library calls through LLVM.
+Both ranks get the sum **3**. One integer per rank suffices for
+the result, but neither rank can recover the ordered pair from
+the sum alone. If each needs only
+one partition of a reduced array, a reduce-scatter can avoid
+replicating the whole result. If only one neighbor needs a boundary
+row, a point-to-point exchange may be sufficient.
 
-Do not use it for ordinary threading or shared-memory parallelism. Use `scf`,
-`omp`, `gpu`, `async`, or other parallel dialects when the execution model is
-not distributed MPI.
+For a distributed tensor computation, [`shard`](shard.md) can
+describe which logical axis is distributed before choosing an
+MPI operation. Use `mpi` when the implementation needs an explicit
+communicator, buffer layout and participation protocol.
 
-Do not use it as a high-level distributed tensor language. If the program still
-talks in terms of process grids, tensor sharding, halo exchange, or
-partitioned tensor values, start with `shard` and lower to `mpi` when the
-pipeline is ready to express concrete communication.
+## Core concepts
 
-## Core Concepts
-
-### Processes, Rank, And Size
+### Processes, Rank, and Size
 
 MPI programs run as multiple processes.
 
@@ -147,7 +152,7 @@ A communicator identifies a group of processes that can communicate.
 The color chooses the subgroup. The key chooses ordering within the new
 communicator.
 
-### Memrefs As MPI Buffers
+### Memrefs as MPI Buffers
 
 MPI sends and collectives operate on buffers.
 
@@ -187,13 +192,14 @@ The return value represents the integer status returned by the underlying MPI
 call. It can be checked with `mpi.retval_check` or mapped to an error class
 with `mpi.error_class`.
 
-In this checkout, the MPI-to-LLVM patterns for `mpi.init` and `mpi.finalize`
+In this revision, the MPI-to-LLVM patterns for `mpi.init` and `mpi.finalize`
 replace the op with an MPI call returning `i32`, so the best-tested lowering
 form captures their optional return value.
 
-### Blocking And Nonblocking Communication
+### Blocking and Nonblocking Communication
 
-Blocking point-to-point communication:
+Blocking point-to-point operations, shown as separate sender and
+receiver fragments:
 
 ```mlir
 mpi.send(%buf, %tag, %dest, %comm) : memref<16xf32>, i32, i32
@@ -211,7 +217,7 @@ mpi.wait(%req) : !mpi.request
 The request handle has type `!mpi.request`.
 
 The nonblocking operations are present in the dialect. The current MPI-to-LLVM
-pattern registration in this checkout does not include lowering patterns for
+pattern registration in this revision does not include lowering patterns for
 `mpi.isend`, `mpi.irecv`, or `mpi.wait`.
 
 ### Collectives
@@ -228,18 +234,31 @@ The dialect currently includes:
 These are useful targets for lowering higher-level distributed operations such
 as all-reduce or shard gather/scatter operations.
 
-### Implementation Choice Through DLTI
+### Implementation Choice through DLTI
 
 The MPI-to-LLVM lowering has implementation traits for MPICH-compatible MPI and
 Open MPI.
 
-The module can carry:
+Try compiling a function that expects its caller to have initialized
+MPI. Which part of the generated function signature depends on the
+MPI library?
 
 ```mlir
-module attributes {dlti.map = #dlti.map<"MPI:Implementation" = "OpenMPI">} {
-  ...
+module <{dlti = #dlti.map<"MPI:Implementation" = "OpenMPI">}> {
+  func.func @size() -> i32 {
+    %world = mpi.comm_world : !mpi.comm
+    %n = mpi.comm_size(%world) : i32
+    return %n : i32
+  }
 }
 ```
+
+Run `mlir-opt --convert-to-llvm` on the module. The declaration
+of `MPI_Comm_size` has two pointer arguments. Change only
+`"OpenMPI"` to `"MPICH"`. Now the first argument is `i32`; the
+second is still a pointer to storage for the answer. The operation
+returned a size in both inputs. What changed is how a library
+routine identifies the communicator.
 
 Recognized values include:
 
@@ -249,22 +268,30 @@ Recognized values include:
 If no implementation is specified, or an unknown value is used, the lowering
 defaults to MPICH behavior.
 
-There is also an `mpi.dlti` attribute convention used by canonicalization and
-Shard-to-MPI:
+The same `dlti` property can carry a rank and world size for
+canonicalization and Shard-to-MPI:
 
 ```mlir
-module attributes {
-  mpi.dlti = #dlti.map<"MPI:comm_world_rank" = 5,
-                       "MPI:comm_world_size" = 12>
-} {
-  ...
+module <{dlti = #dlti.map<"MPI:comm_world_rank" = 5,
+                         "MPI:comm_world_size" = 12>}> {
+  func.func @who() -> (i32, i32) {
+    %world = mpi.comm_world : !mpi.comm
+    %rank = mpi.comm_rank(%world) : i32
+    %size = mpi.comm_size(%world) : i32
+    return %rank, %size : i32, i32
+  }
 }
 ```
 
-When `mpi.comm_rank` or `mpi.comm_size` uses `mpi.comm_world`, canonicalization
-can fold those queries to constants if these DLTI values are present.
+With `mlir-opt --canonicalize`, `@who` returns constants 5 and 12.
+That answer is baked into **this** program. Launching another copy
+on rank 7 does not change the 5 back into a runtime query. A single
+binary meant for every rank should not assume it is always rank 5.
 
 ## Operations
+
+::: {.op-index dialect="mpi"}
+:::
 
 ### Lifecycle Operations
 
@@ -292,7 +319,7 @@ can fold those queries to constants if these DLTI values are present.
 : Splits a communicator into sub-communicators using `color` and `key` `i32`
   values. It returns a new `!mpi.comm` and may also return `!mpi.retval`.
 
-### Point-To-Point Operations
+### Point-to-Point Operations
 
 `mpi.send`
 : Blocking send of a memref buffer to a destination rank with a tag and
@@ -395,24 +422,32 @@ The MPI dialect has canonicalization patterns for:
 `mpi.comm_rank` and `mpi.comm_size` can fold to constants when:
 
 - The communicator comes from `mpi.comm_world`.
-- The module has `mpi.dlti` entries for `MPI:comm_world_rank` or
+- The module has entries in its `dlti` property for `MPI:comm_world_rank` or
   `MPI:comm_world_size`.
 
-Example:
+What if the same function asks for two sizes?
 
 ```mlir
-module attributes {
-  mpi.dlti = #dlti.map<"MPI:comm_world_size" = 12,
-                       "MPI:comm_world_rank" = 5>
-} {
-  ...
+module <{dlti = #dlti.map<"MPI:comm_world_size" = 12>}> {
+  func.func @which_size(%team: !mpi.comm) -> (i32, i32) {
+    %world = mpi.comm_world : !mpi.comm
+    %a = mpi.comm_size(%world) : i32
+    %b = mpi.comm_size(%team) : i32
+    return %a, %b : i32, i32
+  }
 }
 ```
+
+Run `mlir-opt --canonicalize`. The first result becomes the constant
+12. The second still comes from `mpi.comm_size`: the argument may
+be a team of just three processes. Even if one caller happens to
+pass the world communicator, the function must work for the other
+callers too.
 
 The send and receive canonicalizers can fold certain `memref.cast` operations
 away when a dynamic-shape memref cast has a static-shape source.
 
-### Shard To MPI
+### Shard to MPI
 
 The main producer-side conversion is:
 
@@ -440,7 +475,7 @@ It can introduce:
 - `linalg.copy`
 - `scf` and `cf` control flow
 
-The pass uses `MPI:comm_world-rank` from `mpi.dlti` when available. That lets
+The pass uses `MPI:comm_world_rank` from the `dlti` property when available. That lets
 the conversion materialize process coordinates as constants in cases where the
 rank is known statically.
 
@@ -448,17 +483,13 @@ For some tensor and non-leading-axis cases, the pass creates intermediate
 buffers or transposes/copies data so the MPI collective sees a contiguous
 memref layout.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
-### MPI To LLVM Through `convert-to-llvm`
+### MPI to LLVM through `convert-to-llvm`
 
-There is no standalone `convert-mpi-to-llvm` pass name in this checkout.
+There is no standalone `convert-mpi-to-llvm` pass name in this revision.
 
-Instead, MPI registers a conversion interface used by:
-
-```text
-convert-to-llvm
-```
+Instead, MPI registers a conversion interface used by `convert-to-llvm`.
 
 The registered MPI-to-LLVM patterns lower these operations:
 
@@ -499,7 +530,7 @@ Open MPI-style lowering uses external global symbols such as:
 - `ompi_mpi_comm_world`
 - `ompi_mpi_float`
 - `ompi_mpi_double`
-- `ompi_mpi_sum`
+- `ompi_mpi_op_sum`
 
 The selected implementation changes the LLVM types and calls that are emitted.
 
@@ -508,7 +539,7 @@ The selected implementation changes the LLVM types and calls that are emitted.
 The dialect contains more operations than the current MPI-to-LLVM pattern set
 lowers.
 
-In this checkout, registered MPI-to-LLVM patterns do not include:
+In this revision, registered MPI-to-LLVM patterns do not include:
 
 - `mpi.isend`
 - `mpi.irecv`
@@ -525,81 +556,87 @@ values, but the local conversion pattern replaces them with LLVM calls that
 return `i32`. Capturing their `!mpi.retval` form is the safer path for current
 LLVM lowering.
 
-## Example IR
+## More examples
 
-### Rank And Point-To-Point Exchange
+### One-way point-to-point exchange
+
+Call this helper on both processes **after** MPI initialization
+and before finalization in a two-rank world. Rank 0 supplies an
+initialized buffer. Rank 1 supplies receive space.
 
 ```mlir
-func.func @rank_and_exchange(%buf: memref<16xf32>) {
-  %err = mpi.init : !mpi.retval
+func.func @send_to_one(%buf: memref<16xf32>) {
   %comm = mpi.comm_world : !mpi.comm
   %rank = mpi.comm_rank(%comm) : i32
-  %size = mpi.comm_size(%comm) : i32
-  mpi.send(%buf, %rank, %rank, %comm) : memref<16xf32>, i32, i32
-  mpi.recv(%buf, %rank, %rank, %comm) : memref<16xf32>, i32, i32
-  mpi.finalize
+  %zero = arith.constant 0 : i32
+  %one = arith.constant 1 : i32
+  %tag = arith.constant 17 : i32
+  %sending = arith.cmpi eq, %rank, %zero : i32
+  scf.if %sending {
+    mpi.send(%buf, %tag, %one, %comm) : memref<16xf32>, i32, i32
+  } else {
+    mpi.recv(%buf, %tag, %zero, %comm) : memref<16xf32>, i32, i32
+  }
   return
 }
 ```
 
-This is a minimal shape of an MPI program in the dialect:
+Both peers agree on tag 17, the communicator and the element type.
+The peer operand is 1 at the sender and 0 at the receiver. The
+tag precedes the peer in the MLIR operation.
 
-```text
-initialize
-get world communicator
-query rank and size
-communicate through memref buffers
-finalize
-```
+### Compare collective buffer sizes
 
-The example sends to and receives from the same rank only to keep the IR small.
-Real programs usually compute destination and source ranks from the algorithm.
-
-### Collectives
+This helper assumes two ranks. Each contributes sixteen elements.
+Each rank receives 32 gathered elements, 16 reduced elements or
+8 reduced elements in its partition, respectively. The buffers
+are separate. This example illustrates the dialect; check target
+support and the reduction ABI before trying to link it.
 
 ```mlir
-func.func @collectives(%send: memref<16xf32>, %recv: memref<16xf32>) {
+func.func @collectives(%send: memref<16xf32>, %all: memref<32xf32>,
+                       %sum: memref<16xf32>, %piece: memref<8xf32>) {
   %comm = mpi.comm_world : !mpi.comm
-  mpi.allgather(%send, %recv, %comm) : memref<16xf32>, memref<16xf32>
-  mpi.allreduce(%send, %recv, MPI_SUM, %comm)
+  mpi.allgather(%send, %all, %comm) : memref<16xf32>, memref<32xf32>
+  mpi.allreduce(%send, %sum, MPI_SUM, %comm)
     : memref<16xf32>, memref<16xf32>
-  mpi.reduce_scatter_block(%send, %recv, MPI_MAX, %comm)
-    : memref<16xf32>, memref<16xf32>
-  mpi.barrier(%comm)
+  mpi.reduce_scatter_block(%send, %piece, MPI_MAX, %comm)
+    : memref<16xf32>, memref<8xf32>
   return
 }
 ```
 
-Collectives use a communicator and memref buffers. Reduction collectives also
-carry the MPI reduction operation.
+### Nonblocking requests
 
-### Nonblocking Requests
+Each of two ranks passes the other rank's number as `%peer`.
+The receive and send buffers must not overlap.
 
 ```mlir
-func.func @nonblocking(%buf: memref<16xf32>) {
+func.func @exchange(%out: memref<16xf32>, %in: memref<16xf32>, %peer: i32) {
   %comm = mpi.comm_world : !mpi.comm
-  %rank = mpi.comm_rank(%comm) : i32
-  %send_req = mpi.isend(%buf, %rank, %rank, %comm)
+  %tag = arith.constant 17 : i32
+  %read = mpi.irecv(%in, %tag, %peer, %comm)
     : memref<16xf32>, i32, i32 -> !mpi.request
-  %recv_req = mpi.irecv(%buf, %rank, %rank, %comm)
+  %write = mpi.isend(%out, %tag, %peer, %comm)
     : memref<16xf32>, i32, i32 -> !mpi.request
-  mpi.wait(%send_req) : !mpi.request
-  mpi.wait(%recv_req) : !mpi.request
+  mpi.wait(%read) : !mpi.request
+  mpi.wait(%write) : !mpi.request
   return
 }
 ```
 
-The nonblocking operations model request-based MPI communication. They are
-useful at the dialect level, even though current MPI-to-LLVM lowering does not
-yet include them.
+Both requests are posted before either wait. Do not modify the
+[send buffer](https://docs.open-mpi.org/en/main/man-openmpi/man3/MPI_Isend.3.html)
+before send completion or access the
+[receive buffer](https://docs.open-mpi.org/en/main/man-openmpi/man3/MPI_Irecv.3.html)
+before receive completion. The operations parse in this dialect but
+still need backend support beyond the conversion described above.
 
-### Known Rank And Size
+### Known Rank and Size
 
 ```mlir
-module attributes {
-  mpi.dlti = #dlti.map<"MPI:comm_world_size" = 12,
-                       "MPI:comm_world_rank" = 5>
-} {
+module <{dlti = #dlti.map<"MPI:comm_world_size" = 12,
+                       "MPI:comm_world_rank" = 5>}> {
   func.func @known_world() -> (i32, i32) {
     %comm = mpi.comm_world : !mpi.comm
     %size = mpi.comm_size(%comm) : i32
@@ -612,34 +649,20 @@ module attributes {
 After canonicalization, `%size` can become `arith.constant 12 : i32` and
 `%rank` can become `arith.constant 5 : i32`.
 
-## Mental Model
+## Review the protocol, not just a single rank
 
-The `mpi` dialect is a bridge.
+For every send, write down the intended receiver, communicator and
+tag. For every collective, place the operations from each rank in
+order and check that they match. For every request, identify the
+completion event and which buffer must remain valid until then.
 
-At the top, distributed abstractions may talk about process grids, shards, and
-tensor partitions.
+A small blocking send may appear to work because a particular
+runtime buffers it. A larger message can expose a deadlock in the
+same program. The one-way example above arranges a corresponding
+receive on the other process. It never requires a process to
+complete a blocking send to itself before posting a receive.
 
-At the bottom, executable code must call an MPI library with pointers, counts,
-datatypes, communicators, and ABI-specific predefined values.
-
-The `mpi` dialect sits in the middle:
-
-```text
-distributed intent
-  -> mpi operations over memrefs and communicator types
-  -> LLVM calls using MPICH or Open MPI ABI details
-```
-
-For beginners, the most useful way to read an MPI op is:
-
-```text
-this is an MPI library call, but still in MLIR form
-```
-
-`!mpi.comm`, `!mpi.request`, and `!mpi.retval` keep MPI concepts explicit
-without forcing every pass to understand C ABI details.
-
-## Gotchas
+## Common mistakes
 
 - The dialect is under active development and does not cover all of MPI 4.0.
 - `mpi.init` currently models `MPI_Init(NULL, NULL)` only; passing `argc` and
@@ -662,24 +685,24 @@ without forcing every pass to understand C ABI details.
 - `convert-shard-to-mpi` may allocate and copy buffers to satisfy MPI layout
   requirements.
 
-## Source Map
+## Source references
 
 Primary definitions:
 
-- `mlir/include/mlir/Dialect/MPI/IR/MPI.td`
-- `mlir/include/mlir/Dialect/MPI/IR/MPIOps.td`
-- `mlir/include/mlir/Dialect/MPI/IR/MPITypes.td`
-- `mlir/include/mlir/Dialect/MPI/IR/Utils.h`
-- `mlir/lib/Dialect/MPI/IR/MPI.cpp`
-- `mlir/lib/Dialect/MPI/IR/MPIOps.cpp`
-- `mlir/include/mlir/Conversion/ShardToMPI/ShardToMPI.h`
-- `mlir/lib/Conversion/ShardToMPI/ShardToMPI.cpp`
-- `mlir/include/mlir/Conversion/MPIToLLVM/MPIToLLVM.h`
-- `mlir/lib/Conversion/MPIToLLVM/MPIToLLVM.cpp`
-- `mlir/include/mlir/Conversion/Passes.td`
-- `mlir/test/Dialect/MPI/`
-- `mlir/test/Conversion/MPIToLLVM/`
-- `mlir/test/Conversion/ShardToMPI/`
+- [`mlir/include/mlir/Dialect/MPI/IR/MPI.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/MPI/IR/MPI.td)
+- [`mlir/include/mlir/Dialect/MPI/IR/MPIOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/MPI/IR/MPIOps.td)
+- [`mlir/include/mlir/Dialect/MPI/IR/MPITypes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/MPI/IR/MPITypes.td)
+- [`mlir/include/mlir/Dialect/MPI/IR/Utils.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/MPI/IR/Utils.h)
+- [`mlir/lib/Dialect/MPI/IR/MPI.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/MPI/IR/MPI.cpp)
+- [`mlir/lib/Dialect/MPI/IR/MPIOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/MPI/IR/MPIOps.cpp)
+- [`mlir/include/mlir/Conversion/ShardToMPI/ShardToMPI.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/ShardToMPI/ShardToMPI.h)
+- [`mlir/lib/Conversion/ShardToMPI/ShardToMPI.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ShardToMPI/ShardToMPI.cpp)
+- [`mlir/include/mlir/Conversion/MPIToLLVM/MPIToLLVM.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/MPIToLLVM/MPIToLLVM.h)
+- [`mlir/lib/Conversion/MPIToLLVM/MPIToLLVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/MPIToLLVM/MPIToLLVM.cpp)
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td)
+- [`mlir/test/Dialect/MPI/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/MPI)
+- [`mlir/test/Conversion/MPIToLLVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/MPIToLLVM)
+- [`mlir/test/Conversion/ShardToMPI/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/ShardToMPI)
 
 All MPI dialect operations covered in this chapter:
 

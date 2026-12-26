@@ -1,136 +1,187 @@
 # Attribute
 
-Attributes are immutable, compiler-time data attached to operations, types, or
-other attributes. They carry facts that shape IR meaning without becoming SSA
-dataflow. An attribute may encode a constant payload, a symbol name, a
-comparison predicate, a layout, an affine map, a target property, or a dialect
-specific configuration object.
+A frontend emits a bounds check for an array. Both the index and the
+length arrive as 32-bit integers. A reviewer changes three letters,
+`ult` to `slt`. The program still parses, the types match and the number
+of instructions stays the same. A negative index can now pass the test.
 
 ```mlir
-%c = arith.constant dense<[1.0, 2.0]> : tensor<2xf32>
-%p = arith.cmpi sgt, %x, %y : i32
+func.func @in_range(%x: i32, %limit: i32) -> i1 {
+  %ok = arith.cmpi ult, %x, %limit : i32
+  return %ok : i1
+}
 ```
 
-The dense array is an attribute belonging to `arith.constant`; `sgt` is an
-attribute selecting the meaning of `arith.cmpi`. Neither is an operand defined
-by an earlier operation. That is the first distinction to make when reading
-MLIR: operands are runtime or symbolic SSA inputs; attributes are fixed IR
-metadata known when the operation is constructed.
+Assume `%limit` is a length in the range 0 through 2,147,483,647.
+The arguments can vary on each call. The comparison predicate `ult` is
+fixed for this particular operation. It is an **attribute**, a piece of
+structured data available to the compiler as it reads the operation.
+The difference between a predicate and an operand is important enough
+to work through before looking at storage or syntax.
 
-## Why Attributes Are Not Values
+## An experiment with a one-word edit
 
-An SSA value has a type, definition, uses, scope, and usually a runtime
-interpretation. An attribute is self-contained immutable data. It has no uses,
-cannot be replaced by a branch argument, and does not participate in dominance.
-If a threshold is selected by a user at runtime, it must be a value. If a
-comparison operation is permanently configured to use signed-greater-than, a
-predicate attribute is the correct representation.
+For a length of eight, both versions reject eight and accept seven.
+They disagree on the bit pattern `0xffffffff`.
+
+| Bits interpreted as signed | Same bits interpreted as unsigned | `slt` against 8 | `ult` against 8 |
+|---|---|---|---|
+| -1 | 4,294,967,295 | true | false |
+| 0 | 0 | true | true |
+| 7 | 7 | true | true |
+| 8 | 8 | false | false |
+
+Under our stated length assumption, the unsigned comparison rejects
+negative signed indices and indices at or beyond the length in one test.
+With `slt` a separate nonnegative test is needed. If a caller can supply
+a negative length, revisit the assumption first. One predicate cannot
+validate an arbitrary input contract.
+
+A transformation that clones a comparison and substitutes its operands
+must preserve or deliberately recompute that predicate. Even swapping
+the operands requires care. The equivalent of `x ult limit` is
+`limit ugt x`. Keeping `ult` after the swap would reverse the relation.
+
+## Where the predicate lives
+
+Use `mlir-opt bounds.mlir --mlir-print-op-generic` with the original
+function. In the build used here the middle line, with names restored,
+looks like this.
 
 ```mlir
-// The value %limit may differ on every execution.
-%predicate = arith.cmpi sgt, %x, %limit : i32
-
-// The comparison interpretation is part of the operation definition.
-%other = arith.cmpi sgt, %x, %y : i32
+%ok = "arith.cmpi"(%x, %limit) <{predicate = 6 : i64}> : (i32, i32) -> i1
 ```
 
-The same printed token can be misleadingly familiar: a constant operation
-*produces* a value, but its payload is stored as an attribute. This makes
-constant data available to folding and serialization without requiring a
-separate computation to construct it.
+The operand list has two entries. The property block contains the
+predicate. The trailing function-like type describes what comes in and
+what goes out. The `i64` beside the encoded predicate describes the
+representation of an enumeration. It does not widen either input.
 
-## Common Attribute Families
+In C++, a typed operation exposes both the attribute and its interpreted
+value. Given an `mlir::arith::CmpIOp cmp`, a pass can write the following.
 
-Builtin attributes include integer, floating-point, boolean, string, type,
-array, dictionary, symbol-reference, affine-map, and dense-elements forms.
-Dialect attributes add concepts that do not fit those generic containers. A
-few important patterns are:
+```cpp
+auto attr = cmp.getPredicateAttr();
+auto predicate = cmp.getPredicate();
+bool isUpperBound = predicate == mlir::arith::CmpIPredicate::ult;
+```
 
-- `IntegerAttr` pairs an arbitrary-precision integer with its type.
-- `StringAttr` stores an identifier or textual payload.
-- `TypeAttr` lets an operation or attribute carry a type as metadata.
-- `ArrayAttr` and `DictionaryAttr` aggregate attributes structurally.
-- `DenseElementsAttr` compactly represents dense constant tensors/vectors.
-- `FlatSymbolRefAttr` and `SymbolRefAttr` name a symbol rather than directly
-  pointing to an in-memory operation.
+Use the enumeration to dispatch on a predicate. A hard-coded comparison
+with the number 6 would couple the pass to an encoding and obscure its
+intent. Even this example's boolean says only that the relation has the
+right orientation. You still have to prove which operand denotes an index
+and which denotes a length.
 
-Attributes are structurally uniqued in an MLIR context, like types. They are
-cheap handles to immutable storage and can safely be shared. Their immutability
-is what lets analyses retain and compare them without defensive copying.
+## Attributes, properties and dictionaries
 
-## Attribute Dictionaries And Inherent Data
+Three related terms describe different aspects of the representation.
 
-Most operations have a dictionary of named attributes. In generic syntax it is
-visible after the operands; custom syntax may present selected entries as
-keywords or omit derived information.
+An **attribute** such as `IntegerAttr`, `StringAttr` or `TypeAttr` is a
+handle to data owned by an MLIR context. Ordinary builtin attributes are
+immutable and uniqued. A pass that wants a different number obtains
+another attribute and updates the operation's field. Other operations
+sharing the old number keep it.
+
+An **inherent** field belongs to the operation's definition. A comparison
+needs its predicate, and a constant needs its payload. Operations using
+**properties** store inherent attributes and potentially other fields
+in per-operation storage. Generic assembly can serialize this storage as
+an attribute inside `<...>`. The in-memory structure can be more specific
+than a dictionary. A property may hold an attribute, so the terms are
+compatible.
+
+A **discardable attribute** has its meaning defined outside the operation
+it annotates. In generic syntax a dialect-qualified annotation can appear
+in a separate `{...}` dictionary. For example, a profiling tool might
+attach a source identifier to a comparison. Losing that identifier can
+break the profile even if the comparison still computes the same bit.
+Consult the owning dialect's rules when cloning or replacing operations.
+The [language reference](https://mlir.llvm.org/docs/LangRef/#attributes)
+explains how the two kinds of attributes appear with and without properties.
+
+### See a property beside an annotation
+
+In a scratch copy of the [picture program](../../examples/picture/clip.mlir),
+add an annotation to the second clip in `@two_outputs`:
 
 ```mlir
-"func.func"() <{function_type = (i32) -> i32, sym_name = "increment"}> ({
-^bb0(%arg0: i32):
-  func.return %arg0 : i32
-}) : () -> ()
+%preview = picture.clip %full to 100 {picture.label = "preview"} : i32
 ```
 
-An operation definition can distinguish between inherent attributes that are
-part of its essential representation and discardable attributes that tools may
-attach without changing the operation’s primary semantics. Newer MLIR also has
-properties for structured inherent data. In beginner terms, both attributes and
-properties are static configuration, but they differ in storage and generated
-C++ API. Follow the operation definition when deciding where new data belongs;
-placing semantically essential data in an arbitrary discardable dictionary
-attribute makes verification and transformations less reliable.
-
-## Dense Constants And The Difference Between Data And IR
-
-`DenseElementsAttr` is especially important for tensor code. It stores a
-compile-time collection of element values with a shaped type, often in a compact
-binary representation. It is a payload, not a sequence of thousands of scalar
-operations.
+Use [`picture-opt`](dialect.md#build-the-picture-dialect) with
+`--mlir-print-op-generic`. With names restored, the line reads:
 
 ```mlir
-%weights = arith.constant dense<[[1.0, 0.0], [0.0, 1.0]]> : tensor<2x2xf32>
+%preview = "picture.clip"(%full) <{limit = 100 : i32}>
+    {picture.label = "preview"} : (i32) -> i32
 ```
 
-This lets a compiler inspect, fold, serialize, or place model weights without
-exploding the IR. But large constants still have cost: they increase serialized
-IR size and may need special handling by code generation or external-resource
-mechanisms. A transformation that duplicates a constant should consider whether
-it duplicates an enormous payload or merely another handle to a uniqued
-attribute.
+The first dictionary encodes the properties of this operation.
+The second contains a discardable attribute. Try an input of 200.
+Changing `limit` from 100 to 120 changes the answer. Changing
+the label to `"thumbnail"` does not. An analysis or visualization
+tool might still care about the label. A rewrite that creates
+a replacement operation needs a policy for such metadata: the
+new operation will not automatically inherit every annotation
+on the one it replaces.
 
-## Attributes In Dialect And Type Design
+## When a constant is both data and a value
 
-Attributes are not limited to operations. Dialect types often carry attributes
-for layouts, encodings, address spaces, or domain-specific constraints. An
-attribute can itself contain types and nested attributes, allowing a precise
-declarative description of static structure. For example, affine maps use
-attributes because the map is compile-time indexing logic, while the dimensions
-fed into an affine apply are values because they vary at runtime.
+Suppose every call uses the same length. Move eight into the function.
 
-When designing a dialect, use an attribute for information that is immutable
-for one operation instance, affects verification or lowering, and does not need
-SSA dataflow. Do not put a mutable runtime state into an attribute just because
-it is convenient to print. Doing so prevents normal dependence analysis and
-usually makes the IR unsound.
+```mlir
+func.func @in_eight(%x: i32) -> i1 {
+  %limit = arith.constant 8 : i32
+  %ok = arith.cmpi ult, %x, %limit : i32
+  return %ok : i1
+}
+```
 
-## Verification And Rewrites
+The payload `8 : i32` is an integer attribute of `arith.constant`.
+`%limit` is its SSA result. The constant has no input values. It gives
+the comparison an ordinary operand, which lets the same comparison
+operation accept a dynamic length in the first program and a fixed length
+in the second. A folder may recover the payload by inspecting the
+definition. If both inputs become known, it can evaluate the comparison
+at compile time.
 
-An operation verifier should check that required attributes exist, have the
-right class, and agree with operands, results, regions, and one another. For
-example, a dimension attribute must be in range; an axis list may need to be
-sorted and unique; a symbol reference must use an allowed form. Parsing only
-proves that text can be decoded, not that all cross-field semantic conditions
-hold.
+Now imagine that the caller must choose between signed and unsigned
+comparison on every call. A fixed predicate cannot directly encode a
+runtime decision. One implementation computes the two candidate predicates
+and uses an `i1` argument to select the answer. Another places the
+comparisons in separate regions. Choosing between these depends on how
+expensive or safe each candidate is to compute.
 
-Rewrites should preserve attributes deliberately. Rebuilding an operation from
-only operands and result types can silently discard location-sensitive flags,
-fast-math information, layouts, or dialect configuration. Generated builders
-and `OperationState` APIs make this explicit; use an attribute filter only when
-you can name the attributes that are intentionally removed or recomputed.
+## Arrays, dense data and references
 
-## Related Concepts
+The shape of an attribute often tells you how to traverse it.
 
-[Operation](operation.md) shows where attributes live. [Type](type.md)
-explains types as value contracts. [Symbol](symbol.md) covers symbolic
-attributes, and [Verification](verification.md) explains the invariants that
-attribute values must satisfy.
+```mlir
+func.func @kernel() -> tensor<2x3xi32> {
+  %weights = arith.constant dense<[[1, 0, -1], [2, 0, -2]]> : tensor<2x3xi32>
+  return %weights : tensor<2x3xi32>
+}
+```
+
+`DenseElementsAttr` records a shaped collection with element type and
+shape. Reading position [1, 2] gives -2. A splat such as `dense<0>` of
+this same type represents six zeros compactly. A pass that expands a
+splat into a list proportional to a model's weight count can turn a
+cheap check into a large allocation. Test for the splat form first if
+all you need is its repeated value.
+
+An `ArrayAttr` holds individual attributes and can describe a heterogeneous
+list. A `DictionaryAttr` associates names with attributes. A `TypeAttr`
+carries a type as data, for example the signature of a function.
+A `SymbolRefAttr` records a path to a named operation. It has no SSA
+use list of its own, yet a renaming pass must still find and update
+those references. [Symbol Table](symbol-table.md) covers that separate
+lookup mechanism.
+
+When choosing a representation, ask when the fact becomes known and
+who needs to change it. A runtime length flows through a value. A fixed
+comparison policy belongs to the operation. A reusable type constraint
+belongs in the type system or an operation's verification rules.
+The [builtin attribute definitions](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/IR/BuiltinAttributes.td)
+and [Arith comparison definitions](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Arith/IR/ArithOps.td#L1938)
+show both the storage choices and the generated accessors behind these examples.

@@ -1,99 +1,83 @@
 # IREE `vmvx` Dialect
 
-## Beginner Summary
+The [channel-bias example](external-ecosystem.md) adds three channel
+offsets to **both** rows of a matrix. At the tensor level this is a
+broadcast followed by an addition. A runtime routine that receives only
+pointers cannot see a broadcast. How can you tell it to add the same three
+numbers twice, without first allocating a second row of offsets?
 
-The IREE `vmvx` dialect represents VM-based vector and linear-algebra
-extensions for IREE's portable reference target.
+A row stride of zero does it. In IREE's `vmvx` dialect, the compiler can
+describe a small operation in the terms that a runtime routine understands:
+which buffers to use, where to start, how to walk each one and when to
+stop. For some workloads a VM call performs the whole computation over a
+tile. For others the compiler generates loops of ordinary [VM](iree-vm.md)
+instructions. **VMVX as an executable target does not require every
+arithmetic operation to turn into a VMVX call.**
 
-VMVX stands for Virtual Machine-based Vector eXtensions. It is designed as a
-small virtual ISA extension to the IREE VM. Instead of lowering everything to
-scalar bytecode loops, IREE can lower selected operations to VMVX calls that are
-implemented by a runtime module.
+## Encode a broadcast with three buffer descriptions
 
-For a beginner, the key idea is:
+Here is [strided-bias.mlir](../examples/ecosystem/strided-bias.mlir).
+It deliberately starts late in lowering so that we can inspect a single
+conversion. Assume `%x` and `%y` each have room for six `f32` values and
+`%b` for three. Use separate buffers for the experiment.
 
-```text
-tensor / linalg / vector / HAL executable code
-  -> VMVX-compatible buffer code
-  -> vmvx dialect operations
-  -> VM imports such as vmvx.add.2d.f32 or vmvx.copy.2d.x32
-  -> runtime VMVX module functions
+```mlir
+func.func @channel_add(%x: !util.buffer, %b: !util.buffer, %y: !util.buffer) {
+  %zero = arith.constant 0 : index
+  %one = arith.constant 1 : index
+  %two = arith.constant 2 : index
+  %three = arith.constant 3 : index
+  vmvx.binary op("add" : f32)
+      lhs(%x offset %zero strides[%three, %one] : !util.buffer)
+      rhs(%b offset %zero strides[%zero, %one] : !util.buffer)
+      out(%y offset %zero strides[%three, %one] : !util.buffer)
+      sizes(%two, %three)
+  return
+}
 ```
 
-VMVX is not a frontend ML dialect. It is a target-side dialect used when IREE is
-building executable code for the portable `vmvx` backend.
+For output position `(i, j)` the element index in each buffer is
+`offset + i * row_stride + j * column_stride`. The runtime accounts for
+the element width when mapping the buffer. Do not replace the 3 in this
+example with 12 just because three floats occupy twelve bytes.
 
-## Why This Dialect Exists
+| Position | Input index | Bias index | Output index |
+|---|---:|---:|---:|
+| (0, 0) | 0 | 0 | 0 |
+| (0, 2) | 2 | 2 | 2 |
+| (1, 0) | 3 | 0 | 3 |
+| (1, 2) | 5 | 2 | 5 |
 
-IREE has a VM bytecode runtime. Plain scalar VM bytecode is portable, but
-running all tensor code as scalar loops would be too expensive. VMVX provides a
-small set of runtime-backed operations for common strided buffer work.
+With inputs `[1, 2, 3, 4, 5, 6]` and `[10, 20, 30]` the last position
+gets `6 + 30 = 36`. A mistaken bias row stride of 3 would first go out
+of range at `(1, 0)`. A mistaken **output** row stride of zero would
+reuse the first three destinations, not broadcast a value. Read and write
+strides deserve separate tests.
 
-The dialect exists to bridge compiler IR and runtime module exports.
+## Look at the call, not just the imports
 
-It lets IREE represent:
-
-- strided unary elementwise operations;
-- strided binary elementwise operations;
-- strided buffer copies;
-- simple 2D fills;
-- late-bound buffer descriptors;
-- raw interface binding buffers for VMVX calling conventions.
-
-This keeps the VM target portable while avoiding a fully scalar expansion for
-every operation.
-
-## When It Matters
-
-You will see `vmvx` late in the IREE compilation flow, after high-level tensor
-and Linalg operations have been selected for a VMVX executable target.
-
-A simplified flow looks like this:
-
-```text
-stablehlo / linalg / tensor / vector
-  -> IREE flow / stream / HAL executable
-  -> VMVX codegen configuration and lowering
-  -> bufferization and loop/vector cleanup
-  -> iree-vmvx-materialize-constants
-  -> iree-vmvx-conversion
-  -> vmvx operations
-  -> VM import calls
-  -> VMVX runtime module
+```bash
+iree-opt examples/ecosystem/strided-bias.mlir \
+  --iree-vm-target-index-bits=64 --iree-vm-conversion --canonicalize \
+  | grep 'vm.call'
 ```
 
-VMVX is useful for testing, portability, embedded deployments, and reference
-execution paths. It is often easier to bring up than target-specific native code
-generation because the runtime module implements the core operations.
+The call is `vm.call @vmvx.add.2d.f32`. Its 14 arguments are three
+groups of four (buffer, offset, row stride, column stride) plus two
+sizes. The index operands are now `i64`, the buffers are `!vm.buffer`
+and there is no returned tensor. The routine writes the third buffer.
+The dump also declares imports for other operations. A declaration tells
+you what could be called; look for the call inside the function to learn
+what this path uses.
 
-## When To Use It
-
-Use `vmvx` when working on IREE's VMVX target backend or debugging a VMVX
-compiled module.
-
-Use it for:
-
-- portable execution through IREE's VM runtime;
-- reference-style backend testing;
-- lowering strided 2D elementwise and copy operations;
-- connecting HAL executable bindings to VM runtime buffers;
-- replacing selected Linalg or vector code with VMVX microkernel calls;
-- investigating how a VMVX `.vmfb` module calls runtime exports.
-
-Do not use VMVX as a source dialect. A frontend should emit StableHLO, TOSA,
-Linalg, or another high-level input representation.
-
-Do not use VMVX as a general CPU optimization dialect. It is tied to IREE's VM
-runtime import model and portable microkernel module.
-
-## Core Concepts
+## Core concepts
 
 ### VM Runtime Imports
 
-VMVX operations lower to calls into a VM module named `vmvx`.
+The elementwise, copy and fill operations lower to calls into a VM module named `vmvx`. Descriptor queries are resolved during compilation.
 
 The compiler embeds declarations from `vmvx.imports.mlir`. The runtime side has
-matching exports in `runtime/src/iree/modules/vmvx/exports.inl` and
+matching exports in [`runtime/src/iree/modules/vmvx/exports.inl`](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/runtime/src/iree/modules/vmvx/exports.inl) and
 implementations in the VMVX runtime module.
 
 Examples of runtime export names include:
@@ -111,7 +95,7 @@ compiler-level form that can be converted into the right VM import call.
 
 ### Buffer-Oriented ABI
 
-VMVX ops do not traffic in shaped tensor values. They operate on buffers,
+The runtime-facing operations work on buffers,
 offsets, strides, sizes, scalar values, and element type attributes.
 
 For example, `vmvx.binary` carries:
@@ -143,7 +127,7 @@ bindings, constants, and workgroup values need to become VMVX-compatible values.
 `vmvx.get_raw_interface_binding_buffer` exists for cases where lowering needs
 the raw backing buffer for a binding rather than a memref subspan.
 
-## Types And Attributes
+## Types and attributes
 
 The VMVX dialect mostly uses aliases and constraints rather than many custom
 types.
@@ -156,9 +140,12 @@ types.
 | element type attribute | Records the element type used by `vmvx.binary`, `vmvx.copy`, and `vmvx.unary`. |
 | device and host size aliases | Size-like aliases over `index` used by the VMVX ABI. |
 
-## Operation Inventory
+## Operation reference
 
-The VMVX dialect currently defines six operations.
+::: {.op-index dialect="vmvx"}
+:::
+
+The first two operations recover storage information. The other four request work on that storage.
 
 | Operation | Purpose |
 | --- | --- |
@@ -169,7 +156,7 @@ The VMVX dialect currently defines six operations.
 | `vmvx.fill2d` | Fill a 2D tile in an output buffer with a scalar. |
 | `vmvx.unary` | Run a strided unary elementwise runtime operation over one input buffer and one output buffer. |
 
-## Transformations And Conversions
+## Transformations and conversions
 
 VMVX support is split between dialect transforms, codegen passes, conversion
 patterns, and registered pipelines.
@@ -221,57 +208,38 @@ This is the point where `vmvx` IR becomes ordinary VM-level calls.
 | `iree-codegen-vmvx-lowering-pipeline` | Runs VMVX codegen lowering. |
 | `iree-codegen-vmvx-linking-pipeline` | Links VMVX HAL executables and assigns constants. |
 
-## How To Read VMVX IR
+## Check the other implementation
 
-Start by reading buffer triples: buffer, offset, and strides.
+Start from the original StableHLO program, not the hand-written
+buffer-level example. Ask for readable executable code before it is
+serialized, then compile the same input to a runnable module.
 
-Then read the size operands. VMVX operations are explicit about the region of
-memory they operate over. If the operation is `vmvx.binary` or `vmvx.unary`,
-also read the opcode and element type attribute. Those decide which runtime
-import the conversion will target.
-
-Example shape:
-
-```mlir
-vmvx.binary op(add : f32)
-  lhs(%lhs_buffer offset %lhs_offset strides [%lhs_s0, %lhs_s1] : !util.buffer)
-  rhs(%rhs_buffer offset %rhs_offset strides [%rhs_s0, %rhs_s1] : !util.buffer)
-  out(%out_buffer offset %out_offset strides [%out_s0, %out_s1] : !util.buffer)
-  sizes(%m, %n)
+```bash
+src=examples/ecosystem/channel-bias.mlir
+iree-compile "$src" --iree-hal-target-backends=vmvx \
+  --compile-to=executable-targets -o dispatch.mlir
+iree-compile "$src" --iree-hal-target-backends=vmvx -o bias.vmfb
+iree-run-module --module=bias.vmfb --device=local-task --function=bias \
+  --input='2x3xf32=1 2 3 4 5 6' --input='3xf32=10 20 30' \
+  --expected_output='2x3xf32=11 22 33 14 25 36'
 ```
 
-This says "call a strided 2D add implementation over these buffers." It does
-not describe a high-level tensor add anymore.
+In this build the dispatch contains two `vm.buffer.load.f32` operations,
+`vm.add.f32` and a store inside loops. The bias load uses just the column
+index. The matrix load and output store use the combined index. This is
+the same reuse of a row that the zero stride described above, expressed
+in address arithmetic instead of call arguments.
 
-## What It Implies
+If the result is wrong only on the second row, check the two address
+expressions before questioning the floating-point addition. If the
+module fails to load with a missing import, compare the exact imported
+name and signature with the runtime's exports. These are different
+failures at different layers.
 
-Using VMVX implies that IREE has already selected a portable VM target path.
+## Sources and tests
 
-It also implies that:
-
-- tensors have been lowered toward buffers;
-- memory access is ABI-like and explicit;
-- operation names must correspond to runtime imports;
-- adding a new VMVX operation requires compiler, import, export, and runtime
-  changes;
-- the result is portable but not the same as native CPU or GPU codegen.
-
-VMVX is therefore best understood as IREE's portable runtime-backed execution
-layer for selected vector and linear algebra work.
-
-## Source Files Inspected
-
-This chapter was written from the local IREE source:
-
-- `IREE/iree/compiler/src/iree/compiler/Dialect/VMVX/IR/VMVXBase.td`
-- `IREE/iree/compiler/src/iree/compiler/Dialect/VMVX/IR/VMVXOps.td`
-- `IREE/iree/compiler/src/iree/compiler/Dialect/VMVX/README.md`
-- `IREE/iree/compiler/src/iree/compiler/Dialect/VMVX/vmvx.imports.mlir`
-- `IREE/iree/compiler/src/iree/compiler/Dialect/VMVX/Transforms/Passes.td`
-- `IREE/iree/compiler/src/iree/compiler/Dialect/VMVX/Transforms/Passes.cpp`
-- `IREE/iree/compiler/src/iree/compiler/Codegen/VMVX/Passes.td`
-- `IREE/iree/compiler/src/iree/compiler/Codegen/VMVX/Passes.cpp`
-- `IREE/iree/compiler/src/iree/compiler/Dialect/VMVX/Conversion/HALToVMVX/ConvertHALToVMVX.cpp`
-- `IREE/iree/compiler/src/iree/compiler/Dialect/VMVX/Conversion/StandardToVMVX/ConvertStandardToVMVX.cpp`
-- `IREE/iree/compiler/src/iree/compiler/Dialect/VMVX/Conversion/VMVXToVM/ConvertVMVXToVM.cpp`
-- `IREE/iree/runtime/src/iree/modules/vmvx/exports.inl`
+- [Dialect definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/VMVX/IR/VMVXOps.td)
+- [Binary operation to VM call](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/VMVX/Conversion/VMVXToVM/test/binary.mlir)
+- [Import declarations used by the compiler](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/VMVX/vmvx.imports.mlir)
+- [Runtime export list](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/runtime/src/iree/modules/vmvx/exports.inl)
+- [Element offsets and bounds for two-dimensional buffer views](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/runtime/src/iree/modules/vmvx/module.c#L132)

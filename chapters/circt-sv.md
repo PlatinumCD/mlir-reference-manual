@@ -1,65 +1,91 @@
 # CIRCT `sv` Dialect
 
-The `sv` dialect is CIRCT's SystemVerilog-oriented dialect. It represents
-SystemVerilog-specific constructs in an AST-like form that can be mixed with
-the `hw`, `comb`, `seq`, `ltl`, and `verif` dialects. Its main purpose is to
-give CIRCT a predictable way to produce readable SystemVerilog text.
+When a design reaches a SystemVerilog tool, the difference between
+`assign`, `=` and `<=` matters. So do the events that trigger a block,
+the distinction between a net and a variable, and the files in which
+type declarations appear. Using a generic "write" operation for all of
+this would throw away decisions the emitter must respect.
 
-For a beginner, the key distinction is this: `hw` and `comb` represent hardware
-structure and logic in a compiler-friendly way, while `sv` represents
-SystemVerilog surface constructs that matter for emission. The SV dialect is
-less about abstract hardware analysis and more about preserving constructs that
-should appear in the output: wires, regs, always blocks, initial blocks,
-preprocessor directives, macros, interfaces, assertions, generate blocks,
-verbatim text, DPI imports, and other SystemVerilog features.
+CIRCT's `sv` dialect represents those choices in MLIR. It is particularly
+useful **after** choosing an implementation and **before** printing
+source text. If you need to preserve the meaning of an input SystemVerilog
+program while analyzing its expressions and processes, start instead
+with [Moore](circt-moore.md). If your design only needs an adder or a
+register, start with [Comb](circt-comb.md) or [Seq](circt-seq.md).
+Introducing output syntax too early can make a simple hardware pattern
+harder to recognize.
 
-## Why This Dialect Exists
+## Trace one assignment into SystemVerilog
 
-SystemVerilog is both a hardware description language and a text format with
-many syntactic features. Some of those features are not natural to model in a
-small structural hardware IR. Examples include `ifdef` blocks, macro
-definitions, `always_ff`, procedural assignments, generate loops, interfaces,
-modports, `$display`-style system calls, and inline verbatim text.
+Lower the register in [byte-stage.mlir](../examples/circt/byte-stage.mlir):
 
-The `sv` dialect exists so CIRCT can represent those constructs explicitly
-before export. This keeps the output path simple and predictable. A pass can
-lower a register into an `sv.alwaysff`, or a verification op into an
-`sv.assert_property`, and the exporter can print that operation as
-SystemVerilog.
+```bash
+circt-opt examples/circt/byte-stage.mlir --lower-seq-to-sv
+```
 
-The dialect is intentionally close to SystemVerilog syntax. The rationale
-document describes it as aligned with the textual nature of SystemVerilog and
-not primarily focused on being easy to analyze and transform. That is a useful
-warning: use `sv` when you need SystemVerilog-specific output control; use
-more semantic dialects when you want compiler analysis and optimization.
+The interesting part of the second module looks like this, with short
+names and the surrounding ports omitted:
 
-## When It Is Important
+```mlir
+%q = sv.var : !sv.var<i8>
+%value = sv.read_inout %q : !sv.var<i8>
+sv.alwaysff(posedge %clk) {
+  sv.if %enable {
+    sv.passign %q, %sum : !sv.var<i8>, i8
+  }
+}(syncreset : posedge %rst) {
+  sv.passign %q, %zero : !sv.var<i8>, i8
+}
+hw.output %value : i8
+```
 
-The `sv` dialect becomes important late in CIRCT lowering, especially when IR is
-close to Verilog emission. It also matters earlier when a frontend or transform
-needs to preserve a SystemVerilog-specific construct that cannot be expressed
-cleanly in `hw`, `comb`, or `seq`.
+There are two SSA results of interest. `%q` denotes the assignable
+**variable**. `%value` denotes the eight bits read from it. A procedural
+assignment needs the first. The module output needs the second. A new
+assignment to the variable does not redefine an SSA value in the MLIR
+sense.
 
-You will see `sv` when:
+The clocked block has a normal region and a reset region. To see their
+priorities in the output language, emit the original design:
 
-- hardware declarations need explicit SystemVerilog names or forms,
-- procedural and continuous assignments must be preserved,
-- generated code needs `always`, `always_comb`, `always_ff`, or `initial`
-  regions,
-- verification constructs need to print as assertions, assumptions, or covers,
-- interfaces and modports are part of the design,
-- macros, include directives, or `ifdef` blocks must survive,
-- inline SystemVerilog text is needed as an escape hatch,
-- the pipeline is preparing for `ExportVerilog`.
+```bash
+firtool examples/circt/byte-stage.mlir --format=mlir --verilog \
+  --strip-debug-info --lowering-options=svVarDeclStyle=logic -o ByteStage.sv
+```
 
-## Types And Attributes
+Here is the relevant behavior, with the adder's output renamed `sum`:
 
-Most ordinary hardware values come from other CIRCT dialects. The SV dialect
-adds only a small amount of type machinery. The most visible piece is support
-around inout-style values, using `!hw.inout<T>` with SV operations such as
-`sv.wire`, `sv.reg`, `sv.logic`, and the inout read/write/select operations.
-The dialect also defines `!sv.open_uarray<T>` for SystemVerilog unpacked open
-arrays, mainly for DPI import arguments.
+```systemverilog
+logic [7:0] q;
+always_ff @(posedge clk) begin
+  if (rst)
+    q <= 8'h0;
+  else if (enable)
+    q <= sum;
+end
+assign value = q;
+```
+
+Only the clock is in the event control. Changing reset in the middle of a
+cycle does not by itself run this block. At the rising edge the reset
+branch takes priority over the enable. When neither is active no update
+is scheduled and the variable keeps its value. The final continuous
+assignment connects the output to the variable; it does not add a second
+register.
+
+### Why a blocking assignment is different
+
+Consider two statements in **one** clocked process with prior values
+`a = 7` and `b = 3` and an input of 9. With `a <= input_data; b <= a;`
+the right sides are evaluated before the scheduled updates take effect.
+After the updates, `a = 9` and `b = 7`. With `a = input_data; b = a;`
+the first assignment is visible to the next statement and both become
+9. Substituting `sv.bpassign` for `sv.passign` can change behavior even
+when types and variable names are identical.
+
+## Types and attributes
+
+`!sv.net<T>` and `!sv.var<T>` describe handles to nets and variables. Some operations still work with `!hw.inout<T>`; check the declaration and the assignment together. `!sv.string` represents SystemVerilog strings and `!sv.open_uarray<T>` represents an unpacked open array, particularly for DPI arguments.
 
 SV-specific attributes include `sv.macro.ident` for macro identifiers and
 `sv.attribute` for Verilog attributes. The latter represents SystemVerilog
@@ -68,20 +94,22 @@ attributes are output metadata for downstream tools; they are not a universal
 optimization barrier, so users should not assume every attribute survives every
 transformation unless the relevant pass preserves it.
 
-## Complete Operation Inventory
+## Operation reference
 
-The current `sv` dialect defines 83 operations. The most useful way to learn
-them is by category.
+::: {.op-index dialect="sv"}
+:::
+
+The 98 operations are grouped by their role in the emitted design. Two similarly named constructs need not generate the same files: `sv.package` emits a package of type declarations, whereas `sv.package.extern` describes declarations supplied elsewhere. Both support nested references such as `@Types::@Word`.
 
 Declarations and named references:
-`sv.wire`, `sv.reg`, `sv.logic`, `sv.xmr`, `sv.xmr.ref`,
+`sv.wire`, `sv.var`, `sv.reg`, `sv.logic`, `sv.xmr`, `sv.xmr.ref`,
 `sv.read_inout`, `sv.indexed_part_select`, `sv.indexed_part_select_inout`,
 `sv.array_index_inout`, and `sv.struct_field_inout`.
 
 Expressions and constants:
 `sv.system`, `sv.verbatim.expr`, `sv.verbatim.expr.se`,
 `sv.macro.ref.expr`, `sv.macro.ref.expr.se`, `sv.constantX`,
-`sv.constantZ`, `sv.constantStr`, `sv.sformatf`, `sv.localparam`,
+`sv.constantZ`, `sv.constantStr`, `sv.concat_str`, `sv.sformatf`, `sv.localparam`,
 `sv.system.sampled`, `sv.system.time`, `sv.system.stime`,
 `sv.unpacked_array_create`, and `sv.unpacked_open_array_cast`.
 
@@ -93,7 +121,7 @@ Generate blocks and interfaces:
 
 Statements, regions, and procedural structure:
 `sv.ordered`, `sv.ifdef`, `sv.ifdef.procedural`, `sv.if`, `sv.always`,
-`sv.alwayscomb`, `sv.alwaysff`, `sv.initial`, `sv.case`, `sv.assign`,
+`sv.alwayscomb`, `sv.alwaysff`, `sv.initial`, `sv.case`, `sv.assign`, `sv.var_assign`,
 `sv.bpassign`, `sv.passign`, `sv.force`, `sv.release`, `sv.alias`,
 `sv.write`, `sv.fwrite`, `sv.fflush`, `sv.fclose`, `sv.verbatim`,
 `sv.macro.ref`, `sv.bind`, `sv.exit`, `sv.nonstandard.deposit`,
@@ -101,6 +129,11 @@ Statements, regions, and procedural structure:
 `sv.macro.def`, `sv.include`, `sv.func.dpi.import`, `sv.func`,
 `sv.func.call.procedural`, `sv.func.call`, `sv.return`, and
 `sv.reserve_names`.
+
+Diagnostics and simulation termination:
+`sv.info`, `sv.info.procedural`, `sv.warning`, `sv.warning.procedural`,
+`sv.error`, `sv.error.procedural`, `sv.fatal`, `sv.fatal.procedural`,
+`sv.finish` and `sv.stop`. A diagnostic in a procedural region runs when control reaches that statement. Do not confuse it with an elaboration-time diagnostic.
 
 Verbatim source and module emission:
 `sv.verbatim.source` and `sv.verbatim.module`.
@@ -110,7 +143,7 @@ Verification:
 `sv.assume.concurrent`, `sv.cover.concurrent`, `sv.assert_property`,
 `sv.assume_property`, and `sv.cover_property`.
 
-## How To Think About The Operation Groups
+## How to Think About the Operation Groups
 
 The declaration operations are about naming and connecting values in a way that
 matches SystemVerilog. `sv.wire` declares a net, while `sv.reg` and `sv.logic`
@@ -127,7 +160,7 @@ Verilog semantics but not ordinary two-state hardware integers.
 
 The statement operations model the behavioral surface of SystemVerilog:
 conditional blocks, procedural regions, assignments, force/release, file I/O,
-macros, includes, and function bodies. `sv.assign` is a continuous assignment.
+macros, includes, and function bodies. `sv.assign` is a continuous assignment. `sv.var_assign` is a continuous assignment to a single-driver variable at module scope.
 `sv.bpassign` is a blocking procedural assignment. `sv.passign` is a
 nonblocking procedural assignment.
 
@@ -162,12 +195,13 @@ These passes are a mixture of cleanup, compatibility, simulation support, and
 emission preparation. Several have `hw-` names because SV is usually embedded
 inside `hw.module` bodies rather than used as a standalone program dialect.
 
-## Conversions And Emission
+## Conversions and Emission
 
 Several conversion passes produce or consume SV dialect operations.
 
 | Pass | Direction |
 | --- | --- |
+| `lower-probe-to-sv` | Turns read-only probe handles into SystemVerilog cross-module references. |
 | `lower-hw-to-sv` | Converts selected HW constructs into SV operations. |
 | `lower-verif-to-sv` | Converts Verif operations into SV assertion operations. |
 | `lower-seq-to-sv` | Lowers sequential operations into SV constructs such as always blocks and assignments. |
@@ -180,47 +214,36 @@ export preparation passes may also affect SV output. Conceptually, the flow is:
 semantic hardware dialects are lowered into HW/SV structure, SV cleanup and
 legalization passes prepare the result, and ExportVerilog prints it.
 
-## How To Use And Read SV IR
+## Verify an output-style change
 
-When reading SV IR, first ask whether the operation is semantic hardware or
-output syntax. An `sv.alwaysff` or `sv.ifdef` exists because the output needs
-that SystemVerilog construct. A `comb.and` nearby may still represent ordinary
-logic. The dialects are meant to mix.
+Change just `svVarDeclStyle=logic` to `svVarDeclStyle=reg` and emit
+a second file. Compare the declarations and rerun the same testbench.
 
-Second, pay attention to procedural context. Some operations are valid only in
-procedural regions, such as blocking assignments, nonblocking assignments,
-`sv.write`, and file operations. Others are non-procedural declarations or
-module-scope constructs, such as `sv.wire`, `sv.assign`, or `sv.include`.
+```bash
+firtool examples/circt/byte-stage.mlir --format=mlir --verilog \
+  --strip-debug-info --lowering-options=svVarDeclStyle=reg -o alternate.sv
+iverilog -g2012 -s tb -o alternate-sim alternate.sv examples/circt/byte-stage-tb.sv
+vvp alternate-sim
+```
 
-Third, treat verbatim operations carefully. `sv.verbatim` and
-`sv.verbatim.expr` are powerful because they can express unsupported or
-tool-specific SystemVerilog. They are also harder for compiler passes to
-understand. Use them when a real SV construct must be preserved and no typed
-operation exists.
+For this circuit the variable declaration changes to `reg [7:0] q;`.
+Both versions keep `always_ff` and the same nonblocking assignments;
+both pass the reset, hold, capture and 65,536 numerical tests. This
+option is a spelling choice for the generated variable, not a request
+to infer another register or to remove all SystemVerilog constructs.
 
-Finally, remember that SV is close to the output. Transformations here should
-usually reduce redundancy, legalize output, improve readability, or preserve
-emission intent. Heavy semantic optimization belongs earlier in the pipeline.
+A practical emission review has three separate checks. Verify the IR
+after lowering, compile the **emitted** files with the intended consumer,
+and run stimulus that would distinguish the behaviors you care about.
+An IR verifier cannot tell you whether another tool accepts a particular
+declaration style. A syntax check cannot tell you whether a register
+samples the previous value or the updated value.
 
-## What It Implies
+## Sources and tests
 
-The presence of `sv` implies that CIRCT is either preparing to emit
-SystemVerilog or preserving a SystemVerilog-specific construct. It does not
-mean the whole design has stopped being compiler IR: `sv` often appears
-alongside `hw`, `comb`, `seq`, `ltl`, and `verif`. But it does mean that textual
-output concerns are now important.
-
-It also implies a tradeoff. The dialect can represent details that matter to
-SystemVerilog users, such as macros, attributes, generate constructs, and
-procedural blocks. In exchange, many operations are less abstract and less
-portable than semantic hardware operations. Once code is expressed as `sv`,
-later passes need to respect the intended printed form.
-
-## Summary
-
-The `sv` dialect is CIRCT's SystemVerilog emission dialect. It provides typed
-operations for declarations, procedural statements, generate constructs,
-interfaces, macros, verbatim text, functions, DPI imports, inout access, and
-verification statements. It is needed when the compiler must preserve
-SystemVerilog-specific structure and print high-quality output. Use it as the
-late-stage bridge from semantic CIRCT hardware IR to actual SystemVerilog text.
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/SV/SV.td)
+- [Nets, variables, strings and open arrays](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/SV/SVTypes.td)
+- [Continuous, blocking and nonblocking assignment operations](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/SV/SVStatements.td#L429)
+- [Emitted and externally supplied type packages](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/SV/SVTypeDecl.td)
+- [Preparation, cleanup and simulation passes](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/SV/SVPasses.td)
+- [Registers lowered into SystemVerilog operations](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/SeqToSV/compreg.mlir)

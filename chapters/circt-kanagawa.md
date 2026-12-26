@@ -1,35 +1,94 @@
 # CIRCT `kanagawa` Dialect
 
-The CIRCT `kanagawa` dialect supports porting and eventually open-sourcing an internal hardware development language. It models a class-like hardware language with methods, member variables, static schedulable blocks, containers, ports, hierarchy paths, and a lowering flow toward CIRCT hardware IR.
+A hardware generator says “read the byte exposed by this instance.”
+To print a Verilog connection, the compiler needs to know **which
+instance**, **which member** of that instance, and **which value**
+flows from it. Those are three different things. A string such as
+`unit.data` hides the intermediate decisions.
 
-For a beginner, the most useful mental model is this: Kanagawa starts as an object- and method-shaped hardware language, then progressively becomes a container-and-port hardware representation, and finally lowers to `hw.module` operations. It is not just a netlist dialect. It has high-level concepts such as classes, methods, calls, member variables, and static blocks, and low-level concepts such as port references, containers, and instance hierarchy tunneling.
+The `kanagawa` dialect represents constructs used by the Kanagawa
+hardware language. At one end it can describe classes and methods
+whose computations still need scheduling. At the other it describes
+containers, ports and paths that have not yet become the explicit
+connections of an [HW module](circt-hw.md). Start at the latter end:
+one constant is enough to see why the reference types exist.
 
-The local checkout defines 26 `kanagawa` operations, two custom types, one path-step attribute, two enum attributes, and 15 Kanagawa-owned passes.
+## Resolve a member access
 
-## When Kanagawa Is Important
+[source.mlir](../examples/circt/source.mlir) has two containers in
+one design. `Source` provides the byte 42. `Top` exposes that same
+byte as its own result.
 
-`kanagawa` is important when CIRCT is compiling Kanagawa-style hardware source or IR that still contains class structure, method calls, relative port references, or static scheduling regions.
+```mlir
+kanagawa.design @Board {
+  kanagawa.container sym @Source {
+    %port = kanagawa.port.output "data" sym @byte : i8
+    %n = hw.constant 42 : i8
+    kanagawa.port.write %port, %n : !kanagawa.portref<out i8>
+  }
+  kanagawa.container sym @Top top_level {
+    %out = kanagawa.port.output "result" sym @result : i8
+    %unit = kanagawa.container.instance @unit, <@Board::@Source>
+    %ref = kanagawa.get_port %unit, @byte
+        : !kanagawa.scoperef<@Board::@Source> -> !kanagawa.portref<out i8>
+    %v = kanagawa.port.read %ref : !kanagawa.portref<out i8>
+    kanagawa.port.write %out, %v : !kanagawa.portref<out i8>
+  }
+}
+```
 
-Use this dialect when you need to answer questions like:
+Trace the access from the consumer, not from the constant.
 
-- Which class, method, variable, or instance does this operation refer to?
-- Is this still high-level method/control-flow IR, or has it become dataflow IR?
-- Has a `kanagawa.sblock` been isolated and made ready for scheduling?
-- Does a `kanagawa.path` still describe a relative hierarchy reference?
-- Are `!kanagawa.portref` values still being tunneled through the hierarchy?
-- Has the design been containerized and lowered to `hw.module`?
+| Value | What it identifies | What you can do with it here |
+|:--|:--|:--|
+| `%unit` | One instance of `@Board::@Source` | Select a member. |
+| `%ref` | That instance's output port `@byte` | Read the port. |
+| `%v` | The eight-bit payload | Use it as data or drive another port. |
+| `%out` | The enclosing container's result port | Write the payload to it. |
 
-You usually encounter this dialect inside Kanagawa-specific flows rather than in generic CIRCT examples. The dialect is useful because it records source-language structure that plain `hw`, `comb`, `seq`, or `sv` would not preserve.
+Both `%ref` and `%out` have an output-port reference type. Why do
+we read one and write the other? Direction is stated from the
+owning container's perspective. `Source` drives its own output,
+which the parent reads. The parent in turn drives *its* output
+for a consumer outside `Top`.
 
-## Why It Is Needed
+## Inspect the hardware boundary
 
-Many hardware languages have both software-like and hardware-like structure. They may have classes, methods, local variables, member variables, static blocks of operations that should be scheduled together, and references to ports across an instance hierarchy.
+```bash
+kanagawatool examples/circt/source.mlir --lo --post-kanagawa-ir
+kanagawatool examples/circt/source.mlir --lo --verilog -o Top.sv
+iverilog -g2012 -s Top -t null Top.sv
+```
 
-Lowering all of that directly to `hw.module` would erase too much too early. Kanagawa keeps the source model explicit while the compiler performs transformations such as inlining static blocks, maximizing SSA form, reconstructing schedulable blocks, converting methods to dataflow, tunneling port references, and finally creating hardware modules.
+The low-level driver first resolves the container structure.
+The first command stops in time to see the new child and parent:
 
-The implication is that `kanagawa` is a staged lowering dialect. Seeing Kanagawa IR means the compiler is still preserving higher-level structure or working through port/hierarchy resolution.
+```mlir
+hw.module @Board_Source(out data: i8) {
+  %c = hw.constant 42 : i8
+  hw.output %c : i8
+}
+hw.module @Top(out result: i8) {
+  %v = hw.instance "unit" @Board_Source() -> (data: i8)
+  hw.output %v : i8
+}
+```
 
-## Types And Attributes
+The design name became part of the generated child name. The
+top-level marker kept `Top` as the entry module. The explicit
+read and write have disappeared; the instance result itself
+carries the byte. In `Top.sv` the child assigns `8'h2A` and the
+instance binds `.data(result)`. The last command checks that the
+emitted hierarchy elaborates. It is not a timing simulation.
+
+Try changing the quoted name `"data"` to `"score"` while leaving
+`sym @byte` and `kanagawa.get_port %unit, @byte` unchanged.
+The generated child now exports `score`. This shows why symbol
+identity is useful even before a design gets large. The output
+spelling changed, but the member access still selects the same
+port.
+
+## Types and attributes
 
 `!kanagawa.scoperef` is a reference to a Kanagawa scope. It may be opaque or may carry an inner reference to a specific scope. Instances and paths produce scope references, and operations such as `kanagawa.get_port` and `kanagawa.get_var` use them to access members of a referenced scope.
 
@@ -43,11 +102,12 @@ The `PathDirection` enum has `parent` and `child` cases for walking relative hie
 
 The dialect also defines several interfaces for named inner symbols, ports, scopes, static blocks, and method-like operations. These interfaces matter because many Kanagawa references are inner-symbol references rather than ordinary MLIR symbols.
 
-## Operation Inventory
+## Operation reference
 
-The local `kanagawa` dialect defines 26 operations.
+::: {.op-index dialect="kanagawa"}
+:::
 
-### Design, Classes, Instances, And Methods
+### Design, Classes, Instances, and Methods
 
 `kanagawa.design` is the top-level Kanagawa design container. It is isolated, has a symbol name, contains an inner symbol table, and holds Kanagawa classes and low-level containers.
 
@@ -67,7 +127,7 @@ The local `kanagawa` dialect defines 26 operations.
 
 `kanagawa.get_var` dereferences a member variable through a `!kanagawa.scoperef`.
 
-### Static Blocks And Scheduling Markers
+### Static Blocks and Scheduling Markers
 
 `kanagawa.sblock` defines a group of operations expected to be statically schedulable. It is not initially isolated from above, which makes construction easier.
 
@@ -81,7 +141,7 @@ The local `kanagawa` dialect defines 26 operations.
 
 `kanagawa.pipeline.header` produces the hardware-like control values used to drive a scheduled pipeline: clock, reset, go, and stall. It is an intermediate operation used while static blocks are prepared for pipeline scheduling.
 
-### Paths, Containers, Ports, And Wires
+### Paths, Containers, Ports, and Wires
 
 `kanagawa.path` describes a relative path through the instance hierarchy. It uses `#kanagawa.step` attributes to move to parent or child scopes and returns a `!kanagawa.scoperef` for the final scope.
 
@@ -103,9 +163,9 @@ The local `kanagawa` dialect defines 26 operations.
 
 `kanagawa.port.write` writes a payload value to a port reference.
 
-## Transformations And Conversions
+## Transformations and conversions
 
-Kanagawa has 15 named passes in this checkout. They form two related stories: high-level method/block cleanup and low-level container/port lowering.
+The passes work on two related problems: normalizing method bodies and resolving hardware connections.
 
 `kanagawa-inline-sblocks` inlines `kanagawa.sblock` operations into MLIR blocks and `cf` operations. It preserves static-block metadata on the parent operation under `kanagawa.blockinfo`.
 
@@ -150,7 +210,7 @@ The low-level Kanagawa pipeline is:
 7. Run `kanagawa-clean-selfdrivers`.
 8. Run `kanagawa-convert-containers-to-hw`.
 
-The high-level pipeline is:
+The high-level normalization steps are:
 
 1. Run `kanagawa-inline-sblocks`.
 2. Run mem2reg and CIRCT SSA maximization.
@@ -158,38 +218,29 @@ The high-level pipeline is:
 4. Run `kanagawa-argify-blocks`.
 5. Canonicalize.
 
-These pipelines show the role of the dialect. High-level structure is temporarily normalized into CFG/SSA form, reconstructed into schedulable blocks, then lowered through containers, tunneled ports, and finally `hw.module`.
+The driver selects a flow based on the input. `--hi` also prepares control flow before normalization. Continuing past that stage can introduce Handshake operations, schedule static blocks and convert control to DC. `--lo` starts with the structural flow used in this chapter.
 
-## What It Implies
+## When one reference needs several wires
 
-Seeing `kanagawa.class`, `kanagawa.method`, `kanagawa.var`, or `kanagawa.call` means the IR is still close to the source language's class and method model.
+A port on a sibling is not a direct output of the current child.
+An explicit implementation might carry a value up to the nearest
+common parent and down into a different branch. Tunneling creates
+the intervening connections while the compiler can still see
+the path and port directions. Port-reference lowering then makes
+the transported values concrete.
 
-Seeing `kanagawa.sblock` means a set of operations is intended to be statically scheduled together. Seeing `kanagawa.sblock.isolated` means the block has explicit arguments and results and is closer to scheduling. Seeing `kanagawa.sblock.dc` means the block is already in the DC-interfaced stage.
+Inspect a transformation at the level of the question you have.
+A missing connection belongs in the path and port stages. An
+incorrect launch interval belongs in method scheduling. An
+unexpected stalled transaction belongs in the [Handshake](circt-handshake.md)
+or [DC](circt-dc.md) representation. Running all the way to
+Verilog first can obscure which decision introduced the problem.
 
-Seeing `kanagawa.path` and `kanagawa.get_port` means relative hierarchy and port-reference lowering still remain. These are the operations that `kanagawa-tunneling` and `kanagawa-lower-portrefs` are designed to remove or simplify.
+## Sources and tests
 
-Seeing `kanagawa.container` and `kanagawa.container.instance` means class-level structure has been containerized, but the design has not yet become plain HW.
-
-Seeing `kanagawa.port.input`, `kanagawa.port.output`, `kanagawa.port.read`, and `kanagawa.port.write` means Kanagawa ports are still explicit as port references. After `kanagawa-convert-containers-to-hw`, those should become HW module ports, block arguments, instance operands/results, and `hw.output`.
-
-## Minimal Example
-
-This simplified fragment declares a design with a class, an input port, a method, and a static block:
-
-```mlir
-kanagawa.design @Example {
-  kanagawa.class sym @Counter {
-    %in = kanagawa.port.input "value" sym @value : i32
-
-    kanagawa.method sym @step(%arg0: i32) -> (i32) {
-      %r = kanagawa.sblock(%arg0) : i32 -> i32 {
-        kanagawa.sblock.return %arg0 : i32
-      }
-      kanagawa.return %r : i32
-    }
-  }
-}
-```
-
-The important reading is structural. `kanagawa.class` says this is still class-shaped hardware. `kanagawa.method` says behavior is still method-shaped. `kanagawa.sblock` marks a schedulable region. Later passes can inline the block, optimize SSA form, reconstruct isolated blocks, convert methods to dataflow, containerize the class, tunnel ports, and finally lower containers to `hw.module`.
-
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/Kanagawa/Kanagawa.td)
+- [Container names, inner symbols and generated ports](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Kanagawa/Transforms/containers_to_hw.mlir)
+- [Nested port references](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Kanagawa/Transforms/portref_lowering.mlir)
+- [Routing through a hierarchy](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Kanagawa/Transforms/scoperef_tunneling.mlir)
+- [Static blocks before scheduling](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Kanagawa/Transforms/prepare_scheduling.mlir)
+- [High-level and low-level driver paths](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/tools/kanagawatool/kanagawatool.cpp)

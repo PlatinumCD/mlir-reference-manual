@@ -1,28 +1,91 @@
 # IREE `iree_linalg_ext` Dialect
 
-The IREE `iree_linalg_ext` dialect contains extensions around MLIR's `linalg` dialect. It is used for operations that IREE wants to tile, fuse, distribute, bufferize, and lower like structured tensor computations, but that are not represented directly or conveniently by upstream `linalg` operations.
+One query, two keys, two values. How much temporary memory
+does attention need? For this example it hardly matters. For
+4,096 queries and 4,096 keys, just one dense plane of `f32`
+scores is 16,777,216 values, or 64 MiB. A backend that sees
+only separate matrix multiplications and a softmax has more
+work to do to avoid materializing that plane.
 
-For a beginner, the useful mental model is this: `linalg` is good at perfectly structured loop nests such as matmul, convolution, fill, elementwise generic ops, and reductions. Real model frontends also produce operations such as attention, top-k, scatter, gather, scan, FFT, Winograd convolution transforms, and im2col. These operations have enough structure to be optimized, but they often need special indexing rules or decomposition strategies. `iree_linalg_ext` gives IREE a place to hold those operations before lowering them to ordinary `linalg`, `scf`, `tensor`, `vector`, or target-specific forms.
+IREE's LinalgExt dialect preserves algorithms such as attention,
+scans, indexed updates and top-k selection until a transformation
+can exploit their structure. The operations still have operands,
+destinations and regions that a [Linalg](linalg.md) reader will
+recognize. The new operation name tells the compiler which
+dependencies it may use when it changes the implementation.
 
-## When LinalgExt Is Important
+## Two keys are enough to check attention
 
-Use `iree_linalg_ext` when reading IREE compiler IR after frontend import and before final code generation. It commonly appears in paths from StableHLO, TOSA, and torch-mlir into IREE's flow and codegen pipelines.
+Open [attention.mlir](../examples/ecosystem/attention.mlir).
+This is intentionally smaller than a realistic attention head.
+A single query has one feature, each of two keys has one feature,
+and each key has one associated scalar value. The score region
+returns the incoming score without modifying it. The scale is 1.
 
-The dialect is important when a program contains operations that should not be immediately flattened into generic loops. For example, attention should preserve the fact that it is scaled dot-product attention long enough for IREE to choose online attention or tiled attention strategies. Convolution may be converted to im2col or Winograd forms before becoming matmuls. Top-k and arg-style reductions need dedicated partial-reduction behavior. Gather, scatter, and map-store need irregular indexing while still participating in tiling and fusion.
+The indexing maps at the top give the roles of four axes:
 
-You normally do not write this dialect as application code. It is an internal compiler staging dialect. You inspect it to understand how IREE is preserving or lowering higher-level tensor operations.
+| Axis | Where it appears | Meaning |
+|---|---|---|
+| `m` | query and output | Which query are we answering? |
+| `n` | value and output | Which feature of the answer? |
+| `d` | query and key | Which features make the dot product? |
+| `k` | key and value | Which candidate contributes to the answer? |
 
-## Why It Is Needed
+Use query 1, keys `[0,1]` and values `[2,10]`. The two scores
+are 0 and 1. Softmax weights are proportional to `[1,e]`, so
+the weighted result is `(2 + 10e)/(1 + e)`, about 7.84847.
+It must lie between 2 and 10, closer to 10.
 
-Without `iree_linalg_ext`, IREE would have two poor choices. It could lower these operations too early into generic loops, losing the high-level structure needed for better transformations. Or it could keep them in frontend dialects such as StableHLO, TOSA, or Torch, which are not designed to participate directly in IREE's structured codegen pipeline.
+```bash
+iree-compile examples/ecosystem/attention.mlir \
+  --iree-hal-target-backends=vmvx -o mix.vmfb
+iree-run-module --module=mix.vmfb --device=local-task \
+  --function=mix --input='1x1xf32=1' --input='2x1xf32=0 1' \
+  --input='2x1xf32=2 10'
+```
 
-`iree_linalg_ext` sits between those extremes. Its operations implement interfaces such as destination-style operation interfaces, tiling interfaces, fusion interfaces, and aggregated-op decomposition interfaces. That means a pass can treat them like structured computations, tile them, fuse producers, split reductions, and eventually decompose them into lower-level IR.
+Change the keys to `0 0`. Both scores now have equal weight
+and the result should be 6. This catches a surprisingly common
+mistake: adding weighted values without dividing by the sum
+of the weights.
 
-The implication is that LinalgExt is not just a bag of random custom ops. It is a bridge from frontend semantics to IREE's structured lowering strategy.
+## Why three results replace one
 
-## Type and Attribute Inventory
+```bash
+iree-opt examples/ecosystem/attention.mlir \
+  --iree-linalg-ext-convert-attention-to-online-attention -o online.mlir
+```
 
-The local dialect does not define standalone custom types. Its operations use standard MLIR tensor, memref, scalar, index, vector, affine-map, and dictionary attributes.
+Find `iree_linalg_ext.online_attention`. It produces an
+unnormalized weighted sum, a running maximum and a running sum
+of weights. The following `linalg.generic` uses the first and
+third results to finish the normalization. The maximum helped
+build those results even though it doesn't appear in the final
+division.
+
+To see why all three matter, process one candidate at a time
+on paper. Keep weights relative to the largest score seen so
+far. After the first key the maximum is 0, the sum of weights
+is 1 and the weighted value is 2. The next score, 1, becomes
+the new maximum. The old contribution must now be rescaled by
+`exp(0 - 1)`. The new candidate has weight 1 in the new scale.
+
+```text
+maximum        = 1
+weight sum     = 1/e + 1
+weighted value = 2/e + 10
+answer         = (2/e + 10) / (1/e + 1)
+```
+
+That is the same answer without keeping a row of earlier scores.
+Keeping just the previous **average** would lose how much
+weight that average represented. This is the opportunity
+created by the online form; actual peak memory still depends
+on later tiling, fusion and bufferization.
+
+## Types and attributes
+
+These operations use standard MLIR tensor, memref, scalar, index, vector, affine-map, and dictionary attributes.
 
 The dialect defines two important attributes:
 
@@ -45,9 +108,10 @@ Several operations also use ordinary MLIR attributes with dialect-specific meani
 
 Many concrete operations also implement upstream interfaces such as `TilingInterface`, `DestinationStyleOpInterface`, `ReifyRankedShapedTypeOpInterface`, `IndexingMapOpInterface`, `PartialReductionOpInterface`, and `AggregatedOpInterface`. Those interfaces are the reason the dialect can be progressively lowered rather than immediately erased.
 
-## Operation Inventory
+## Operation reference
 
-The local `iree_linalg_ext` dialect defines 20 operations.
+::: {.op-index dialect="iree_linalg_ext"}
+:::
 
 ### Utility Operations
 
@@ -78,6 +142,25 @@ The local `iree_linalg_ext` dialect defines 20 operations.
 `iree_linalg_ext.scan` computes an inclusive or exclusive scan along a dimension. The local StableHLO conversion path notes that the operation supports purely inclusive prefix-scan cases.
 
 `iree_linalg_ext.exp_reduction` is a restricted reduction form for exponential reductions, especially numerically stable online normalization. It represents computations such as softmax-like running maximum and running sum patterns that are hard to infer safely from arbitrary `linalg.generic` regions.
+
+### Grouped products and affine quantization
+
+`iree_linalg_ext.group_matmul` chooses a weight matrix for
+each group of input rows. Offsets are **exclusive ends**, not
+group lengths. For five rows and offsets `[2, 2, 5]`, the
+first expert gets rows 0 and 1, the second gets no rows,
+and the third gets rows 2 through 4. Treating the middle 2 as
+a length would assign two rows to the wrong weights.
+`iree_linalg_ext.group_mmt4d` uses tiled data with the same
+ownership rule.
+
+`iree_linalg_ext.choose_qparams_affine` computes parameters
+for `iree_linalg_ext.quantize_affine`. For scale 0.5 and
+zero point 3, a value of 2.0 maps to integer 7 if the range
+permits it. `iree_linalg_ext.dequantize_affine` computes
+`(7 - 3) * 0.5 = 2.0`. Rounding or clipping can make a round
+trip lossy. Inspect the indexing maps to see which elements
+share the same scale.
 
 ### Attention
 
@@ -111,7 +194,7 @@ These Winograd operations are normally temporary. After tiling, `iree-linalg-ext
 
 `iree_linalg_ext.custom_op` represents a prescribed tile-level computation. It is similar in spirit to `linalg.generic`, with `indexing_maps`, `iterator_types`, inputs, outputs, and a region, but its region receives slices instead of just scalar elements. It exists for cases where IREE wants a fused tiled computation that current automatic fusion cannot discover or express cleanly.
 
-## Transformations and Conversions
+## Transformations and conversions
 
 The dialect has internal lowering and cleanup passes.
 
@@ -143,7 +226,7 @@ The dialect has internal lowering and cleanup passes.
 
 The dialect also has related transform-dialect operations: `transform.iree.decompose_aggregate_op` and `transform.iree.convert_to_online_attention`. They are not `iree_linalg_ext` operations, but they let transform dialect scripts target LinalgExt attention and aggregate decomposition behavior.
 
-## Frontend Conversion Paths
+## Frontend conversions
 
 LinalgExt is created by multiple frontend conversion paths.
 
@@ -151,47 +234,41 @@ LinalgExt is created by multiple frontend conversion paths.
 
 `iree-tosa-to-linalg-ext` converts TOSA scatter-style behavior to LinalgExt scatter, including materializing batch-index information that LinalgExt's scatter expects explicitly.
 
-`torch-iree-tm-tensor-to-linalg-ext` converts torch-mlir `tm_tensor` operations into LinalgExt forms. The local source maps at least TMTensor scatter and scaled dot-product attention into `iree_linalg_ext.scatter` and `iree_linalg_ext.attention`.
+`torch-iree-tm-tensor-to-linalg-ext` converts torch-mlir `tm_tensor` operations into LinalgExt forms. The conversion maps TMTensor scatter and attention into `iree_linalg_ext.scatter` and `iree_linalg_ext.attention`.
 
-`torch-iree-torch-unstructured-to-linalg-ext` handles unstructured Torch operations that benefit from LinalgExt staging. The local source includes conversions for FFT/RFFT, scaled dot-product attention to `iree_linalg_ext.online_attention`, and arg-style reductions to `iree_linalg_ext.arg_compare`.
+`torch-iree-torch-unstructured-to-linalg-ext` handles unstructured Torch operations that benefit from LinalgExt staging. The plugin includes conversions for FFT/RFFT, scaled dot-product attention to `iree_linalg_ext.online_attention`, and arg-style reductions to `iree_linalg_ext.arg_compare`.
 
 These conversions explain why LinalgExt appears even if a source model never mentioned IREE. It is a compiler-selected intermediate form.
 
-## What It Implies
+## Stress the numerical assumption
 
-When you see `iree_linalg_ext.attention`, IREE has not yet committed to a final attention implementation. It still has the chance to switch to online attention, tile along the softmax reduction dimension, fuse transposes, or pass attributes into decomposed QK and PV matmuls.
+Run the first command again with `online.mlir` as the source
+and a new output name, then use the same inputs. Both forms
+produced about 7.84847 in the VMVX test. Now shift **both**
+keys by 1,000 while leaving the query equal to 1. In exact
+arithmetic this adds 1,000 to both scores, multiplying all
+unnormalized weights by the same factor. The factor cancels.
 
-When you see `iree_linalg_ext.im2col`, a convolution is being prepared for a GEMM-like lowering. The operation's attributes explain how output coordinates map back to input image and filter coordinates.
+Computing `exp(1001)` directly in single precision would
+overflow. Subtracting the maximum first gives exponents of -1
+and 0 instead. The tested compiled program returned about
+7.84839 for the shifted inputs. This is a useful occasion to
+check the precision and approximations used by the backend:
+the mathematical identity predicts the same answer, not a
+guarantee of bitwise equality from two floating-point runs.
 
-When you see Winograd transform ops, IREE is using a convolution algorithm choice, not just a layout transform. Those ops should disappear after decomposition.
+When debugging a real model, first reproduce a one-query case
+without masking. Try equal scores, then unequal scores, then a
+common offset. Only then introduce a mask or a larger feature
+dimension. If equal scores already fail, a more complicated
+tiling strategy is unlikely to clarify whether the basic index
+maps and normalization were correct.
 
-When you see `iree_linalg_ext.map_store` or `iree_linalg_ext.map_load`, look at the transformation region. The region is the real indexing rule. It explains where each element is loaded from or stored to, and whether padding or masks affect the operation.
+## Sources and tests
 
-When you see `iree_linalg_ext.custom_op`, treat it as a deliberately prescribed tiled fusion. The region works over slices, so it is closer to a tile program than to scalar `linalg.generic`.
-
-## How To Read LinalgExt IR
-
-Start with the operation name and decide whether it is preserving source semantics, choosing an algorithm, or expressing irregular indexing.
-
-Then inspect the destination-style operands. Most important LinalgExt operations have `ins` and `outs`, and tensor forms return new result tensors while memref forms mutate destinations.
-
-Next inspect regions. Comparator, reduction, attention mask, map-load, map-store, and custom tiled computations all use regions. The operation name tells you the framework; the region tells you the scalar or tile-level rule.
-
-Finally inspect attributes. `dimension`, `dimension_map`, `indexing_maps`, `iterator_types`, and convolution metadata are not decoration. They define the iteration space and the mapping between logical operation semantics and actual tensor coordinates.
-
-## Minimal Example
-
-This simplified scatter shows the style of the dialect:
-
-```mlir
-%result = iree_linalg_ext.scatter
-    dimension_map = [0]
-    unique_indices(true)
-    ins(%updates, %indices : tensor<4xf32>, tensor<4x1xi32>)
-    outs(%original : tensor<16xf32>) {
-  ^bb0(%update: f32, %old: f32):
-    iree_linalg_ext.yield %update : f32
-} -> tensor<16xf32>
-```
-
-The operation says "scatter updates into this output according to indices." The region says how to combine an update with the existing value. Later IREE passes can tile, fuse, or lower this operation because it still exposes structured interfaces.
+- [Dialect definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/LinalgExt/IR/LinalgExtOps.td)
+- [Additional operation definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/LinalgExt/IR/LinalgExtPureOps.td)
+- [Initialization and final normalization](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/LinalgExt/Transforms/test/convert_to_online_attention.mlir)
+- [How the online state is updated](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/LinalgExt/Transforms/DecomposeAttention.cpp)
+- [Reference loop lowerings for other operations](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/LinalgExt/Transforms/test/convert_to_loops.mlir)
+- [Conversion from Torch-MLIR algorithms](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/plugins/input/Torch/InputConversion/ConvertTMTensorToLinalgExt.cpp)

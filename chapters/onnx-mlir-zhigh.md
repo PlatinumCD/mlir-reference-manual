@@ -1,67 +1,88 @@
 # ONNX-MLIR `zhigh` Dialect
 
-## Beginner Summary
+An accelerator can execute a rectified linear unit, or ReLU,
+much faster than a CPU in some workloads. Why would a compiler
+ever choose to **leave** a ReLU on the CPU?
 
-The ONNX-MLIR `zhigh` dialect is the high-level dialect for IBM Z NNPA
-acceleration. NNPA is exposed through ONNX-MLIR as a separate accelerator path:
-eligible ONNX operations are rewritten into `zhigh` operations, optimized while
-they are still tensor-like, then lowered to the lower-level `zlow` dialect and
-eventually to calls into the NNPA runtime support.
+First count the conversions. The input may have to move from a
+normal tensor representation into the one the accelerator
+understands. The output may have to come straight back. For
+a small enough operation the arithmetic can be the cheapest
+part of the entire decision.
 
-For a beginner, the useful mental model is:
+ZHigh is ONNX-MLIR's tensor-level representation for IBM Z's
+Neural Network Processing Assist (NNPA). It lets a compiler make
+the cost of entering and leaving that representation explicit
+while it can still move boundaries, combine neighboring operations
+or choose a CPU path. [ZLow](onnx-mlir-zlow.md) will address a
+different question: what buffers and arguments does the device
+runtime need?
 
-```text
-ONNX graph
-  -> rewrite-onnx-for-zhigh
-  -> convert-onnx-to-zhigh
-  -> zhigh tensors with NNPA layouts
-  -> zhigh layout and stick/unstick cleanup
-  -> ZHigh-to-ZLow conversion through NNPA lowering hooks
-  -> zlow memref/runtime-oriented operations
+## Follow one activation across the boundary
+
+For ordinary finite values, ReLU changes a negative element to
+zero and keeps a positive one. Start with
+[relu.mlir](../examples/ecosystem/relu.mlir):
+
+```mlir
+func.func @positive(%x: tensor<10x10xf32>) -> tensor<*xf32> {
+  %r = "onnx.Relu"(%x) : (tensor<10x10xf32>) -> tensor<*xf32>
+  return %r : tensor<*xf32>
+}
 ```
 
-ZHigh is not a generic neural-network dialect. It exists to represent the part
-of an ONNX model that is suitable for NNPA execution, with the data layouts,
-data conversions, and operation forms expected by that accelerator path.
+Use an ONNX-MLIR build with NNPA enabled. This is a conversion
+experiment targeting z16, not a request to run on an accelerator.
 
-## Why This Dialect Exists
+```bash
+onnx-mlir-opt examples/ecosystem/relu.mlir --march=z16 --maccel=NNPA \
+  --shape-inference --convert-onnx-to-zhigh
+```
 
-ONNX describes portable tensor operations. NNPA execution requires more
-specific information: which tensors are in the accelerator's internal layout,
-which values have been converted to DLFLOAT16, which operations are legal for a
-given NNPA level, and where layout conversion should happen.
+Follow the three operations expected by the project's
+[ReLU conversion test](https://github.com/onnx/onnx-mlir/blob/20907382691e30fd0f672774302952c8234e94e5/test/mlir/accelerators/nnpa/conversion/onnx-to-zhigh/relu.mlir).
+Here the type names are shortened to separate logical shape
+from storage.
 
-The `zhigh` dialect gives the compiler a high-level place to express those
-decisions. It is still close to ONNX operations such as `MatMul`, `Conv2D`,
-`Relu`, `Softmax`, `LSTM`, and `GRU`, but it attaches NNPA-specific tensor
-encoding and layout semantics. This lets ONNX-MLIR optimize placement before
-committing to lower-level memref shapes and runtime-call details.
+| Step | Logical shape | Representation | What it contributes |
+|---|---|---|---|
+| Input | 10 by 10 | ordinary `f32` | Contract with the caller |
+| `zhigh.Stick` | 10 by 10 | encoded zTensor | Pack and convert for NNPA |
+| `zhigh.Relu` | 10 by 10 | encoded zTensor | Apply the activation |
+| `zhigh.Unstick` | 10 by 10 | ordinary `f32` | Return a conventional tensor |
 
-The dialect is also a filter. If an ONNX operation is not suitable for NNPA
-because of shape, layout, datatype, architecture level, or performance
-heuristics, it can remain ONNX or be reconstructed back to ONNX so the normal
-CPU path handles it.
+The inner tensor type includes
+`#zhigh.layout<{dataLayout = "2D"}>`. None of these steps adds a
+logical dimension. Conversely, preserving the shape does **not**
+make the representation changes free. The `f16` spelling here
+is a container for the DLFLOAT16 path, not permission to apply
+arbitrary IEEE half arithmetic to the stored bits. Test both
+the numerical error and the layout. An unstick cannot restore
+precision lost in an earlier conversion.
 
-## When It Matters
+## Eligibility and profitability are different questions
 
-You will see `zhigh` when compiling with the NNPA accelerator enabled. It
-matters when:
+Take the [broadcast add](../examples/ecosystem/onnx-bias.mlir)
+from the previous example and substitute its path in the command.
+The bias has rank one and the input has rank two. ONNX defines
+that addition. The direct binary ZHigh rule at this revision
+requires evidence that the two inputs have the **same shape**.
 
-- an ONNX operation has been selected for NNPA execution;
-- tensors are being converted into or out of NNPA layouts;
-- DLFLOAT16 conversion is visible in the IR;
-- `Stick` and `Unstick` operations surround NNPA work;
-- lightweight operations may be moved back to ONNX to avoid expensive
-  stick/unstick traffic;
-- ZHigh operations are about to lower into `zlow` operations;
-- NNPA profiling or signatures are requested at the ZHigh stage.
+That explains a remaining `onnx.Add` without invoking performance
+at all. A conversion that requires equal shapes cannot simply
+send a broadcast to a non-broadcasting instruction. A rewrite
+might expose a different supported form, such as a bias fused
+into a matrix operation, but it must preserve the original
+semantics. If two dimensions are unknown, failure to prove they
+agree is different from a proof that they disagree.
 
-Use ZHigh when debugging NNPA placement and high-level accelerator lowering. Do
-not use it as a general replacement for ONNX or Krnl. If the hardware path is
-not enabled, or the operation is not supported by NNPA, the ordinary ONNX to
-Krnl path is the relevant one.
+For an eligible operation, the next question is whether the
+surrounding graph makes it worth moving. An activation between
+two compatible accelerated operations can often stay encoded.
+An isolated activation between CPU-only operations must pay for
+a boundary in each direction.
 
-## Core Attribute And Tensor Model
+## Core Attribute and Tensor Model
 
 The central attribute is:
 
@@ -87,52 +108,13 @@ shape remains the logical tensor shape that the compiler reasons about, while
 the encoding tells later lowering how to allocate and call the lower-level NNPA
 operations.
 
-## Complete Operation Inventory
+## Operation reference
 
-The current `zhigh` dialect defines 40 operations:
+::: {.op-index dialect="zhigh"}
+:::
 
-```text
-zhigh.Add
-zhigh.AvgPool2D
-zhigh.BatchNorm
-zhigh.Conv2D
-zhigh.DLF16ToF32
-zhigh.Div
-zhigh.Exp
-zhigh.ExtendedLayoutTransform
-zhigh.F32ToDLF16
-zhigh.FixGRUY
-zhigh.FixGRUYh
-zhigh.GRU
-zhigh.Gelu
-zhigh.InvSqrt
-zhigh.LSTM
-zhigh.LeakyRelu
-zhigh.Log
-zhigh.MatMul
-zhigh.Max
-zhigh.MaxPool2D
-zhigh.MeanReduce2d
-zhigh.Min
-zhigh.Mul
-zhigh.QuantizedMatMul
-zhigh.QuantizedStick
-zhigh.ReduceMax
-zhigh.ReduceMin
-zhigh.Relu
-zhigh.Reshape
-zhigh.Sigmoid
-zhigh.Softmax
-zhigh.Sqrt
-zhigh.Stick
-zhigh.StickForGRU
-zhigh.StickForLSTM
-zhigh.StickifiedConstant
-zhigh.StickifiedConstantOfShape
-zhigh.Sub
-zhigh.Tanh
-zhigh.Unstick
-```
+Read the layout conversions first. They delimit the region in which
+accelerator operations can share a representation.
 
 ## Operation Groups
 
@@ -165,10 +147,19 @@ Sequence-model operations include `zhigh.LSTM`, `zhigh.GRU`,
 as FICO and ZRH that the NNPA path expects.
 
 Constant and layout helper operations include `zhigh.StickifiedConstant`,
-`zhigh.StickifiedConstantOfShape`, `zhigh.Reshape`, and
-`zhigh.ExtendedLayoutTransform`.
+`zhigh.StickifiedConstantOfShape` and `zhigh.Reshape`.
 
-## Transformations And Conversions
+For attention, `zhigh.SDPA3D` combines the score product, an
+additive mask, softmax and the product with the values. Take
+two groups of three queries, each with four components, and
+five keys per group. With `transposeKT = 0`, the query shape
+`[2,3,4]` multiplies already transposed keys `[2,4,5]`.
+Scores have shape `[2,3,5]`. Multiplying the normalized scores
+by values `[2,5,6]` gives `[2,3,6]`. Follow those five sizes
+into [ZLow](onnx-mlir-zlow.md) to see why the shape buffer
+needs more information than the output dimensions alone.
+
+## Transformations and conversions
 
 The main ZHigh-related passes and lowering hooks are:
 
@@ -228,42 +219,39 @@ ZHigh-to-ZLow rewrite patterns through its ONNX-to-Krnl conversion hook.
 During `convert-onnx-to-krnl`, ZHigh operations are lowered to `zlow`
 operations using `populateZHighToZLowConversionPattern`.
 
-## What The Dialect Implies
+## Count the conversions you can actually remove
 
-Seeing `zhigh` means the compiler believes this part of the model is currently
-on the NNPA path. The operation is still high-level enough to resemble ONNX,
-but its tensor types and attributes now carry accelerator layout meaning.
+Consider two operations A and B. In a first draft the compiler
+might produce this conceptual plan:
 
-Seeing `zhigh.Stick` or `zhigh.Unstick` means there is a boundary between CPU
-format and NNPA format. Too many such boundaries can erase accelerator gains,
-which is why the compiler has layout propagation, decomposition/recomposition,
-fusion, and ZHigh-to-ONNX fallback passes.
+```text
+CPU -> Stick -> A -> Unstick -> Stick -> B -> Unstick -> CPU
+```
 
-Seeing a ztensor type with `#zhigh.layout` means later lowering must allocate
-and pass data in an NNPA-compatible layout. It is not just an ordinary ranked
-tensor with a decorative attribute.
+The two middle operations look redundant. Before removing them,
+check that the layout, numerical encoding and quantization
+parameters agree, and that no other consumer needs the ordinary
+tensor. A CPU branch reading A's result may make the first
+unstick necessary even when B can consume A directly. Draw
+that branch before editing the chain.
 
-## How To Use It In Practice
+For an illustrative cost calculation, suppose each boundary
+costs 6 units, A and B take 2 each on the device, and each takes
+9 on the CPU. Two isolated offloads cost 28. Keeping them together
+costs 16. CPU-only costs 18. These are **made-up costs** for
+reasoning, not NNPA timings. There is no contradiction in a
+compiler rejecting the first schedule and accepting the second.
+A real decision needs measurements for the actual tensor sizes,
+formats, fan-out and device.
 
-When reading ZHigh IR, start with the stick/unstick boundaries. They show where
-data enters and leaves the NNPA formatted world. Then inspect the chain of
-ZHigh compute operations between those boundaries. Long chains are usually
-better than isolated single operations because they amortize layout conversion.
+When a rewrite removes a pair, compare the results at the CPU
+consumer as well as at the end of B. With mixed precision,
+eliminating a conversion can change where rounding takes place.
 
-Next, inspect layouts. Elementwise operations usually require matching operand
-and result layouts, while pooling, convolution, matmul, and recurrent
-operations have more specialized layout expectations.
+## Sources and tests
 
-Finally, remember that ZHigh is not the end. If compilation continues, ZHigh
-will lower to ZLow during the ONNX-to-Krnl phase, and ZLow will later lower to
-LLVM/runtime calls through the NNPA accelerator hooks.
-
-## Source Pointers
-
-The core dialect definition is in
-`src/Accelerators/NNPA/Dialect/ZHigh/ZHigh.td`. Per-operation implementations
-live under `src/Accelerators/NNPA/Dialect/ZHigh/ZHighOps`. ONNX-to-ZHigh
-lowering lives in `src/Accelerators/NNPA/Conversion/ONNXToZHigh`. ZHigh-to-ZLow
-rewrite patterns live in `src/Accelerators/NNPA/Conversion/ZHighToZLow`.
-ZHigh-specific transformations live in
-`src/Accelerators/NNPA/Transform/ZHigh`.
+- [Dialect definitions](https://github.com/onnx/onnx-mlir/blob/20907382691e30fd0f672774302952c8234e94e5/src/Accelerators/NNPA/Dialect/ZHigh/ZHigh.td)
+- [Eligibility for a standalone add](https://github.com/onnx/onnx-mlir/blob/20907382691e30fd0f672774302952c8234e94e5/src/Accelerators/NNPA/Conversion/ONNXToZHigh/ONNXLegalityCheck.cpp#L381)
+- [Equal shapes, broadcasting and size limits](https://github.com/onnx/onnx-mlir/blob/20907382691e30fd0f672774302952c8234e94e5/test/mlir/accelerators/nnpa/conversion/onnx-to-zhigh/add.mlir)
+- [Placement heuristics](https://github.com/onnx/onnx-mlir/blob/20907382691e30fd0f672774302952c8234e94e5/src/Accelerators/NNPA/Conversion/ONNXToZHigh/DevicePlacementHeuristic.cpp)
+- [Layout propagation and ZHigh transforms](https://github.com/onnx/onnx-mlir/tree/20907382691e30fd0f672774302952c8234e94e5/src/Accelerators/NNPA/Transform/ZHigh)

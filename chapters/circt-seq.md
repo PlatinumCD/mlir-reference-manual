@@ -1,37 +1,90 @@
 # CIRCT `seq` Dialect
 
-The CIRCT `seq` dialect models digital sequential logic. In hardware terms, it is where CIRCT represents state, clocks, registers, FIFOs, memories, and initialization values before those constructs are lowered to SystemVerilog or to another hardware-oriented backend.
+At any instant the adder in [ByteStage](../examples/circt/byte-stage.mlir)
+has a result. That result can change whenever the input bytes change.
+The output of the stage must do something more selective: keep its
+previous value until the next permitted clock edge. There is no way
+to recover the previous value from the current inputs alone. That is
+the boundary between [combinational logic](circt-comb.md) and state.
 
-For a beginner, the central distinction is simple: `comb` describes combinational logic, while `seq` describes logic that depends on time. A register stores a value across cycles. A memory keeps state. A FIFO remembers which elements have been written and read. Clock operations describe how sequential elements are driven.
+The `seq` dialect describes registers, clocks, FIFOs and memories while
+the compiler can still recognize their purpose. A FIFO tells a pass
+about a queue, its depth and status signals. After conversion the same
+behavior might be distributed among registers, pointer arithmetic,
+memory ports and assertions. Keep the higher-level operation while
+you are choosing an implementation or checking its latency.
 
-`seq` is not meant to be a Verilog syntax dialect. It is a hardware semantics dialect. It preserves the idea of "this is a register" or "this is a FIRRTL memory" before the compiler chooses a concrete implementation such as `sv.reg`, `sv.always_ff`, a generated memory module, or a behavioral simulation model.
+## Read a register as a recurrence
 
-## When Seq Is Important
+This is the **second** module in [byte-stage.mlir](../examples/circt/byte-stage.mlir).
+Use the full file with `circt-opt`. If you paste just this excerpt,
+the instance has no definition for `@SatAdd`. The [first module](circt-comb.md#build-an-unsigned-saturating-adder)
+provides that combinational adder.
 
-`seq` is important whenever CIRCT IR contains stateful hardware. You will see it after frontends or higher-level dialects have lowered into a hardware form, but before final emission or formal lowering has erased sequential abstractions.
+```mlir
+hw.module @ByteStage(in %clk : !seq.clock, in %rst : i1,
+                     in %enable : i1, in %left : i8, in %right : i8,
+                     out value : i8) {
+  %sum = hw.instance "adder" @SatAdd(a: %left: i8, b: %right: i8) -> (sum: i8)
+  %zero = hw.constant 0 : i8
+  %q = seq.compreg.ce %sum, %clk, %enable reset %rst, %zero : i8
+  hw.output %q : i8
+}
+```
 
-Common sources include FIRRTL lowering, FSM lowering, Calyx-to-HW lowering, Handshake-to-HW lowering, DC-to-HW lowering, Pipeline-to-HW lowering, LTL lowering, AIGER import, and several simulation or verification flows. These pipelines use `seq` because registers and memories need a shared representation across CIRCT.
+Call the value just before a rising edge `old` and the value visible
+after the update `new`. For the synchronous reset implementation we
+will generate, the entire behavior is:
 
-Use this dialect when you need to answer questions like:
+| Reset | Enable | `new` |
+|:---:|:---:|:---|
+| 1 | either | 0 |
+| 0 | 1 | Current saturated sum |
+| 0 | 0 | `old` |
 
-- Which values are stored across clock cycles?
-- What clock drives a register, memory port, FIFO, or clock gate?
-- Is a reset present, and what reset value is used?
-- Is this memory a high-level abstract memory, a FIRRTL-flavored memory, or a generated simulation memory?
-- Are clock gates, clock dividers, or clock casts still explicit?
-- Has initialization already been lowered to SystemVerilog `initial` behavior?
+The last row is easy to lose when translating a software conditional.
+A disabled register holds its state. It does not produce zero, and the
+adder feeding it need not stop switching. The first row gives reset
+priority even when the clock enable is false. Test **both** combinations
+of reset and enable. A design with reset accidentally inside the enable
+condition can pass a test that only ever resets with enable high.
 
-## Why It Is Needed
+## Remove the enable, keep the state
 
-Hardware state is not a normal SSA value. SSA values describe dataflow in one instant. A register, by contrast, connects a value from one clock edge to a value visible in the next cycle. A memory has ports, read and write timing, read-under-write behavior, write-under-write behavior, masks, and initialization.
+```bash
+circt-opt examples/circt/byte-stage.mlir --lower-seq-compreg-ce
+```
 
-Without `seq`, CIRCT would have to lower state immediately into low-level SystemVerilog operations. That would make optimization and analysis harder because the compiler would have to recover register and memory intent from procedural blocks. `seq` keeps the stateful construct explicit while still fitting into MLIR's operation and type system.
+The essential change, with shorter value names, is:
 
-The implication is that `seq` sits between abstract hardware dialects and concrete emission. It is high-level enough to analyze and transform state, but concrete enough to lower to RTL.
+```mlir
+%next = comb.mux %enable, %sum, %q : i8
+%q = seq.compreg %next, %clk reset %rst, %zero : i8
+```
+
+The register now captures on every rising edge. When disabled it
+recaptures its own previous output. Read the loop around the two
+operations carefully. `%q` feeds the mux; the mux feeds the register's
+input. In an `hw.module` graph region that reference can appear before
+the textual definition. The register separates two instants in time,
+so this is not a combinational loop.
+
+For a concrete trace, begin with `%q = 255`. Change the inputs to 2
+and 3 while enable is low. The adder now produces 5, the mux selects
+255, and the next edge leaves `%q` at 255. Raise enable and the following
+edge stores 5. No new clock was generated. Folding an enable into data
+selection is different from gating the clock itself.
+
+Now run `circt-opt examples/circt/byte-stage.mlir --lower-seq-to-sv`
+on the original file. The example becomes a variable and a clocked
+block with reset and enable behavior. The [SV chapter](circt-sv.md)
+follows the update into emitted HDL. A technology-specific flow might
+prefer to recognize the original `seq.compreg.ce` and use a native
+enable pin instead.
 
 ## Type Inventory
 
-The local `seq` dialect defines four types.
+The `seq` dialect defines four types.
 
 `!seq.clock` is a dedicated type for clock-carrying values. It prevents a clock from being confused with an arbitrary `i1` signal during the stages where clock semantics matter. Cast operations convert between `i1` and `!seq.clock` when needed.
 
@@ -51,9 +104,12 @@ Read-under-write behavior is represented by the enum values `undefined`, `old`, 
 
 `#seq.firmem.init<filename, isBinary, isInline>` records initialization information for a FIRRTL memory. It models `$readmemh` and `$readmemb` style initialization. The filename identifies the data source, `isBinary` distinguishes binary from hexadecimal interpretation, and `isInline` controls whether initialization is emitted in the memory model or split out into a bound module.
 
-## Operation Inventory
+## Operation reference
 
-The local `seq` dialect defines 22 operations.
+::: {.op-index dialect="seq"}
+:::
+
+The `seq` dialect defines 22 operations.
 
 ### Registers and Shift Registers
 
@@ -109,9 +165,13 @@ The local `seq` dialect defines 22 operations.
 
 `seq.from_immutable` unwraps an immutable value back to the underlying wire type. During Seq-to-SV lowering, immutable values are mapped into `sv.initial` behavior or register initialization.
 
-## Transformations and Conversions
+## Transformations and conversions
 
-The dialect has seven Seq-owned transform passes.
+The Seq transform file defines nine passes.
+
+`seq-infer-clock-ports` follows clock conversions backward through module and instance ports. It can promote an input port to `!seq.clock` and restore ordinary bit users with `seq.from_clock`.
+
+`seq-unroll-mem-latency` makes the latency of `seq.firmem` and `seq.hlmem` ports explicit with shift registers. A read address for latency `n` needs `n` cycles of delay; a write port that already takes one cycle needs `n - 1` more.
 
 `lower-seq-compreg-ce` rewrites `seq.compreg.ce` into `seq.compreg` by folding the clock enable into the next-state value:
 
@@ -123,7 +183,7 @@ next := mux(clock_enable, next, current)
 
 `lower-seq-fifo` lowers `seq.fifo` into registers, a high-level memory, combinational pointer/count logic, and verification assertions. It creates read and write pointers, count state, full/empty flags, optional almost-full/empty flags, and protocol assertions for invalid reads or writes.
 
-`lower-seq-hlmem` lowers `seq.hlmem`, `seq.read`, and `seq.write` to a simple behavioral SystemVerilog memory implementation. The local fallback supports unidimensional memories and handles read latency by registering addresses or read data as needed.
+`lower-seq-hlmem` lowers `seq.hlmem`, `seq.read`, and `seq.write` to a simple behavioral SystemVerilog memory implementation. The fallback supports unidimensional memories and handles read latency by registering addresses or read data as needed.
 
 `externalize-clock-gate` replaces `seq.clock_gate` operations with instances of an external clock-gate module. Options control the external module name, port names, test-enable port name, and instance name. This is useful when a technology library provides the real clock-gating cell.
 
@@ -133,41 +193,49 @@ next := mux(clock_enable, next, current)
 
 There are also two direct Seq conversion passes.
 
-`lower-seq-to-sv` lowers the remaining Seq dialect to SystemVerilog-oriented IR. It maps `!seq.clock` to `i1`, lowers `seq.compreg` and `seq.compreg.ce` to `sv.reg` plus `sv.always_ff` or `sv.always`, lowers clock gates/inverters/muxes/dividers, lowers constant clocks, lowers immutable initialization into `sv.initial`, and invokes FIR memory/register lowering utilities. Options control register randomization, memory randomization, separate always blocks, and use of `always_ff`.
+`lower-seq-to-sv` lowers the remaining Seq dialect to SystemVerilog-oriented IR. It maps `!seq.clock` to `i1`, lowers `seq.compreg` and `seq.compreg.ce` to a variable such as `sv.var` plus `sv.alwaysff` or `sv.always`, lowers clock gates/inverters/muxes/dividers, lowers constant clocks, lowers immutable initialization into `sv.initial`, and invokes FIR memory/register lowering utilities. Options control register randomization, memory randomization, separate always blocks, and use of `always_ff`.
 
 `lower-seq-firmem` lowers `seq.firmem` memories to instances of generated HW modules. It groups memories by configuration, creates `hw.module.generated` declarations with a FIRRTL memory schema, and replaces memory declarations and ports with module instances.
 
 Seq also participates in broader conversions. `lower-firrtl-to-hw` creates `seq.firreg`, `seq.firmem`, FIR memory ports, and clock operations from FIRRTL constructs. FSM lowering creates `seq.compreg` state and variable registers. Calyx, Handshake, DC, Pipeline, and LTL lowering use Seq for registers, memories, and clocks. Verification and export paths such as HW-to-BTOR2, HW-to-SMT, AIGER export/import, Arc lowering, and Sim-to-SV either consume Seq operations or legalize clock casts around them.
 
-## What It Implies
+## Recognize a clock at a module boundary
 
-Seeing `seq.compreg` means the design has a register that stores a value across cycles. Check the input, clock, reset, reset value, initial value, and name. The input is the next-state value; the result is the current stored value.
-
-Seeing `seq.firreg` means the register came from a FIRRTL-sensitive path. Pay attention to sync versus async reset, preset, name, and inner symbol, because these affect emitted SystemVerilog and randomization behavior.
-
-Seeing `seq.hlmem` means memory is still high-level and abstract. Look for `seq.read` and `seq.write` users to understand its ports. Seeing `seq.firmem` means the memory is in the FIRRTL-flavored representation, with explicit read, write, or read-write ports.
-
-Seeing `!seq.clock` means the compiler is still treating clocks as a special kind of value. Casts through `seq.to_clock` and `seq.from_clock` show where a normal `i1` signal crosses into or out of clock semantics.
-
-Seeing `seq.initial` means initialization is still represented structurally. Its body computes immutable values, and `seq.yield` returns them. Later lowering will merge initial regions and emit SystemVerilog initialization code.
-
-## How To Read Seq IR
-
-Start by finding the clocks. Registers, memory ports, FIFOs, and clock operations all depend on them. If a clock is produced by `seq.to_clock`, trace the underlying `i1` source.
-
-Next, read registers as feedback points. A `seq.compreg` result may feed logic that eventually computes its next input. The operation itself marks the cycle boundary.
-
-For memories, first identify the memory declaration, then inspect all users of its handle. A high-level memory uses `seq.read` and `seq.write`; a FIRRTL memory uses `seq.firmem.read_port`, `seq.firmem.write_port`, and `seq.firmem.read_write_port`.
-
-Finally, inspect lowering state. If `seq.fifo`, `seq.shiftreg`, or `seq.hlmem` still exist, higher-level lowering remains. If only `seq.compreg`, `seq.firreg`, clocks, and `seq.firmem` remain, the IR is closer to SystemVerilog or verification lowering.
-
-## Minimal Example
-
-This small register captures `%next` on `%clk` and resets to zero:
+A frontend might temporarily give both a clock and an ordinary bit
+the type `i1`. In [clock-port.mlir](../examples/circt/clock-port.mlir)
+one input serves two purposes: it clocks a register and its current
+level is also exposed as data.
 
 ```mlir
-%zero = hw.constant 0 : i8
-%q = seq.compreg %next, %clk reset %rst, %zero : i8
+hw.module @Capture(in %c : i1, in %d : i8, out q : i8, out level : i1) {
+  %clock = seq.to_clock %c
+  %reg = seq.compreg %d, %clock : i8
+  hw.output %reg, %c : i8, i1
+}
 ```
 
-Read it as "on a clock edge, store `%next`; when reset is active, store `%zero`; expose the current stored value as `%q`." A later lowering can turn this into an `sv.reg` and an `always_ff` block, but while it remains in `seq`, the compiler still sees it as a register.
+```bash
+circt-opt examples/circt/clock-port.mlir --seq-infer-clock-ports
+```
+
+The input `%c` now has type `!seq.clock` and goes directly to
+`seq.compreg`. A `seq.from_clock` supplies the `i1` output `level`.
+The clock has not acquired another edge or a cycle of latency. The
+compiler has made the two uses explicit. Check external interfaces
+before applying a pass that can promote public port types.
+
+Latency changes are a separate question. If a memory has read latency
+two and you present address 7 at cycle 10, label the expected result
+as belonging to cycle 12. Change the address to 8 at cycle 11. A
+test that never changes the address cannot distinguish latency one
+from latency two. This is the memory analogue of testing a disabled
+register with new input data.
+
+## Sources and tests
+
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/Seq/Seq.td)
+- [Sequencing passes, clock inference and latency options](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/Seq/SeqPasses.td)
+- [Enable converted to feedback](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Seq/lower-compreg-ce.mlir)
+- [Clock and data uses of the same signal](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Seq/infer-clock-ports.mlir)
+- [Making port latencies explicit](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Seq/unroll-memory-latencies.mlir)
+- [Register lowering into SV](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/SeqToSV/compreg.mlir)

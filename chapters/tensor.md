@@ -1,98 +1,97 @@
 # `tensor` Dialect
 
-## Beginner Summary
+A sensor produces 16 samples. A preprocessing step keeps every other
+sample starting at position 2. A second step takes every other
+element of **that** result, starting at its position 1. Do we have
+to allocate two temporary arrays?
 
-The `tensor` dialect contains core operations for creating, reshaping,
-querying, slicing, and assembling tensor values.
+The `tensor` dialect lets us answer the easier question first:
+which original elements are in the answer? It describes the values
+a computation needs without committing to the memory traffic used
+to obtain them. We can simplify the requests while their relationship
+is still obvious.
 
-The tensor type itself is a builtin MLIR type, not a type owned by the
-`tensor` dialect. The dialect provides operations that work on those tensor
-values.
+## Compose two windows
 
-The key beginner idea is that tensors are value-like and immutable. A
-`tensor.insert` or `tensor.insert_slice` does not mutate an existing tensor in
-place at the IR level. It returns a new tensor value that represents the update.
-Later bufferization may prove that an update can be implemented in-place, but
-that is an optimization and lowering decision.
+The input in [slices.mlir](../examples/slices.mlir) has one dimension.
+An extraction lists three groups in order: offsets, sizes and
+strides. The size is a **count**, not the last valid index.
 
-Use the `tensor` dialect when you need to describe tensor shape and tensor
-value manipulation without committing to a particular memory layout or buffer.
-
-## Why This Dialect Exists
-
-Many MLIR programs need tensors before they need buffers.
-
-At a high level, tensors are useful because they represent shaped values without
-forcing the compiler to decide:
-
-- Where the data lives in memory.
-- Which allocation owns the data.
-- Whether an update can happen in-place.
-- How a slice maps to a strided view.
-- Which target-specific layout will be used.
-
-The `tensor` dialect exists to hold operations that are broadly meaningful for
-many element types and domains:
-
-- Create tensor values.
-- Query tensor dimensions and rank.
-- Extract or insert scalar elements.
-- Extract or insert tensor slices.
-- Pad, concatenate, gather, and scatter values.
-- Reshape tensors without changing the logical elements.
-- Provide destination-style tensor values for later bufferization.
-
-More domain-specific tensor computation belongs in dialects such as `linalg`,
-`tosa`, `mhlo`-style dialects, or `sparse_tensor`. The `tensor` dialect is the
-small common layer underneath those higher-level tensor programs.
-
-## When It Matters
-
-The `tensor` dialect matters in the middle of many MLIR pipelines.
-
-Typical pipeline shape:
-
-```text
-frontend / tosa / linalg / shape-producing IR
-  -> tensor values, slices, reshapes, pads, and dimensions
-  -> tiling, fusion, canonicalization, destination-style rewrites
-  -> bufferization
-  -> memref, vector, gpu, spirv, llvm, or other target dialects
+```mlir
+func.func @every_other(%samples: tensor<16xf32>) -> tensor<3xf32> {
+  %mid = tensor.extract_slice %samples[2][7][2]
+      : tensor<16xf32> to tensor<7xf32>
+  %part = tensor.extract_slice %mid[1][3][2]
+      : tensor<7xf32> to tensor<3xf32>
+  return %part : tensor<3xf32>
+}
 ```
 
-It is especially important before bufferization. At that stage, the compiler can
-still reason about whole tensor values and can rewrite slices, pads, reshapes,
-and destinations without committing to physical buffers.
+Replace the original elements with their positions on paper. The
+first window has seven elements. Its position zero refers to input
+position 2. Each step advances by two in the input.
 
-## When To Use It
+| Position in `%mid` | 0 | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| Original position | 2 | 4 | 6 | 8 | 10 | 12 | 14 |
+| Selected by `%part` | | yes | | yes | | yes | |
 
-Use `tensor` when your IR needs shaped values and pure tensor manipulation.
+The second stride is measured in positions of `%mid`. It advances
+four positions in the original. The first selected sample is at
+`2 + 1 × 2 = 4`, and the next two are at 8 and 12. Simply adding the
+two offsets would have given 3. It would have counted the second
+offset in the wrong coordinate system.
 
-Use it for:
+## Ask the compiler for the same calculation
 
-- Creating a tensor with known or dynamic shape.
-- Asking for a dynamic dimension or rank.
-- Building a tensor from scalar values.
-- Broadcasting a scalar into a tensor.
-- Extracting or inserting one tensor element.
-- Extracting or inserting a slice.
-- Padding a tensor.
-- Concatenating tensors.
-- Representing gather and scatter at tensor level.
-- Expanding, collapsing, reshaping, casting, or bitcasting tensor values.
-- Supplying destination tensors to destination-style operations.
+```bash
+mlir-opt examples/slices.mlir --fold-tensor-subset-ops
+```
 
-Do not use it for:
+The two extractions become one.
 
-- Explicit memory allocation and deallocation. Use bufferization and `memref`
-  after tensor lowering.
-- Rich numerical algorithms by itself. Use `linalg`, `tosa`, or another compute
-  dialect to describe the algorithm.
-- Sparse storage behavior. Use `sparse_tensor` when the storage format matters.
+```mlir
+%part = tensor.extract_slice %samples[4][3][4]
+    : tensor<16xf32> to tensor<3xf32>
+```
 
-## Core Concepts
+You can reconstruct the rule for any output position `j`. First map
+it into the middle window as `1 + 2j`. Substitute that into the
+original map, `2 + 2(1 + 2j)`. Expanding the expression gives
+`4 + 4j`. The result type still promises exactly three elements.
+For higher-rank windows apply the calculation to each surviving
+axis, taking special care with unit dimensions that a rank-reducing
+slice may have removed.
 
-### Tensor Values Are Immutable
+This transformation has not changed the contents of `%samples`. If a
+second user needed all seven intermediate values, the compiler
+could simplify the path to `%part` without deleting the other user's
+input. Count the uses before predicting that a producer will vanish.
+
+## Inspect the first memory decision
+
+```bash
+mlir-opt examples/slices.mlir --fold-tensor-subset-ops \
+  --one-shot-bufferize='bufferize-function-boundaries'
+```
+
+For this example the output uses a single `memref.subview` and
+returns it. There is no allocation or element copy in the function.
+The [memref chapter](memref.md) explains how a view can answer a
+logical request for three elements that are not contiguous. A
+consumer that requires a contiguous external buffer may still need
+a copy at its own boundary.
+
+That last distinction matters for compiler design. Keep tensor
+semantics while composing slices, changing shapes or fusing producers.
+Move to memory views when aliasing, strides, write permissions or
+ownership are the questions you need to answer. A tensor does not
+promise a physical copy, and a view does not promise an independent
+snapshot.
+
+## Core concepts
+
+### Tensor Values are Immutable
 
 At the tensor IR level, an operation that "updates" a tensor returns a new
 value.
@@ -104,7 +103,7 @@ to reason about and easier to transform.
 Bufferization is where the compiler decides whether the new tensor value can be
 implemented by reusing an existing buffer.
 
-### Shape And Data Are Related But Separate
+### Shape and Data are Related But Separate
 
 A tensor type may contain static and dynamic dimensions:
 
@@ -127,7 +126,7 @@ value with that slice inserted.
 This style is important because bufferization can often map destination-style
 IR to efficient in-place writes.
 
-### Offset, Size, And Stride Triples
+### Offset, Size, and Stride Triples
 
 Slice operations use the same mental model as a strided view:
 
@@ -148,6 +147,9 @@ choosing a loop nest or buffer layout yet.
 
 ## Operations
 
+::: {.op-index dialect="tensor"}
+:::
+
 ### Creation Operations
 
 - `tensor.empty` creates a tensor value of a specified shape with unspecified
@@ -157,7 +159,7 @@ choosing a loop nest or buffer layout yet.
 - `tensor.generate` creates a tensor by running a region for each element.
 - `tensor.splat` broadcasts one scalar value to all elements of a tensor.
 
-### Shape And Type Operations
+### Shape and Type Operations
 
 - `tensor.dim` returns the size of one tensor dimension.
 - `tensor.rank` returns the rank of a tensor.
@@ -169,7 +171,7 @@ choosing a loop nest or buffer layout yet.
 - `tensor.expand_shape` expands rank using reassociation groups.
 - `tensor.collapse_shape` collapses rank using reassociation groups.
 
-### Element And Slice Operations
+### Element and Slice Operations
 
 - `tensor.extract` reads one scalar element from a ranked tensor.
 - `tensor.insert` returns a new tensor value with one scalar element inserted.
@@ -181,7 +183,7 @@ choosing a loop nest or buffer layout yet.
 - `tensor.pad` pads a tensor with a region-computed padding value.
 - `tensor.yield` yields a value from `tensor.generate` and `tensor.pad`.
 
-### Combining And Indexed Access Operations
+### Combining and Indexed Access Operations
 
 - `tensor.concat` concatenates tensors along a static dimension.
 - `tensor.gather` extracts multiple elements or slices from source coordinates.
@@ -235,7 +237,7 @@ Tensor transform dialect pattern descriptors:
 - `transform.type_conversion.tensor.cast_shape_dynamic_dims`: adds type
   converter materializations for shape-compatible `tensor.cast` operations.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 Common paths into `tensor`:
 
@@ -279,9 +281,9 @@ tensor.reshape / tensor.expand_shape / tensor.collapse_shape
 The implication is that `tensor` is usually not the final target. It is the
 value-semantic layer that lets the compiler delay memory-layout decisions.
 
-## Example IR
+## More examples
 
-### Shape Queries And Element Extraction
+### Shape Queries and Element Extraction
 
 ```mlir
 func.func @shape_and_element(%input: tensor<?x4xf32>, %i: index) -> (index, index, f32) {
@@ -323,7 +325,7 @@ func.func @slice_update(%src: tensor<8x16x4xf32>, %dest: tensor<16x32x8xf32>) ->
 
 The offsets, sizes, and strides describe the subset relationship.
 
-### Generating A Tensor
+### Generating a Tensor
 
 ```mlir
 func.func @generate(%m: index) -> tensor<?x4xf32> {
@@ -381,34 +383,38 @@ func.func @construct(%x: f32, %y: f32) -> (tensor<2xf32>, tensor<2xf32>) {
 `tensor.from_elements` builds from explicit elements. `tensor.splat` broadcasts
 one value.
 
-## Mental Model
+## Reverse the direction
 
-The `tensor` dialect means:
+Suppose a later operation replaces the three selected samples with
+corrected values. To splice them back into the original, use the
+same offset, size and stride on the destination.
 
-```text
-The compiler is still reasoning about whole shaped values, not concrete buffers.
+```mlir
+func.func @repair(%samples: tensor<16xf32>, %fix: tensor<3xf32>)
+    -> tensor<16xf32> {
+  %out = tensor.insert_slice %fix into %samples[4][3][4]
+      : tensor<3xf32> into tensor<16xf32>
+  return %out : tensor<16xf32>
+}
 ```
 
-Read tensor IR as a functional description of shaped data:
+The other thirteen positions must be preserved. Using `tensor.empty`
+as the destination would leave those positions unspecified. If a
+later user also reads the original sample at position 8, both the
+old and corrected values must remain available. That is precisely
+the [bufferization conflict](terminology/bufferization.md) that an
+in-place implementation must check.
 
-- This tensor has this shape.
-- This dimension is dynamic.
-- This value is a slice of that value.
-- This result is that destination with a logical update applied.
-- This pad or generate region describes element values.
-
-Later passes decide whether those values become allocations, views, loops,
-vector transfers, or target-specific memory operations.
-
-## Gotchas
+## Common mistakes
 
 - The tensor type is builtin; the `tensor` dialect provides operations on it.
 - Tensor values are immutable in the IR. Insertions return new values.
 - `tensor.empty` has unspecified contents. It is a shape/destination carrier,
   not a zero-initialized tensor.
 - `tensor.extract_slice` and `tensor.insert_slice` may rank-reduce or
-  rank-expand unit dimensions. This is useful but can be confusing.
-- Dynamic dimensions must be supplied where the result type contains `?`.
+  rank-expand unit dimensions. Check which size-one axes disappear before indexing the result.
+- For `tensor.empty`, provide one dynamic size operand per `?`, in
+  dimension order. Other operations may infer extents from their inputs.
 - `tensor.pad` and `tensor.generate` require `tensor.yield` in their regions.
 - `tensor.scatter` requires unique coordinates; incorrect uniqueness is
   undefined behavior.
@@ -417,22 +423,20 @@ vector transfers, or target-specific memory operations.
 - Tensor IR is usually an intermediate layer. Expect it to lower into `linalg`,
   `bufferization`, `memref`, `vector`, `spirv`, or target dialects.
 
-## Source Map
+## Source references
 
-Primary source files in the LLVM tree:
-
-- `mlir/include/mlir/Dialect/Tensor/IR/TensorBase.td`
-- `mlir/include/mlir/Dialect/Tensor/IR/TensorOps.td`
-- `mlir/include/mlir/Dialect/Tensor/TransformOps/TensorTransformOps.td`
-- `mlir/include/mlir/Dialect/Tensor/Transforms/Passes.td`
-- `mlir/lib/Dialect/Tensor/IR/`
-- `mlir/lib/Dialect/Tensor/Transforms/`
-- `mlir/lib/Dialect/Tensor/TransformOps/`
-- `mlir/lib/Conversion/TensorToLinalg/`
-- `mlir/lib/Conversion/TensorToSPIRV/`
+- [`mlir/include/mlir/Dialect/Tensor/IR/TensorBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Tensor/IR/TensorBase.td)
+- [`mlir/include/mlir/Dialect/Tensor/IR/TensorOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Tensor/IR/TensorOps.td)
+- [`mlir/include/mlir/Dialect/Tensor/TransformOps/TensorTransformOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Tensor/TransformOps/TensorTransformOps.td)
+- [`mlir/include/mlir/Dialect/Tensor/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Tensor/Transforms/Passes.td)
+- [`mlir/lib/Dialect/Tensor/IR/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Tensor/IR)
+- [`mlir/lib/Dialect/Tensor/Transforms/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Tensor/Transforms)
+- [`mlir/lib/Dialect/Tensor/TransformOps/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Tensor/TransformOps)
+- [`mlir/lib/Conversion/TensorToLinalg/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/TensorToLinalg)
+- [`mlir/lib/Conversion/TensorToSPIRV/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/TensorToSPIRV)
 
 Useful tests:
 
-- `mlir/test/Dialect/Tensor/`
-- `mlir/test/Conversion/TensorToLinalg/`
-- `mlir/test/Conversion/TensorToSPIRV/`
+- [`mlir/test/Dialect/Tensor/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Tensor)
+- [`mlir/test/Conversion/TensorToLinalg/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/TensorToLinalg)
+- [`mlir/test/Conversion/TensorToSPIRV/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/TensorToSPIRV)

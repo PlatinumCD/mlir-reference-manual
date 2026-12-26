@@ -1,62 +1,106 @@
 # torch-mlir `torch_c` Dialect
 
-The torch-mlir `torch_c` dialect is the TorchConversion dialect. It is a small bridge dialect used when torch-mlir moves from Torch types to backend-friendly MLIR types. Its name is short for "torch conversion"; the TableGen file notes that `torch_conversion` would be too verbose.
+Suppose a compiler pass replaces every PyTorch addition in a
+function with [Linalg](linalg.md). The math is ready. The caller,
+however, still passes a Torch tensor, and Linalg wants a builtin
+tensor. Should this one rewrite also convert the caller, its
+callers, and every branch through which the tensor might travel?
 
-For a beginner, the important idea is that `torch_c` is not the dialect that represents PyTorch operators. That is the much larger `torch` dialect. The `torch_c` dialect lives at the boundary between Torch IR and backend IR. It says, explicitly and temporarily, "this value is crossing from a Torch type to a builtin MLIR type" or "this value is crossing back."
+[Torch-MLIR](torch-mlir-torch.md) splits that job across passes.
+The `torch_c` dialect, called TorchConversion in the implementation,
+records the places where the two sides still disagree. Most of
+these operations are **materializations**: an explicit way to
+supply a value of the type the next operation expects. Seeing
+one doesn't mean a tensor was copied, moved to a GPU, or rounded
+to a different precision.
 
-This matters because torch-mlir is organized around a backend contract. The frontend imports and normalizes PyTorch into the `torch` dialect. Backends such as Linalg-on-Tensors, TOSA, and StableHLO want builtin tensors and ordinary MLIR scalar types. `torch_c` provides the materialization operations that make this type conversion legal, inspectable, and removable.
+## Stop the pipeline at three points
 
-## Operation Inventory
+Run the first conversion on
+[scaled-bias.mlir](../examples/ecosystem/scaled-bias.mlir).
 
-The `torch_c` dialect defines these operations:
-
-```text
-torch_c.to_builtin_tensor
-torch_c.from_builtin_tensor
-torch_c.to_i1
-torch_c.from_i1
-torch_c.to_i64
-torch_c.from_i64
-torch_c.to_f64
-torch_c.from_f64
-torch_c.i64_to_generator
-torch_c.generator_to_i64
-torch_c.get_next_seed
+```bash
+f=examples/ecosystem/scaled-bias.mlir
+torch-mlir-opt "$f" --convert-torch-to-linalg
 ```
 
-The dialect does not define its own types in this checkout. Instead, it converts between existing Torch types and builtin MLIR types:
+Start at the arguments and follow them into `linalg.generic`.
+Two `torch_c.to_builtin_tensor` operations change the vocabulary
+from `!torch.vtensor` to `tensor`. At the end of the body,
+`torch_c.from_builtin_tensor` makes the sum acceptable to the
+original return statement. A caller still sees the original
+function signature. This is a legal **intermediate** program.
 
-```text
-!torch.vtensor      <-> tensor
-!torch.bool         <-> i1
-!torch.int          <-> i64
-!torch.float        <-> f64
-!torch.Generator    <-> i64
+Next change the public type:
+
+```bash
+torch-mlir-opt "$f" \
+  --pass-pipeline='builtin.module(func.func(convert-torch-to-linalg),torch-func-backend-type-conversion)'
 ```
 
-Most `torch_c` operations are pure. `torch_c.get_next_seed` is intentionally not pure because it models advancing a global random seed.
+The signature now uses builtin tensors. In this example the
+number of adapters can actually **increase**: one materialization
+rebuilds the old argument type for existing users, and the one we
+saw earlier immediately converts it back. A pair is an invitation
+to check whether both sides now agree. It is not evidence of two
+runtime copies.
 
-## Tensor Boundary Ops
+Finally convert the scalar part as well and finalize the types:
 
-`torch_c.to_builtin_tensor` converts a value-semantic Torch tensor, `!torch.vtensor`, into a builtin MLIR `tensor`. It only accepts `!torch.vtensor`, not the non-value-semantic Torch tensor type. That distinction matters: `!torch.vtensor` is immutable and non-aliased, so it can safely map to MLIR's value-semantics tensor world.
+```bash
+torch-mlir-opt "$f" \
+  --pass-pipeline='builtin.module(func.func(convert-torch-to-linalg,convert-torch-to-arith),torch-func-backend-type-conversion,func.func(torch-finalizing-backend-type-conversion,canonicalize,cse))'
+```
+
+The adapters disappear. The `func.func(...)` nesting matters:
+the module pass changes calls and signatures together, while the
+finalizer visits individual function bodies. This is a deliberately
+small pipeline for one function, not the full Torch backend.
+
+Omit `convert-torch-to-arith` from that last command. On the
+tested build, finalization rejects `torch.constant.int`. The
+floating-point multiplication already has a builtin constant, but
+the earlier partial conversion left a Torch constant in the body.
+Look at the **first illegal operation** in a diagnostic like this.
+Adding more tensor conversions will not lower a scalar.
+
+## Where conversion stops
+
+```mlir
+func.func @wrap(%x: !torch.vtensor<[3,?],si8>)
+    -> !torch.vtensor<[3,?],si8> {
+  %v = torch_c.to_builtin_tensor %x :
+      !torch.vtensor<[3,?],si8> -> tensor<3x?xi8>
+  %r = torch_c.from_builtin_tensor %v :
+      tensor<3x?xi8> -> !torch.vtensor<[3,?],si8>
+  return %r : !torch.vtensor<[3,?],si8>
+}
+```
+
+In the wrapper, `si8` becomes `i8` without changing the eight
+bits. Subsequent arithmetic still needs the right signed or
+unsigned interpretation. Change both builtin annotations to
+`tensor<3x?xi16>`. The verifier rejects the first adapter:
+widening the elements would require a real computation. A type
+converter can't choose whether to extend a sign bit or fill
+with zeros on your behalf.
+
+## Operation reference
+
+::: {.op-index dialect="torch_c"}
+:::
+
+## Tensor adapters
+
+`torch_c.to_builtin_tensor` converts a value-semantic Torch tensor, `!torch.vtensor`, into a builtin MLIR `tensor`. It only accepts `!torch.vtensor`, not the non-value-semantic Torch tensor type. Physical storage may still be shared as long as no observable mutation breaks the value semantics.
 
 `torch_c.from_builtin_tensor` does the opposite conversion. It wraps a builtin `tensor` back into a `!torch.vtensor` when a conversion pattern still needs to return a Torch-typed value.
 
 Both operations verify that the operand and result agree on rank, shape, and element type. For integer tensors, the verifier compares integer bit width but does not require signedness to match exactly. This is deliberate because different backends have different expectations about signed, unsigned, and signless integer tensors.
 
-For example:
-
-```mlir
-%0 = torch_c.to_builtin_tensor %arg0
-  : !torch.vtensor<[3,?],si8> -> tensor<3x?xi8>
-
-%1 = torch_c.from_builtin_tensor %0
-  : tensor<3x?xi8> -> !torch.vtensor<[3,?],si8>
-```
-
 These operations also fold constants. A `torch.vtensor.literal` can fold through `to_builtin_tensor` into an `arith.constant`, and an `arith.constant` tensor can fold through `from_builtin_tensor` into a Torch value tensor literal when the types line up.
 
-## Scalar Boundary Ops
+## Scalar and generator adapters
 
 `torch_c.to_i1` converts `!torch.bool` to `i1`, and `torch_c.from_i1` converts `i1` back to `!torch.bool`.
 
@@ -68,7 +112,7 @@ These operations also fold constants. A `torch.vtensor.literal` can fold through
 
 The bool, int, and float conversions implement folders for constant values. In simple cases, canonicalization can remove a round trip such as `from_i64` followed by `to_i64`, or fold a Torch constant through the conversion into a builtin MLIR constant.
 
-## Random Seed Op
+## Seed state
 
 `torch_c.get_next_seed` returns an `i64` seed and has side effects. It is used by random lowering paths when torch-mlir needs an explicit seed value for backend IR.
 
@@ -94,7 +138,7 @@ For value tensors, the default path converts integer element types to signless b
 
 The type converter also registers materializations. If a converted function body still has a producer of `!torch.vtensor` where the new type should be a builtin tensor, the converter can insert `torch_c.to_builtin_tensor`. If a remaining Torch operation needs a `!torch.vtensor` but the surrounding value has already become a builtin `tensor`, it can insert `torch_c.from_builtin_tensor`. The same idea applies to bool, int, float, and generator conversions.
 
-## Transformations And Passes
+## Transformations and Passes
 
 The main TorchConversion passes are:
 
@@ -157,9 +201,9 @@ These verifier passes are not lowering passes. They are contract checks. Their j
 
 The source comments describe these as one-off conversions that should not be treated as default lowering flow until they are more mature. For readers, they are still useful examples of how `torch_c` helps a conversion pattern move from Torch operator space to backend tensor space.
 
-## Conversion To MLProgram
+## Conversion to MLProgram
 
-The pass `convert-torch-conversion-to-mlprogram` handles recognized TorchConversion operations that need `ml_program` support. In this checkout, the important case is `torch_c.get_next_seed`.
+The pass `convert-torch-conversion-to-mlprogram` handles recognized TorchConversion operations that need `ml_program` support. Here it handles `torch_c.get_next_seed`.
 
 The pass makes `torch_c.get_next_seed` illegal, adds a conversion pattern, and applies it inside functions. The replacement uses:
 
@@ -175,10 +219,50 @@ ml_program.global_store
 
 The resulting program has explicit mutable seed state in MLProgram form. That is much closer to what a backend can lower or interpret than an abstract `torch_c.get_next_seed` operation.
 
-## When To Use It
+## The operation that cannot cancel
 
-Use `torch_c` when writing or debugging torch-mlir lowering passes that sit at the boundary between the `torch` dialect and backend dialects. If you see a `torch_c.to_builtin_tensor`, the program is moving from `!torch.vtensor` to builtin `tensor`. If you see `torch_c.from_builtin_tensor`, some remaining Torch-typed operation still expects a Torch value tensor.
+[Two seed requests](../examples/ecosystem/two-draws.mlir) have
+exactly the same name, inputs and result types.
 
-Do not use `torch_c` to model PyTorch computation. Operations such as `aten.add`, `aten.matmul`, list construction, module state, and PyTorch control flow belong in the `torch` dialect and its lowering passes. The `torch_c` dialect is for type and state materialization during conversion.
+```mlir
+func.func @two_draws() -> (i64, i64) {
+  %x = torch_c.get_next_seed : () -> i64
+  %y = torch_c.get_next_seed : () -> i64
+  return %x, %y : i64, i64
+}
+```
 
-The main implication is that `torch_c` operations should usually disappear before final backend IR. They are helpful while the program is partially converted, but a completed backend pipeline should either erase them with finalizing backend type conversion or lower special cases such as `get_next_seed` to a concrete state dialect. When `torch_c` remains late in a pipeline, it usually means the conversion is incomplete or a backend boundary has not been finalized.
+Predict whether common subexpression elimination can reuse `%x`
+for `%y`. Then expose the state that settles the question:
+
+```bash
+torch-mlir-opt examples/ecosystem/two-draws.mlir \
+  --cse --convert-torch-conversion-to-mlprogram -o draws.mlir
+iree-compile draws.mlir --iree-hal-target-backends=vmvx -o draws.vmfb
+iree-run-module --module=draws.vmfb --device=local-task \
+  --function=two_draws
+```
+
+In the generated [MLProgram](ml_program.md), find a mutable
+global initialized to zero. Each draw loads it, computes
+`old * 6364136223846793005 + 1442695040888963407` in 64-bit
+integer arithmetic, and stores the updated state. On the first
+call in a fresh module instance, the two results are
+`1442695040888963407` and `1876011003808476466`. The second
+load sees the first store.
+
+Identical syntax wasn't enough to make the draws interchangeable.
+By contrast, an adapter and its inverse can disappear once the
+types and users agree. When inspecting leftover `torch_c`
+operations, ask whether the operation **describes a value in
+another type** or **changes what the next operation will see**.
+Only the first issue is solved by type finalization alone.
+
+## Sources and tests
+
+- [Dialect definitions](https://github.com/llvm/torch-mlir/blob/31c2d8c91f22d7f1e62b9d8dac2b0e67ad29d3b1/include/torch-mlir/Dialect/TorchConversion/IR/TorchConversionOps.td)
+- [Shape and element type verification](https://github.com/llvm/torch-mlir/blob/31c2d8c91f22d7f1e62b9d8dac2b0e67ad29d3b1/lib/Dialect/TorchConversion/IR/TorchConversionOps.cpp)
+- [Type converters and materializations](https://github.com/llvm/torch-mlir/blob/31c2d8c91f22d7f1e62b9d8dac2b0e67ad29d3b1/lib/Dialect/TorchConversion/Transforms/BackendTypeConversion.cpp)
+- [Function and call conversion tests](https://github.com/llvm/torch-mlir/blob/31c2d8c91f22d7f1e62b9d8dac2b0e67ad29d3b1/test/Dialect/TorchConversion/func-backend-type-conversion.mlir)
+- [What finalization can erase](https://github.com/llvm/torch-mlir/blob/31c2d8c91f22d7f1e62b9d8dac2b0e67ad29d3b1/test/Dialect/TorchConversion/finalizing-backend-type-conversion.mlir)
+- [State update for seed generation](https://github.com/llvm/torch-mlir/blob/31c2d8c91f22d7f1e62b9d8dac2b0e67ad29d3b1/lib/Conversion/TorchConversionToMLProgram/TorchConversionToMLProgram.cpp)

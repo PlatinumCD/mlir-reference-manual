@@ -1,34 +1,87 @@
 # CIRCT `dc` Dialect
 
-The CIRCT `dc` dialect is the Dynamic Control dialect. It represents latency-insensitive control flow using tokens and FIFO-like channel semantics, while keeping data values separate unless data is needed to steer control.
+One sensor reading goes to a display and a recorder. The display
+accepts it immediately. The recorder is stalled. On the next edge
+the display is still ready. **What prevents it from displaying the
+same sample twice?**
 
-For a beginner, the useful mental model is this: `dc` is a control-flow network dialect. A `!dc.token` means "a control event can happen." A `!dc.value<T>` means "a value of type `T` travels with a control token." Operations such as join, fork, branch, select, merge, source, sink, buffer, pack, and unpack build a dynamic control network.
+Duplicating the eight data wires is easy. Duplicating the
+*transaction* is different: each receiver must accept it exactly
+once. CIRCT's DC dialect separates the event (a token) from the
+bits attached to the event (the payload). That lets the compiler
+rewrite synchronization without cloning the entire data path.
 
-The local checkout defines 12 `dc` operations, two custom types, and 5 DC-related transformation or conversion passes.
+## Use one value twice
 
-## When DC Is Important
+[fork.mlir](../examples/circt/fork.mlir) is deliberately short.
+There is no explicit register, comparison or arithmetic.
 
-`dc` is important when CIRCT is lowering or optimizing dataflow-style hardware where control and data should be explicit but separate. It is closely related to the Handshake dialect, but it is more strictly focused on control. The rationale describes DC as modeling independent, unsynchronized processes that communicate through FIFO channels.
+```mlir
+hw.module @Split(in %clk: !seq.clock {dc.clock}, in %rst: i1 {dc.reset},
+                 in %v: !dc.value<i8>,
+                 out first: !dc.value<i8>, out second: !dc.value<i8>) {
+  hw.output %v, %v : !dc.value<i8>, !dc.value<i8>
+}
+```
 
-Use this dialect when you need to answer questions like:
+In DC, using `%v` twice means both outputs must get each transaction.
+In [ESI](circt-esi.md), an ordinary ready/valid channel result
+cannot simply be consumed twice. We need to make the distribution
+policy explicit before moving between those representations.
 
-- Which parts of a dataflow program are pure control?
-- Where are data values wrapped in a latency-insensitive channel?
-- Where does a condition choose between control paths?
-- Where does the IR synchronize multiple tokens?
-- Are fork and sink operations implicit or explicitly materialized?
-- Has Handshake IR been lowered to DC?
-- Has DC been lowered to ESI, HW, Comb, or Seq?
+```bash
+circt-opt examples/circt/fork.mlir --dc-materialize-forks-sinks \
+  -o forked.mlir
+```
 
-You usually inspect DC when studying Handshake lowering, latency-insensitive control networks, or the bridge from high-level dataflow IR into ESI-backed hardware channels.
+The module body now has this shape:
 
-## Why It Is Needed
+```mlir
+%t, %data = dc.unpack %v : !dc.value<i8>
+%copies:2 = dc.fork [2] %t
+%a = dc.pack %copies#0, %data : i8
+%b = dc.pack %copies#1, %data : i8
+hw.output %a, %b : !dc.value<i8>, !dc.value<i8>
+```
 
-The Handshake dialect gives control semantics to all SSA values. That is useful, but it also means data and control are tightly coupled everywhere. DC deliberately separates them. A token can express control without carrying payload data. A `!dc.value<T>` carries data only when needed.
+Only the token forks. Both pack operations can refer to the same
+`i8` payload because sampling an ordinary wire does not consume it.
+The two token results express separate obligations. A `dc.join`
+would solve the opposite problem: wait for **all** required input
+events before producing one new event.
 
-This separation makes it easier to optimize the control side independently from the data side. Joins, branches, selects, merges, buffers, forks, and sinks can be simplified as control operations. Data-side arithmetic can remain in other dialects such as `arith`, `comb`, or `hw`, then be packed into or unpacked from `!dc.value` channels where control needs it.
+## Find the two bits of state
 
-The implication is that DC is not just a hardware-ready netlist. The rationale explicitly says DC does not imply one implementation. A DC value could be implemented by ready/valid hardware, FIFO interfaces, software queues, RPC, or another streaming protocol. In the current CIRCT lowering path, ESI is used to implement the latency-insensitive hardware protocol.
+```bash
+circt-opt forked.mlir --lower-dc-to-hw --lower-esi-ports \
+  --lower-esi-to-hw --canonicalize -o fork-hw.mlir
+```
+
+Look for two `seq.compreg` operations called `emitted_0` and
+`emitted_1`. Each remembers whether its receiver already took the
+current transaction. Neither stores the eight-bit payload. The
+sender is responsible for keeping that payload stable until the
+fork finishes. This is why we identified the clock and reset
+arguments, even though the original module body was just `hw.output`.
+
+Read each row of this trace as one rising edge after reset. A
+receiver takes a value only when its valid and ready bits are both
+high. The sender may advance only when the fork accepts its input.
+
+| Offered | First ready | Second ready | First takes | Second takes | Sender advances? |
+|--:|--:|--:|:--|:--|:--|
+| 42 | 1 | 0 | 42 | Nothing | No |
+| 42 | 1 | 0 | Nothing | Nothing | No |
+| 42 | 1 | 1 | Nothing | 42 | Yes |
+| 7 | 1 | 1 | 7 | 7 | Yes |
+| 9 | 0 | 1 | Nothing | 9 | No |
+| 9 | 1 | 0 | 9 | Nothing | Yes |
+
+On the second edge the first receiver is ready but its valid is
+suppressed. On the last edge the sender can advance **even though
+the second receiver is no longer ready**: its earlier acceptance
+is remembered. Simply ANDing the two ready signals would miss that
+case and could wait forever if the receivers alternate.
 
 ## Types
 
@@ -40,18 +93,12 @@ DC defines two custom types.
 
 All DC-typed values have latency-insensitive semantics and FIFO ordering. Thinking of them as channels is usually the right mental model. A channel may be buffered without changing the logical program behavior, and the order of transactions is preserved.
 
-## Operation Inventory
+## Operation reference
 
-This checkout defines 12 `dc` operations.
+::: {.op-index dialect="dc"}
+:::
 
-### Buffering, Forking, And Sinking
-
-```text
-dc.buffer
-dc.fork
-dc.sink
-dc.source
-```
+### Buffering, Forking, and Sinking
 
 `dc.buffer` buffers a `!dc.token` or `!dc.value<T>` channel. The operation has a size attribute and optional initial values. The dialect itself does not define the exact implementation as cycles, stages, or storage cells; lowering decides how a buffer becomes hardware or another protocol.
 
@@ -61,14 +108,7 @@ dc.source
 
 `dc.source` always produces a token. It is useful for introducing a control source into a graph.
 
-### Synchronization And Routing
-
-```text
-dc.join
-dc.branch
-dc.select
-dc.merge
-```
+### Synchronization and Routing
 
 `dc.join` synchronizes multiple incoming tokens and emits one outgoing token. It is commutative and has canonicalization support. In a dataflow graph, a join says that several control events must all be ready before the next event proceeds.
 
@@ -78,12 +118,7 @@ dc.merge
 
 `dc.merge` deterministically selects one of two incoming tokens and emits a `!dc.value<i1>` saying which input was selected. If both tokens are ready at the same time, the first input has priority. This deterministic behavior is important because DC intentionally does not lower nondeterministic Handshake merge behavior.
 
-### Packing And Unpacking Data
-
-```text
-dc.pack
-dc.unpack
-```
+### Packing and Unpacking Data
 
 `dc.pack` combines a `!dc.token` with a regular data value and produces a `!dc.value<T>`. This is common when a data-dependent control decision needs a condition value, such as producing a `!dc.value<i1>` for `dc.branch` or `dc.select`.
 
@@ -93,26 +128,15 @@ The pack/unpack pair is the main way DC keeps data and control separate without 
 
 ### ESI Boundary Operations
 
-```text
-dc.to_esi
-dc.from_esi
-```
-
 `dc.to_esi` converts a DC-typed value to an ESI channel. `dc.from_esi` converts an ESI channel back to a DC-typed value.
 
 These operations mark the boundary between the abstract DC control language and the ESI channel implementation used by CIRCT's hardware lowering path.
 
 ### Complete Op List
 
-For reference, the exact DC operation names in this checkout are:
+For reference, the exact DC operation names in this revision are:
 
-```text
-dc.branch, dc.buffer, dc.fork, dc.from_esi, dc.join, dc.merge, dc.pack, dc.select, dc.sink, dc.source, dc.to_esi, dc.unpack
-```
-
-## Transformations And Conversions
-
-The local checkout defines 5 DC-related passes.
+## Transformations and conversions
 
 `dc-materialize-forks-sinks` inserts explicit `dc.fork` and `dc.sink` operations so that all DC-typed values have exactly one use. For a `!dc.value<T>`, the implementation unpacks the value, forks or sinks the token, and repacks the payload with the forked token where needed. This is useful for lowerings that want an explicit one-consumer discipline.
 
@@ -124,47 +148,34 @@ The local checkout defines 5 DC-related passes.
 
 `lower-dc-to-hw` lowers DC to ESI, HW, Comb, and Seq operations. DC values are converted into ESI channels. `!dc.value<T>` becomes an ESI channel carrying the hardware-compatible form of `T`, and `!dc.token` becomes a zero-width ESI channel. When the IR contains clocked operations such as buffers or forks, the parent function-like operation must provide clock and reset arguments marked with `dc.clock` and `dc.reset`.
 
-The exact pass names covered in this chapter are:
+The Kanagawa pipeline also has `kanagawa-convert-handshake-to-dc` for dataflow methods.
 
-```text
-dc-dematerialize-forks-sinks, dc-materialize-forks-sinks, dc-print-dot, lower-dc-to-hw, lower-handshake-to-dc
+## Run the stalled transaction
+
+```bash
+firtool fork-hw.mlir --format=mlir --verilog --strip-debug-info \
+  --lowering-options=svVarDeclStyle=logic -o Split.sv
+iverilog -g2012 -s tb -o fork-sim Split.sv examples/circt/fork-tb.sv
+vvp fork-sim
 ```
 
-## What It Implies
+The [testbench](../examples/circt/fork-tb.sv) checks each transfer
+before updating the registers. Both consumers get 42, 7 and 9
+exactly once. As a diagnostic exercise, remove just the `{dc.clock}`
+attribute from a scratch copy and repeat the two conversion commands.
+The materialization still describes the correct token graph, but the
+hardware lowering cannot place the fork's state. An argument named
+`clk` is not a substitute for the marked argument.
 
-Seeing `!dc.token` means the IR is carrying pure control. There is no payload data, only a latency-insensitive transaction.
+The same separation appears when lowering [Handshake](circt-handshake.md).
+If a computation appears twice, ask whether the data needs to be
+computed twice or whether a single result merely has two delivery
+obligations. That distinction determines where state belongs.
 
-Seeing `!dc.value<T>` means a payload value is attached to a control token. Use `dc.unpack` to find the payload and token separately, and `dc.pack` to find where a payload joins control.
+## Sources and tests
 
-Seeing `dc.join` means several control events must synchronize. Seeing `dc.branch` or `dc.select` means a `!dc.value<i1>` controls which path transacts.
-
-Seeing `dc.merge` means two control paths compete deterministically. The first input wins if both are available.
-
-Seeing missing explicit `dc.fork` or `dc.sink` operations is not automatically a bug. DC values have implicit fork and sink semantics. Materialization passes insert explicit operations only when needed by a later lowering or analysis.
-
-Seeing `dc.to_esi` or `dc.from_esi` means the IR is crossing between DC's abstract control-channel model and ESI's hardware channel model.
-
-## How To Read DC IR
-
-Start by identifying the types. A `!dc.token` value is control-only. A `!dc.value<i32>` value carries both a control transaction and an `i32` payload.
-
-Then trace pack and unpack operations. They show where data enters or leaves the control network.
-
-Next, inspect control structure. Joins synchronize, forks duplicate control, branches split control based on a condition, selects choose one incoming control path, and merges combine competing paths deterministically.
-
-Finally, check whether fork and sink operations are explicit. If they are not present, remember that DC still permits multiple uses and zero uses. If they are present, a materialization pass probably prepared the IR for a lowering that requires explicit channel fanout and consumption.
-
-## Minimal Example
-
-This simplified fragment branches a control token using a boolean payload:
-
-```mlir
-%start = dc.source
-%cond = arith.constant true
-%cond_value = dc.pack %start, %cond : i1
-%true_token, %false_token = dc.branch %cond_value
-%joined = dc.join %true_token
-dc.sink %false_token
-```
-
-Read this as "create a control event, attach a boolean condition, send the event down one branch, join the selected path, and explicitly discard the unselected path." In many DC stages, the sink could be implicit. If a lowering wants one-use explicitness, `dc-materialize-forks-sinks` will make that structure visible.
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/DC/DC.td)
+- [Implicit copies and unused values](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/DC/materialize-forks-sinks.mlir)
+- [How tokens become channels and registers](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/DCToHW/basic.mlir)
+- [From Handshake to control and data](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/HandshakeToDC/basic.mlir)
+- [Local simplifications](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/DC/canonicalization.mlir)

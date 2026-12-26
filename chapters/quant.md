@@ -1,123 +1,108 @@
 # `quant` Dialect
 
-## Beginner Summary
+A model stores the byte 5 in a tensor. The corresponding activation
+is exactly zero. Is the model corrupt? Not if the tensor uses 5 as
+its **zero point**. Copy the same bytes into a tensor with a
+different zero point and you change what the model computes without
+changing a single bit of storage.
 
-The `quant` dialect represents quantized values.
+The `quant` dialect keeps this numerical interpretation in the type.
+It lets a compiler distinguish moving integer codes, converting
+floating-point values to codes, and reconstructing the numbers
+those codes stand for. Losing that distinction can shift every value
+in a model, including the padding around an image.
 
-Quantization is the compiler technique of replacing high precision values,
-usually floating-point values, with smaller storage values, usually integers or
-compact floating-point encodings. A model might compute as if it has `f32`
-values, but store some tensors as `i8`, `u8`, `i16`, `f8`, or a table-based
-format. The compiler needs to know both views:
+## Decode four values
 
-- the expressed value, such as `f32`
-- the stored value, such as `i8`
-- the scale and zero point that relate the two
-- the axis or block where those parameters apply
-
-`quant` is the dialect that carries that information in MLIR.
-
-Unlike many dialects, `quant` is mostly type-centered. It has only three
-operations:
-
-- `quant.qcast`, which converts expressed values to quantized values
-- `quant.dcast`, which converts quantized values back to expressed values
-- `quant.scast`, which reinterprets quantized values as their storage type, or
-  storage values as their quantized type
-
-The main idea is simple:
-
-```text
-expressed_value = (stored_value - zero_point) * scale
-```
-
-The type tells the compiler what `stored_value`, `zero_point`, and `scale` mean.
-The ops say where a value crosses between the expressed, quantized, and raw
-storage views.
-
-## Why This Dialect Exists
-
-MLIR needs a way to represent quantized tensors before they become ordinary
-integer tensors.
-
-Without a quant dialect, a compiler would have to choose between two bad
-representations:
-
-- keep quantized values as floats and lose the storage layout that a real
-  deployment target will use
-- lower immediately to integers and lose the numerical meaning of the original
-  model
-
-`quant` keeps both pieces of information available. A tensor can have an element
-type like this:
+In [codes.mlir](../examples/codes.mlir), each signed eight-bit code
+represents a multiple of 0.25. Code 5 is the origin. The type alias
+`!q` keeps the function readable.
 
 ```mlir
-!quant.uniform<i8:f32, 2.0:10>
+!q = !quant.uniform<i8:f32, 0.25:5>
+
+func.func @restore(%codes: tensor<4xi8>) -> tensor<4xf32> {
+  %with_scale = quant.scast %codes : tensor<4xi8> to tensor<4x!q>
+  %values = quant.dcast %with_scale : tensor<4x!q> to tensor<4xf32>
+  return %values : tensor<4xf32>
+}
 ```
 
-That type says:
+`quant.scast` crosses from the raw storage type into the quantized
+type without changing the codes. `quant.dcast` does arithmetic. It
+subtracts the zero point and multiplies by the scale, producing
+ordinary floating-point values.
 
-- storage is 8-bit signed integer
-- the value being approximated is `f32`
-- the scale is `2.0`
-- the zero point is `10`
+| Stored code | After subtracting 5 | Expressed value |
+|---|---|---|
+| -3 | -8 | -2.0 |
+| 0 | -5 | -1.25 |
+| 5 | 0 | 0.0 |
+| 9 | 4 | 1.0 |
 
-That is enough information for later passes to generate integer arithmetic,
-runtime calls, target-specific instructions, or storage-only ABI boundaries.
+Suppose a convolution expects padding with real zeros. Initializing
+the border bytes to zero would supply -1.25 around every edge.
+Filling them with code 5 supplies the requested zeros. This is a
+good test case because an image can look almost right away from the
+border while the padding bug persists.
 
-The dialect is especially important for machine-learning compiler pipelines.
-Quantized neural networks often store weights and activations in low precision
-formats while preserving enough metadata to dequantize, requantize, validate,
-or transform the computation.
+## Inspect the arithmetic that replaces the casts
 
-## When It Matters
+```bash
+mlir-opt examples/codes.mlir --lower-quant-ops
+mlir-opt examples/codes.mlir --lower-quant-ops --canonicalize
+```
 
-The `quant` dialect matters when a compiler pipeline needs to preserve
-quantization semantics.
+The first output still has storage casts. One attaches the
+interpretation and another exposes the raw representation for the
+expanded computation. In the second output those inverse casts
+cancel. Look for three operations in order.
 
-Common situations include:
+1. `arith.sitofp` interprets each stored byte as a signed integer
+   and converts it to `f32`.
+2. `arith.subf` subtracts a tensor filled with 5.0.
+3. `arith.mulf` multiplies by a tensor filled with 0.25.
 
-- importing a quantized ML model
-- representing quantized tensor types in TOSA or other model-level IR
-- lowering fake-quantized training artifacts into deployment quantization
-- changing a function ABI from quantized types to storage types
-- expanding quantize and dequantize operations into arithmetic
-- deciding whether a tensor is per-tensor, per-axis, or blockwise quantized
-- preserving calibration ranges before final quantization choices are made
-- representing lookup-table based compressed formats such as quantile encodings
+The order avoids a narrow subtraction. For code -128, subtracting
+5 in an eight-bit signed container could not represent -133.
+Performing the subtraction in `f32` keeps that intermediate intact.
+An integer-only rewrite would have to account for this range as
+well.
 
-It matters most before the final low-level code generation stage. Once the
-compiler commits to ordinary integer or floating-point operations, the high
-level quantization type usually disappears.
+## Reverse the mapping carefully
 
-## When To Use It
+To encode 1.0, divide by 0.25 and add 5. This gives code 9.
+To encode 1.125 the same calculation gives 9.5. No byte stores half
+a code. A pipeline must decide how to round. Depending on the
+chosen rule, reconstructing the result might give 1.0 or 1.25.
+The [cast definitions](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Quant/IR/QuantOps.td)
+leave rounding choices to the lowering. Do not silently assume a
+tie-breaking rule when comparing two runtimes.
 
-Use `quant` when a value is not merely an integer, but an integer with numerical
-meaning relative to some expressed type.
+The full signed byte range here represents values from -33.25 to
+30.5. An input of 40 is outside that range. Distinguish the
+error from rounding between two representable neighbors from the
+error of saturating at a storage bound. A smaller scale improves
+resolution but covers a smaller interval for the same codes.
 
-Good uses:
+## When a single scale is a poor fit
 
-- a tensor of `i8` values that represents `f32` model activations
-- a tensor with one scale per channel
-- a blockwise-quantized tensor where each block has separate parameters
-- a function boundary that still uses quantized tensor types
-- an explicit point where the IR quantizes or dequantizes a value
+Imagine two output channels whose typical magnitudes are 0.02 and
+20. A shared spacing of 0.25 leaves little detail in the first
+channel. A per-axis type can supply a separate scale and zero point
+for each channel. The gain in precision comes with a new indexing
+obligation. If a transformation transposes the channel axis, it must
+carry the parameters to the right axis too.
 
-Avoid using `quant` when:
+Choose `quant` when that relationship needs to survive optimization.
+At a raw integer interface, use the exact storage type and document
+how the other side recovers its parameters. A byte buffer alone
+cannot tell the receiving program which of the numbers in the table
+is zero.
 
-- the integer is just an integer and does not approximate another type
-- the scale and zero point are already irrelevant
-- the target ABI requires plain integer tensors only
-- the computation has already been lowered to arithmetic that no longer needs
-  quantized element types
+## Core concepts
 
-In a typical MLIR pipeline, `quant` is a middle-level representation. It is
-high enough to preserve model semantics, but low enough that lowering passes can
-turn casts into `arith`, `linalg`, `shape`, and `tensor` operations.
-
-## Core Concepts
-
-### Expressed Type And Storage Type
+### Expressed Type and Storage Type
 
 A quantized type always relates two views of a value.
 
@@ -136,7 +121,7 @@ For example:
 
 This says that values are stored using `i8`, but they express `f32` values.
 
-### Scale And Zero Point
+### Scale and Zero Point
 
 Uniform affine quantization uses this relationship:
 
@@ -261,7 +246,7 @@ uses a table of floating-point values. The stored value indexes the table.
 
 This is useful for formats such as NF4-style weight compression.
 
-### Casts Are Semantic Boundaries
+### Casts are Semantic Boundaries
 
 The three operations in this dialect mark view changes:
 
@@ -277,6 +262,9 @@ the scale or zero point. `quant.qcast` and `quant.dcast` are the operations that
 perform numerical conversion.
 
 ## Operations
+
+::: {.op-index dialect="quant"}
+:::
 
 The `quant` dialect defines three operations.
 
@@ -351,7 +339,7 @@ encoded in the quantized type.
 `quant.scast` is often left behind by `lower-quant-ops` as the boundary between
 quantized semantic values and plain storage values.
 
-## Attributes And Types
+## Attributes and Types
 
 `quant` is mostly about types. The operation inventory is small because the
 type inventory carries most of the information.
@@ -483,9 +471,9 @@ the quantized type.
 This is useful near ABI boundaries, where callers and callees must exchange
 ordinary storage values rather than MLIR quantized element types.
 
-## Conversions / Lowering Paths
+## Conversions and lowering
 
-### Quantized Types To Storage Types
+### Quantized Types to Storage Types
 
 `QuantizedType` provides helpers that convert between:
 
@@ -547,7 +535,7 @@ It changes function signatures, calls, and returns to storage types while
 inserting `quant.scast` materializations as needed. This pass does not lower
 all quant operations to arithmetic. Its job is ABI cleanup.
 
-### Relationship To Other Dialects
+### Relationship to Other Dialects
 
 `quant` frequently appears next to ML dialects such as `tosa`, but it is not
 limited to one source dialect. Its lowering passes depend on core MLIR dialects
@@ -560,9 +548,9 @@ quant.qcast / quant.dcast
   -> target-specific IR
 ```
 
-## Example IR
+## More examples
 
-### Scalar Quantize And Dequantize
+### Scalar Quantize and Dequantize
 
 ```mlir
 !qalias = !quant.uniform<i8:f32, 2.0:10>
@@ -591,7 +579,7 @@ func.func @per_axis(%x : tensor<2x3xf32>) -> tensor<2x3x!qaxis> {
 The `:1` selects dimension 1 as the channel dimension. Since the tensor shape
 is `2x3`, the channel dimension has size 3, so the type provides three scales.
 
-### Storage Cast At A Boundary
+### Storage Cast at a Boundary
 
 ```mlir
 !qalias = !quant.uniform<i8:f32, 0.25>
@@ -634,37 +622,20 @@ func.func @sub_channel(%x : tensor<2x4xf32>) -> tensor<2x4x!qblock> {
 This assigns quantization parameters by block. Axis 0 uses block size 1 and
 axis 1 uses block size 2.
 
-## Mental Model
+## A test for a misplaced channel axis
 
-Think of `quant` as metadata plus crossing points.
+Take two channels with scales 0.5 and 0.25 and zero points zero.
+Give both channels the identical stored code 8. Their answers
+should be 4 and 2. A test that uses all-zero codes would hide a
+parameter swap. So would using identical scales. After a transpose,
+locate the two elements by their original channel identities and
+check those same expected values.
 
-The metadata is in the type:
+This is the quantized analogue of tracking coordinates through a
+[change of tensor shape](tensor.md). The values and the mapping
+from a coordinate to its parameters must move together.
 
-```text
-storage type
-expressed type
-scale
-zero point
-axis or block layout
-optional storage bounds
-```
-
-The crossing points are the ops:
-
-```text
-quant.qcast: expressed -> quantized
-quant.dcast: quantized -> expressed
-quant.scast: quantized <-> storage
-```
-
-A beginner mistake is to treat a quantized tensor as just an integer tensor.
-That loses the numerical contract. Another mistake is to treat it as just a
-float tensor. That loses the storage contract.
-
-`quant` exists so MLIR can keep both contracts until the pipeline is ready to
-lower one or both away.
-
-## Gotchas
+## Common mistakes
 
 - `quant.scast` is not `quant.dcast`. Storage casting does not multiply by
   scale or subtract zero point.
@@ -676,7 +647,8 @@ lower one or both away.
   dimension when that dimension is statically known.
 - Sub-channel quantization can be normalized to simpler forms. Do not assume a
   blockwise type will remain blockwise for the whole pipeline.
-- `lower-quant-ops` leaves `quant.scast` operations behind. This is expected.
+- `lower-quant-ops` may leave storage casts. Inverse pairs can fold
+  during cleanup, as they do in `@restore`.
 - Rounding behavior is not fully specified by `quant.qcast` itself. The final
   behavior depends on the lower-level operations or target chosen by the
   pipeline.
@@ -687,40 +659,38 @@ lower one or both away.
 - `!quant.calibrated` records ranges. It is not the same as a final uniform
   quantization decision.
 
-## Source Map
+## Source references
 
-Primary source files:
-
-- `mlir/include/mlir/Dialect/Quant/IR/QuantBase.td`
-- `mlir/include/mlir/Dialect/Quant/IR/QuantOps.td`
-- `mlir/include/mlir/Dialect/Quant/IR/QuantTypes.h`
-- `mlir/include/mlir/Dialect/Quant/IR/QuantDialectBytecode.td`
-- `mlir/lib/Dialect/Quant/IR/QuantOps.cpp`
-- `mlir/lib/Dialect/Quant/IR/QuantTypes.cpp`
-- `mlir/lib/Dialect/Quant/IR/TypeParser.cpp`
-- `mlir/lib/Dialect/Quant/IR/QuantDialectBytecode.cpp`
+- [`mlir/include/mlir/Dialect/Quant/IR/QuantBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Quant/IR/QuantBase.td)
+- [`mlir/include/mlir/Dialect/Quant/IR/QuantOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Quant/IR/QuantOps.td)
+- [`mlir/include/mlir/Dialect/Quant/IR/QuantTypes.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Quant/IR/QuantTypes.h)
+- [`mlir/include/mlir/Dialect/Quant/IR/QuantDialectBytecode.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Quant/IR/QuantDialectBytecode.td)
+- [`mlir/lib/Dialect/Quant/IR/QuantOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Quant/IR/QuantOps.cpp)
+- [`mlir/lib/Dialect/Quant/IR/QuantTypes.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Quant/IR/QuantTypes.cpp)
+- [`mlir/lib/Dialect/Quant/IR/TypeParser.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Quant/IR/TypeParser.cpp)
+- [`mlir/lib/Dialect/Quant/IR/QuantDialectBytecode.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Quant/IR/QuantDialectBytecode.cpp)
 
 Transform source files:
 
-- `mlir/include/mlir/Dialect/Quant/Transforms/Passes.td`
-- `mlir/lib/Dialect/Quant/Transforms/LowerQuantOps.cpp`
-- `mlir/lib/Dialect/Quant/Transforms/NormalizeQuantTypes.cpp`
-- `mlir/lib/Dialect/Quant/Transforms/StripFuncQuantTypes.cpp`
+- [`mlir/include/mlir/Dialect/Quant/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Quant/Transforms/Passes.td)
+- [`mlir/lib/Dialect/Quant/Transforms/LowerQuantOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Quant/Transforms/LowerQuantOps.cpp)
+- [`mlir/lib/Dialect/Quant/Transforms/NormalizeQuantTypes.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Quant/Transforms/NormalizeQuantTypes.cpp)
+- [`mlir/lib/Dialect/Quant/Transforms/StripFuncQuantTypes.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Quant/Transforms/StripFuncQuantTypes.cpp)
 
 Utility source files:
 
-- `mlir/include/mlir/Dialect/Quant/Utils/UniformSupport.h`
-- `mlir/include/mlir/Dialect/Quant/Utils/FakeQuantSupport.h`
-- `mlir/lib/Dialect/Quant/Utils/UniformSupport.cpp`
-- `mlir/lib/Dialect/Quant/Utils/FakeQuantSupport.cpp`
+- [`mlir/include/mlir/Dialect/Quant/Utils/UniformSupport.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Quant/Utils/UniformSupport.h)
+- [`mlir/include/mlir/Dialect/Quant/Utils/FakeQuantSupport.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Quant/Utils/FakeQuantSupport.h)
+- [`mlir/lib/Dialect/Quant/Utils/UniformSupport.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Quant/Utils/UniformSupport.cpp)
+- [`mlir/lib/Dialect/Quant/Utils/FakeQuantSupport.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Quant/Utils/FakeQuantSupport.cpp)
 
 Useful tests:
 
-- `mlir/test/Dialect/Quant/ops.mlir`
-- `mlir/test/Dialect/Quant/lower-quant-ops.mlir`
-- `mlir/test/Dialect/Quant/normalize-quant-types.mlir`
-- `mlir/test/Dialect/Quant/strip-func-quant-types.mlir`
-- `mlir/test/Dialect/Quant/parse-any.mlir`
-- `mlir/test/Dialect/Quant/parse-uniform.mlir`
-- `mlir/test/Dialect/Quant/parse-calibrated.mlir`
-- `mlir/test/Dialect/Quant/quantile-types.mlir`
+- [`mlir/test/Dialect/Quant/ops.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Quant/ops.mlir)
+- [`mlir/test/Dialect/Quant/lower-quant-ops.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Quant/lower-quant-ops.mlir)
+- [`mlir/test/Dialect/Quant/normalize-quant-types.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Quant/normalize-quant-types.mlir)
+- [`mlir/test/Dialect/Quant/strip-func-quant-types.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Quant/strip-func-quant-types.mlir)
+- [`mlir/test/Dialect/Quant/parse-any.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Quant/parse-any.mlir)
+- [`mlir/test/Dialect/Quant/parse-uniform.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Quant/parse-uniform.mlir)
+- [`mlir/test/Dialect/Quant/parse-calibrated.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Quant/parse-calibrated.mlir)
+- [`mlir/test/Dialect/Quant/quantile-types.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Quant/quantile-types.mlir)

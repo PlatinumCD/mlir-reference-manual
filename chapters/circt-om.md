@@ -1,44 +1,99 @@
 # CIRCT `om` Dialect
 
-The CIRCT `om` dialect is the Object Model dialect. It is used to capture design intent and domain-model information around a hardware design, rather than the RTL behavior itself. If `hw`, `comb`, `seq`, and `sv` describe modules, signals, logic, registers, and emitted SystemVerilog, then `om` describes typed metadata and object relationships that tools can query later.
+A firmware engineer asks how much memory is available on a board.
+You could point to a spreadsheet saying “1 KiB.” But the hardware
+generator divides the memory into rows and allows the row count to
+change. Who remembers to update the spreadsheet the next time
+someone halves the depth?
 
-The beginner mental model is "typed objects for hardware-adjacent information." OM can model things such as physical hierarchy, clocks, power domains, bus interfaces, software bringup metadata, constraints, and generated collateral. It is deliberately generic: instead of defining a new dialect for every domain immediately, OM provides a small set of typed classes, objects, fields, lists, strings, integers, references, and paths.
+CIRCT's **Object Model** (`om`) lets a generator expose named,
+typed facts about a design. A class can derive capacity from the
+same parameters the generator uses for the memory. Tools can ask
+for the `bytes` field instead of recognizing a particular pattern of
+registers or parsing generated Verilog. The class describes the
+memory. Instantiating it does not add a second RAM to the circuit.
 
-## Operation Inventory
+## Compute a fact and check an agreement
 
-The `om` dialect defines these operations:
+In [capacity.mlir](../examples/circt/capacity.mlir) each row contains
+four **bytes**, not four bits. The board's address map reserves
+1,024 bytes. We deliberately keep that independent expectation
+separate from the calculation so a mismatch is detectable.
 
-```text
-om.any_cast
-om.basepath_create
-om.class
-om.class.extern
-om.class.fields
-om.constant
-om.elaborated_object
-om.frozenbasepath_create
-om.frozenpath_create
-om.frozenpath_empty
-om.integer.add
-om.integer.and
-om.integer.mul
-om.integer.or
-om.integer.shl
-om.integer.shr
-om.integer.xor
-om.list_concat
-om.list_create
-om.object
-om.object.field
-om.path_create
-om.path_empty
-om.prop.eq
-om.property_assert
-om.string.concat
-om.unknown
+```mlir
+om.class private @Memory(%rows: !om.integer, %bytesPerRow: !om.integer)
+    -> (bytes: !om.integer) {
+  %n = om.integer.mul %rows, %bytesPerRow : !om.integer
+  om.class.fields %n : !om.integer
+}
+
+om.class @Board() -> (capacity: !om.integer) {
+  %rows = om.constant #om.integer<256 : si64> : !om.integer
+  %width = om.constant #om.integer<4 : si64> : !om.integer
+  %ram = om.object @Memory(%rows, %width)
+      : (!om.integer, !om.integer) -> !om.class.type<@Memory>
+  %size = om.object.field %ram["bytes"]
+      : (!om.class.type<@Memory>) -> !om.integer
+  %expected = om.constant #om.integer<1024 : si64> : !om.integer
+  %ok = om.prop.eq %size, %expected : !om.integer
+  %msg = om.constant "address map expects 1024 bytes" : !om.string
+  om.property_assert %ok, %msg : i1
+  om.class.fields %size : !om.integer
+}
 ```
 
-## Types And Attributes
+Read the two classes from the outside in:
+
+1. `@Board` supplies 256 and 4 as constructor arguments. These are
+   metadata values, not wires waiting for a clock.
+2. `@Memory` multiplies those arguments. The first operand of
+   `om.class.fields` supplies the first declared field, `bytes`.
+3. `om.object.field` reads that field from this particular instance.
+   `om.prop.eq` compares its value with the address-map expectation.
+4. `om.property_assert` checks the agreement. If it succeeds, the
+   board exposes the size under its own public name, `capacity`.
+
+## Evaluate the model
+
+```bash
+circt-opt examples/circt/capacity.mlir \
+  --om-elaborate-object='target-class=Board' --canonicalize --symbol-dce
+```
+
+The remaining class is small enough to inspect in full:
+
+```mlir
+om.class @Board() -> (capacity: !om.integer) {
+  %size = om.constant #om.integer<1024 : si64> : !om.integer
+  om.class.fields %size : !om.integer
+}
+```
+
+Elaboration substitutes the arguments, computes the field and
+discharges the true assertion. Cleanup removes unused intermediate
+values and the unreferenced private class. Leave off the last two
+passes to see why a private class can still be printed even after a
+particular construction has been evaluated.
+
+Change the row count to 128. There is still a valid class definition
+and the field type still matches. But elaboration computes 512 and
+reports `OM property assertion failed: address map expects 1024 bytes`.
+That is neither a parse error nor a failed clocked assertion. It is
+a **configuration disagreement**. Decide whether the memory or the
+address map is wrong before changing the assertion.
+
+There is one limitation to this check: if you independently type 256
+here and 128 in the actual circuit generator, this model can pass
+while the hardware is wrong. Derive the descriptive fields from the
+real parameters, and reserve independent inputs for the specification
+you want to check against.
+
+## Operation reference
+
+::: {.op-index dialect="om"}
+:::
+
+## Types and attributes
 
 The core types are `!om.class.type`, `!om.ref`, `!om.list`, `!om.sym_ref`, `!om.integer`, `!om.string`, `!om.basepath`, `!om.path`, `!om.frozenbasepath`, `!om.frozenpath`, and `!om.any`.
 
@@ -46,7 +101,7 @@ The core types are `!om.class.type`, `!om.ref`, `!om.list`, `!om.sym_ref`, `!om.
 
 The main typed attributes are `#om.ref`, `#om.sym_ref`, `#om.list`, `#om.path`, and `#om.integer`. `#om.ref` wraps a hardware inner reference. `#om.sym_ref` wraps a flat symbol reference. `#om.path` stores a resolved instance path. `#om.integer` stores arbitrary integer values. The target-kind enum has `dont_touch`, `instance`, `member_instance`, `member_reference`, and `reference`, which tell path operations what kind of hardware target they name.
 
-## Classes, Objects, And Fields
+## Classes, Objects, and Fields
 
 `om.class` defines a class in the object model. A class has a symbol name, formal parameters, field names, field types, and a body region. Its block arguments are the formal parameters. The class body computes field values and ends with `om.class.fields`, the terminator that returns the public field values.
 
@@ -58,7 +113,7 @@ The main typed attributes are `#om.ref`, `#om.sym_ref`, `#om.list`, `#om.path`, 
 
 The implication is that OM classes are closer to typed records with constructors than to software classes with methods. They describe a public data API over a domain model.
 
-## Values And Expressions
+## Values and Expressions
 
 `om.constant` materializes typed OM constants. It can hold typed attributes such as OM strings, symbols, integers, references, and lists. The dialect has a constant materializer that produces this op.
 
@@ -66,13 +121,28 @@ The implication is that OM classes are closer to typed records with constructors
 
 `om.string.concat` concatenates OM string values. It folds constants and has canonicalization patterns that flatten nested concatenations and simplify string expression trees.
 
-`om.integer.add`, `om.integer.mul`, `om.integer.shl`, and `om.integer.shr` operate on arbitrary-precision `!om.integer` values. `om.integer.and`, `om.integer.or`, and `om.integer.xor` operate on integer values of the same MLIR integer type. `om.prop.eq` compares OM property values of string, integer, or `i1` type and returns `i1`.
+`om.integer.add`, `om.integer.mul`, `om.integer.shl`, and `om.integer.shr` operate on arbitrary-precision `!om.integer` values. `om.integer.and`, `om.integer.or`, and `om.integer.xor` operate on integer values of the same MLIR integer type. For bitwise computation on `!om.integer` use `om.integer.bitand`, `om.integer.bitor` and `om.integer.bitnot`. `om.prop.eq` returns `i1`: it compares strings, integers and booleans by value, and objects by identity.
 
 `om.property_assert` checks that a property condition is true during OM evaluation. If the evaluator or elaboration pass can prove the condition false, evaluation fails with the provided message. This is how a model can state invariants about its parameters or derived fields.
 
 `om.any_cast` casts a concrete value to `!om.any`. In the evaluator it is a no-op wrapper around the underlying value. `om.unknown` represents an unknown value, often used to tie off object connections that are intentionally unspecified or not important for the current model.
 
-## Paths Into Hardware
+### Lists, options and shared registries
+
+Use a list for the ordered banks of a memory. `om.list_length` counts
+them and `om.list_contains` tests membership using property equality.
+Use `om.option_create` for a field that can be absent, such as a user
+label. `om.option_get_or_else` selects a default only when the value
+is absent. An empty label can still be a present string. Absence is
+also different from a value the evaluator does not yet know.
+
+If several children contribute records to the same collection, a
+parent can pass a registry created with `om.registry_create` to each
+one. `om.registry_insert` appends by reference. The collection is
+unordered and keeps duplicates; do not infer an address order from
+the order in which children register themselves.
+
+## Paths into Hardware
 
 Path operations connect the object model to CIRCT hardware hierarchy. `om.basepath_create` extends a base path with a hardware instance identified by a symbol. `om.path_create` creates a path from a base path to a target, using a target kind such as reference or instance. `om.path_empty` creates an empty path.
 
@@ -84,15 +154,6 @@ That sequencing matters. Before freeze, paths are robust against hardware renami
 
 ## Transformations
 
-The named OM passes are:
-
-```text
-om-freeze-paths
-om-link-modules
-om-elaborate-object
-strip-om
-```
-
 `om-link-modules` links separated OM modules into one module. It flattens nested modules, resolves `om.class.extern` declarations against class definitions, checks that external declarations match definitions, renames private classes when symbol collisions require it, updates `!om.class.type` references and `om.object` class references, and erases external class declarations after resolution.
 
 `om-elaborate-object` performs compile-time evaluation of OM objects. It can elaborate one target class or all public classes. It recursively inlines `om.object` instantiations by cloning class bodies with actual parameters substituted for formal arguments. It then replaces object instantiations with `om.elaborated_object`, folds `om.object.field` into direct field operands, propagates `om.unknown` through pure OM operations, evaluates property assertions, and reports unevaluated operations unless `allow-unevaluated` is enabled.
@@ -101,7 +162,7 @@ strip-om
 
 The `om-linker` tool builds a pipeline around `om-link-modules` and, by default, runs `om-elaborate-object` over all public classes with unevaluated operations allowed. It is a practical tool for combining object-model fragments from multiple files.
 
-## Reductions And Canonicalization
+## Reductions and Canonicalization
 
 OM has constant folding and canonicalization for value expressions. Integer operations fold when operands are known. `om.string.concat` folds and flattens nested string concatenations. `om.constant` folds to its attribute value. `om.prop.eq` folds equality when both sides are known. The verifier checks class signatures, field declarations, object-field symbol uses, elaborated object symbol uses, attributes, paths, and integer attributes.
 
@@ -109,20 +170,25 @@ The dialect also registers reducer patterns for `circt-reduce`. These are not no
 
 These reducer patterns show what the dialect considers structurally removable during debugging: unused classes, unused fields, unused parameters, list elements, and object values that can become unknown without losing the interesting failure.
 
-## When To Use It
+## Choose what equality should mean
 
-Use OM when you need stable, typed metadata tied to a hardware design. It is a good fit for information that should be queried by tools, not emitted directly as gates or always blocks. Examples include domain descriptions, external collateral inputs, design hierarchy references, address or bus metadata, and high-level properties that must remain connected to RTL names.
+Two RAMs can both have `bytes = 1024` and still be distinct
+components. Compare the fields to decide whether the capacities
+match. Compare the two object references with `om.prop.eq` to ask
+whether they refer to the *same object*. Even a cast to `!om.any`
+preserves this identity. That difference matters for checking
+whether two paths name the same resource.
 
-Do not use OM for ordinary combinational logic, registers, or module structure. Those belong in `comb`, `seq`, `hw`, `sv`, or another behavior-level dialect. OM should describe what the design means to surrounding tools.
+When a consumer depends on hardware names, keep symbolic paths
+until the naming passes have finished. Export or evaluate the model
+before `strip-om`. Discarding the model may leave all observable
+hardware behavior intact while removing the only structured way
+another tool had to find a particular component.
 
-The reason OM is needed is that hardware projects have many structured models around the RTL, and JSON side files or ad hoc annotations lose type safety and compiler integration. OM keeps those models in MLIR, gives them symbols and types, supports linking, and can elaborate object graphs at compile time.
+## Sources and tests
 
-## How To Read OM IR
-
-Start by finding `om.class` operations. Their parameters tell you what is required to construct an object, and their fields tell you what the class publicly exposes. Then follow `om.object` operations to see how classes are instantiated.
-
-Next, inspect `om.object.field` uses. They are the query points: some other part of the model wants a named field from an object. If the IR has already been elaborated, look for `om.elaborated_object` and direct field operands instead.
-
-Finally, look at paths. If you see `om.path_create` or `om.basepath_create`, the model still contains symbolic hierarchy references. If you see `om.frozenpath_create` or `om.frozenbasepath_create`, the model has been resolved against final hardware names.
-
-The broader implication is that `om` gives CIRCT a typed object layer for hardware design knowledge. It is not a replacement for RTL IR; it is a structured companion to RTL that lets downstream tools ask meaningful questions.
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/OM/OM.td)
+- [Evaluation, identity, options and registries](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/OM/elaborate-object.mlir)
+- [Property assertions that fail](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/OM/elaborate-object-errors.mlir)
+- [Resolving hierarchy names](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/OM/freeze-paths.mlir)
+- [Value and reference semantics](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/OM/OMOps.td)

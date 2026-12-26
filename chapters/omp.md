@@ -1,96 +1,115 @@
 # `omp` Dialect
 
-## Beginner Summary
+Ten jobs are ready and three workers are available. Asking each
+worker to execute a loop from 0 to 9 schedules thirty pieces of
+work. Dividing those ten iterations among the workers schedules
+ten. In OpenMP those two programs can differ by a single wrapper
+around the loop.
 
-The `omp` dialect represents OpenMP directives in MLIR.
+The `omp` dialect represents the execution and data-sharing rules
+of OpenMP. It distinguishes creating a team, distributing iterations,
+sharing or privatizing storage, and synchronizing access. These
+decisions matter even when the body contains just one store.
 
-It models:
+## Start with the work, before choosing the runtime
 
-- Parallel regions.
-- Teams and target offload.
-- Worksharing loops.
-- SIMD and loop wrappers.
-- Sections and single/master/masked regions.
-- Tasks and task loops.
-- Reductions and private variables.
-- Atomics and synchronization.
-- Data mapping for target regions.
-- OpenMP loop transformation handles.
+In [positions.mlir](../examples/positions.mlir), each iteration
+writes its own index into the corresponding element.
 
-For beginners, `omp` is the dialect that keeps OpenMP semantics visible inside
-MLIR before lowering to LLVM-compatible IR and, eventually, OpenMP runtime calls
-or LLVM IR constructs.
-
-## Why This Dialect Exists
-
-OpenMP is not just "spawn some threads." It has a large directive language:
-
-```text
-parallel
-for / do
-simd
-teams
-target
-map
-private / firstprivate
-reduction
-task
-atomic
-barrier
-critical
-ordered
+```mlir
+func.func @positions(%output: memref<10xindex>) {
+  %lo = arith.constant 0 : index
+  %hi = arith.constant 10 : index
+  %step = arith.constant 1 : index
+  scf.parallel (%i) = (%lo) to (%hi) step (%step) {
+    memref.store %i, %output[%i] : memref<10xindex>
+    scf.reduce
+  }
+  return
+}
 ```
 
-Those directives carry semantic information that should not be lost too early.
-The `omp` dialect preserves that information in MLIR form.
+The loop is legal to distribute because positions 0 through 9
+refer to disjoint elements and there is no loop-carried dependency.
+The empty `scf.reduce` terminates the parallel body here; there is
+no accumulated result.
 
-This gives MLIR a place to:
+```bash
+mlir-opt examples/positions.mlir --convert-scf-to-openmp='num-threads=3'
+```
 
-- Import OpenMP from Clang or Flang-style frontends.
-- Convert `scf.parallel` into OpenMP worksharing constructs.
-- Analyze and transform OpenMP target offload regions.
-- Represent privatization and reductions explicitly.
-- Keep OpenMP directives separate from the eventual LLVM IR lowering.
+Find three layers in the output.
 
-## When It Matters
+- `omp.parallel` requests a team. The requested number of threads
+  appears as an operand. A request is not evidence of the actual
+  team size available in every execution environment.
+- `omp.wsloop` says the associated loop is workshared among the
+  team members. This is the layer that avoids assigning a full
+  copy of the iteration space to each thread.
+- `omp.loop_nest` contains the induction variable, lower bound,
+  upper bound and step. Its body contains the store inside an
+  allocation scope.
 
-The `omp` dialect matters in compiler pipelines that target OpenMP execution.
+One possible distribution with three workers is 0 through 3,
+4 through 6, and 7 through 9. The program should not rely on
+that particular partition. Its result is the ten-element array
+`[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]` regardless of which worker
+handles position 7.
 
-You see it when:
+## Why a passing output test can hide a race
 
-- A frontend lowers OpenMP source constructs into MLIR.
-- `scf.parallel` is converted to OpenMP.
-- A CPU pipeline wants OpenMP parallel worksharing.
-- A GPU or accelerator offload pipeline uses OpenMP `target` regions.
-- Privatization, mapping, reduction, or task semantics must remain visible.
-- OpenMP ops are being converted to LLVM-compatible operand and region types.
+If every worker ran the entire ordinary loop on the shared output,
+each would write 7 into position 7. A final check might see 7 every
+time. Those unsynchronized concurrent writes would still be wrong.
+The result alone would fail to test the worksharing contract.
 
-The dialect usually remains present until late lowering. `convert-openmp-to-llvm`
-does not erase OpenMP semantics; it converts operand types and nested IR so the
-OpenMP dialect can later be translated to LLVM IR using OpenMP lowering support.
+Inspect both the wrapper and the address calculation. Replace the
+store index with a constant zero and the original workshared loop
+has a race too: distributing iterations does not distribute an
+address that every iteration writes. If the goal is to add all
+indices, express a reduction with a private partial sum and a
+combiner rather than updating one shared scalar without protection.
 
-## When To Use It
+## Find the boundary with the runtime
 
-Use `omp` when the IR should preserve OpenMP directive semantics.
+```bash
+mlir-opt examples/positions.mlir --convert-scf-to-openmp='num-threads=3' \
+  --convert-openmp-to-llvm --convert-to-llvm --reconcile-unrealized-casts |
+  mlir-translate --mlir-to-llvmir
+```
 
-Good uses include:
+Inspect the MLIR before the pipe as well as the final LLVM IR.
+OpenMP operations can survive the type conversion because the LLVM
+translator knows how to implement them. In the translated output
+on this build, `__kmpc_fork_call` launches the parallel work, a
+static loop initialization call supplies work bounds, and a
+barrier appears around work completion. The generated code depends
+on a compatible OpenMP runtime. Translating it successfully is
+different from linking and running it.
 
-- Representing OpenMP source directives in MLIR.
-- Lowering `scf.parallel` to OpenMP.
-- Modeling OpenMP target offload.
-- Expressing OpenMP data mapping with `omp.map.info` and `omp.map.bounds`.
-- Representing reductions with `omp.declare_reduction`.
-- Representing private and firstprivate behavior with `omp.private`.
-- Keeping tasking and synchronization semantics explicit.
+This distinction helps diagnose a missing pass. A surviving
+`omp.parallel` does not imply a translation error in a driver with
+the OpenMP translator. A surviving custom dialect operation with
+no translation interface is a different situation.
 
-Avoid using `omp` as a generic threading dialect. If the program only needs
-structured loops, use `scf`. If it needs GPU execution without OpenMP source
-semantics, use `gpu` or target-specific dialects. Use `omp` when OpenMP itself
-is the semantic contract.
+## How long must shared data live?
 
-## Core Concepts
+Worksharing inside a synchronous parallel region is only one case.
+A deferred task can outlive the code that created it. A mapping
+to a target device also needs an answer to which copy is current
+and how it will be returned. Clauses such as `private`, `map` and
+`nowait` carry consequences for allocation, lifetime and ordering.
+Dropping one because it has no obvious scalar result is not a
+neutral transformation.
 
-### OpenMP Directives As Operations
+Use [`scf.parallel`](scf.md) when independence is the important
+fact and the implementation is open. Choose `omp` when the next
+stage must respect a particular team, worksharing, task or offload
+contract.
+
+## Core concepts
+
+### OpenMP Directives as Operations
 
 Most OpenMP directives become operations with regions and clauses.
 
@@ -106,14 +125,14 @@ omp.parallel {
 The operation is not just a generic region. It means OpenMP parallel execution,
 with OpenMP rules for teams of threads, data sharing, reductions, and barriers.
 
-### Clauses Become Operands And Attributes
+### Clauses Become Operands and Attributes
 
 OpenMP clauses such as `if`, `num_threads`, `private`, `reduction`, `schedule`,
 `map`, and `nowait` are represented through operation operands and attributes.
 
 This makes clauses visible to MLIR verification and transformation passes.
 
-### Loop Wrappers And Loop Nests
+### Loop Wrappers and Loop Nests
 
 The dialect separates wrapper directives from the rectangular loop nest:
 
@@ -139,7 +158,7 @@ OpenMP target offload uses operations such as:
 
 These describe how host values are mapped to device execution.
 
-### OpenMP Conversion To LLVM Is Not Erasure
+### OpenMP Conversion to LLVM is Not Erasure
 
 `convert-openmp-to-llvm` converts the IR around OpenMP to LLVM-compatible types
 and operations, but OpenMP operations can remain as OpenMP operations. This is
@@ -147,10 +166,12 @@ different from a dialect that lowers completely to `llvm.*` ops in one step.
 
 ## Operations
 
-The current OpenMP dialect in this LLVM checkout defines 65 generated
-operations.
+::: {.op-index dialect="omp"}
+:::
 
-### Parallel, Teams, And Region Structure
+The OpenMP dialect defines 72 operations.
+
+### Parallel, Teams, and Region Structure
 
 Core region operations:
 
@@ -177,7 +198,7 @@ Workshare wrappers:
 - `omp.workshare.loop_wrapper`
 - `omp.workdistribute`
 
-### Loops, Worksharing, SIMD, And Loop Transform Handles
+### Loops, Worksharing, SIMD, and Loop Transform Handles
 
 Loop representation and wrappers:
 
@@ -197,6 +218,12 @@ Canonical-loop and transformation support:
 
 These model OpenMP-compatible canonical loop information and transformations.
 
+A request to unroll a loop is different from a request to
+distribute it. `omp.unroll_full` asks for complete unrolling.
+`omp.unroll_partial` can leave a loop containing several copies
+of the body. In neither case does the request itself create
+new worker threads.
+
 ### Tasks
 
 Tasking operations include:
@@ -210,7 +237,7 @@ Tasking operations include:
 
 Use these for OpenMP task semantics, including task loop lowering support.
 
-### Synchronization And Atomics
+### Synchronization and Atomics
 
 Synchronization operations:
 
@@ -234,7 +261,7 @@ Atomic operations:
 
 These carry OpenMP memory and synchronization semantics.
 
-### Data Sharing, Reductions, And Declarations
+### Data Sharing, Reductions, and Declarations
 
 Data sharing and reductions:
 
@@ -257,7 +284,7 @@ Iterator and affinity helper operations:
 - `omp.iterator`
 - `omp.affinity_entry`
 
-### Target Offload And Memory
+### Target Offload and Memory
 
 Target and data movement operations:
 
@@ -281,6 +308,15 @@ Thread and group storage:
 - `omp.threadprivate`
 - `omp.groupprivate`
 
+### Interoperability and dispatch
+
+An interoperability object has a lifetime: `omp.interop.init`,
+`omp.interop.use` and `omp.interop.destroy` describe the three
+actions. These let a program coordinate with a foreign runtime.
+Look for `omp.dispatch` when the choice of a procedure variant
+is relevant. `omp.error` represents an OpenMP error directive,
+not an MLIR parser error.
+
 ## Transformations
 
 The OpenMP dialect has a small set of native transformation passes focused on
@@ -301,7 +337,7 @@ offload metadata and device memory preparation.
   `omp.alloc_shared_mem` and `omp.free_shared_mem` so values intended to be
   shared across threads use target shared memory.
 
-### Built-In Rewrite And Verification Surface
+### Clause verification and rewrites
 
 OpenMP operations have extensive verifier logic because clause combinations,
 region bodies, wrapper nesting, reductions, and mapping operands must satisfy
@@ -316,7 +352,7 @@ Important transformation-related concepts include:
 - Canonical loop information through `omp.new_cli` and `omp.canonical_loop`.
 - Target mapping through `omp.map.info` and `omp.map.bounds`.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 ### From SCF
 
@@ -359,7 +395,7 @@ conversion interface.
 The final translation to LLVM IR is where OpenMP runtime and LLVM OpenMP
 lowering support become relevant.
 
-## Example IR
+## More examples
 
 ### Parallel Region
 
@@ -397,7 +433,7 @@ func.func @workshare_loop() {
 `omp.wsloop` gives the loop OpenMP worksharing semantics. `omp.loop_nest`
 contains the rectangular loop bounds and induction variable.
 
-### SCF To OpenMP Input
+### SCF to OpenMP Input
 
 ```mlir
 func.func @scf_parallel() {
@@ -414,72 +450,57 @@ func.func @scf_parallel() {
 Running `convert-scf-to-openmp` turns this into OpenMP parallel and worksharing
 loop constructs.
 
-## Mental Model
+## Reason about an implicit barrier
 
-Think of the `omp` dialect as "OpenMP directives in MLIR form."
+Imagine a second worksharing loop that reads the previous position
+of the output filled by the first. Its first iteration on one worker
+can depend on the *last* iteration assigned to another worker.
+Completion of only the local chunk is insufficient. The usual
+end-of-loop barrier can provide the needed ordering.
 
-It is higher level than LLVM OpenMP runtime calls. It is also more specific than
-generic parallel loops because it preserves the OpenMP standard's semantics.
+Before using `nowait`, identify a proof of independence or a
+replacement synchronization point. A later barrier after both loops
+does not repair a read that already happened too early. The
+[asynchronous task chapter](async.md) examines the same issue with
+explicit dependencies.
 
-The main question is:
-
-```text
-Is the compiler still reasoning about OpenMP directives,
-or is it ready to lower to LLVM-compatible runtime/codegen form?
-```
-
-If the answer is OpenMP directives, keep `omp`. If the answer is target codegen,
-run the OpenMP-to-LLVM conversion path and later LLVM IR translation.
-
-## Gotchas
-
-OpenMP regions have OpenMP-specific terminators.
+## Common mistakes
 
 Many OpenMP regions end with `omp.terminator` or `omp.yield`, not `func.return`
 or `scf.yield`.
 
-Loop wrappers are not the loop body itself.
-
 `omp.wsloop`, `omp.simd`, and `omp.distribute` wrap loop semantics. The actual
 rectangular loop information is commonly in `omp.loop_nest`.
-
-OpenMP-to-LLVM does not mean every `omp` op disappears.
 
 The conversion prepares OpenMP operations for LLVM-compatible lowering. Some
 OpenMP operations remain as OpenMP dialect operations until final translation.
 
-Clauses are semantic.
-
 Changing or dropping `map`, `private`, `reduction`, `nowait`, or `schedule`
 information changes program meaning.
-
-Target offload needs lifetime care.
 
 The `omp-offload-privatization-prepare` pass exists because deferred target
 tasks can outlive stack allocations from the generating task.
 
-## Source Map
+## Source references
 
-Primary source files:
+- [`mlir/include/mlir/Dialect/OpenMP/OpenMPDialect.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/OpenMP/OpenMPDialect.td)
+- [`mlir/include/mlir/Dialect/OpenMP/OpenMPOpBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/OpenMP/OpenMPOpBase.td)
+- [`mlir/include/mlir/Dialect/OpenMP/OpenMPOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/OpenMP/OpenMPOps.td)
+- [`mlir/include/mlir/Dialect/OpenMP/OpenMPClauses.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/OpenMP/OpenMPClauses.td)
+- [`mlir/include/mlir/Dialect/OpenMP/OpenMPEnums.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/OpenMP/OpenMPEnums.td)
+- [`mlir/include/mlir/Dialect/OpenMP/OpenMPOpsInterfaces.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/OpenMP/OpenMPOpsInterfaces.td)
+- [`mlir/include/mlir/Dialect/OpenMP/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/OpenMP/Transforms/Passes.td)
+- [`mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp)
+- [`mlir/lib/Dialect/OpenMP/Transforms/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenMP/Transforms)
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td)
+- [`mlir/lib/Conversion/OpenMPToLLVM/OpenMPToLLVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/OpenMPToLLVM/OpenMPToLLVM.cpp)
+- [`mlir/lib/Conversion/SCFToOpenMP/SCFToOpenMP.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/SCFToOpenMP/SCFToOpenMP.cpp)
 
-- `mlir/include/mlir/Dialect/OpenMP/OpenMPDialect.td`
-- `mlir/include/mlir/Dialect/OpenMP/OpenMPOpBase.td`
-- `mlir/include/mlir/Dialect/OpenMP/OpenMPOps.td`
-- `mlir/include/mlir/Dialect/OpenMP/OpenMPClauses.td`
-- `mlir/include/mlir/Dialect/OpenMP/OpenMPEnums.td`
-- `mlir/include/mlir/Dialect/OpenMP/OpenMPOpsInterfaces.td`
-- `mlir/include/mlir/Dialect/OpenMP/Transforms/Passes.td`
-- `mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp`
-- `mlir/lib/Dialect/OpenMP/Transforms/`
-- `mlir/include/mlir/Conversion/Passes.td`
-- `mlir/lib/Conversion/OpenMPToLLVM/OpenMPToLLVM.cpp`
-- `mlir/lib/Conversion/SCFToOpenMP/SCFToOpenMP.cpp`
+To generate the operation reference from an LLVM source tree, set
+`LLVM_BUILD` to its build directory and run this at the source root.
 
-Generated op documentation source:
-
-```text
-mlir-tblgen --gen-op-doc -dialect=omp \
-  -I llvm-project-build/tools/mlir/include \
-  -I llvm-project/mlir/include \
-  llvm-project/mlir/include/mlir/Dialect/OpenMP/OpenMPOps.td
+```bash
+mlir-tblgen --gen-op-doc -dialect=omp -I mlir/include \
+  -I "$LLVM_BUILD/tools/mlir/include" \
+  mlir/include/mlir/Dialect/OpenMP/OpenMPOps.td
 ```

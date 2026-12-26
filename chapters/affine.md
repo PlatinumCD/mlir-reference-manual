@@ -1,128 +1,104 @@
 # `affine` Dialect
 
-## Beginner Summary
+Two loops walk the same eight elements. The first stores a doubled
+value in a temporary buffer. The second reads the temporary, adds
+the original element and writes the answer. On paper, we could
+finish each element in one trip and throw the temporary buffer away.
+How can a compiler tell whether this is safe?
 
-The `affine` dialect represents loops, conditionals, and memory accesses whose
-indexing can be described with affine expressions.
+The `affine` dialect puts some restrictions on loop bounds and
+subscripts so a pass can reason about *which iterations access
+the same elements*. It can then change the order of work, shrink
+storage or expose parallelism. The restrictions matter because an
+arbitrary program that computes an address is much harder to analyze
+than an integer expression such as `2*i + 1`.
 
-An affine expression is a restricted integer expression built from loop
-induction variables, symbols, constants, addition, subtraction,
-multiplication by constants, floor division by constants, ceiling division by
-constants, and modulo by constants.
+## Locate the dependence
 
-For a beginner, the practical idea is:
+For this experiment, use independent input and output buffers.
+Open [loops.mlir](../examples/loops.mlir).
 
-- `affine.for` is a loop with analyzable bounds.
-- `affine.if` is a branch with analyzable integer constraints.
-- `affine.load` and `affine.store` are memory accesses with analyzable
-  subscripts.
-- `affine.apply`, `affine.min`, and `affine.max` compute analyzable index
-  expressions.
-- Affine loop passes can tile, fuse, unroll, vectorize, parallelize, and
-  simplify loop nests because the compiler can reason about their bounds and
-  memory accesses.
-
-Think of `affine` as MLIR's "structured loop math" dialect. It is more
-restricted than `scf`, but those restrictions are exactly what make stronger
-loop and memory optimizations possible.
-
-## Why This Dialect Exists
-
-Many compiler optimizations need to answer questions such as:
-
-- How many times does this loop run?
-- Which memory element does this iteration access?
-- Do two loop nests access the same element?
-- Can these loops be fused?
-- Can this loop be tiled?
-- Is this loop parallel?
-- What are the exact bounds of this slice?
-
-General-purpose control flow makes those questions difficult. A loop whose
-bound is computed by arbitrary code may be impossible to analyze precisely.
-
-The `affine` dialect solves this by using a restricted but useful model:
-
-```text
-loop bounds and memory indices are affine functions of loop IVs and symbols
+```mlir
+func.func @double_then_add(%a: memref<8xi32>, %out: memref<8xi32>) {
+  %tmp = memref.alloc() : memref<8xi32>
+  affine.for %i = 0 to 8 {
+    %x = affine.load %a[%i] : memref<8xi32>
+    %twice = arith.addi %x, %x : i32
+    affine.store %twice, %tmp[%i] : memref<8xi32>
+  }
+  affine.for %j = 0 to 8 {
+    %x = affine.load %a[%j] : memref<8xi32>
+    %again = affine.load %tmp[%j] : memref<8xi32>
+    %v = arith.addi %again, %x : i32
+    affine.store %v, %out[%j] : memref<8xi32>
+  }
+  memref.dealloc %tmp : memref<8xi32>
+  return
+}
 ```
 
-That restriction gives MLIR a strong middle-level representation for
-polyhedral-style loop transformations, dependence analysis, locality
-improvement, and exact index simplification.
+Focus on `%tmp`. The first loop writes position `i`. The second
+loop reads position `j`. These two accesses touch the same element
+exactly when `i = j`. For example, the second iteration at position
+3 depends on the first loop's position 3 and does not need its
+positions 4 through 7. If the input there is 6, the temporary
+receives 12 and the final output receives 18.
 
-The cost is that not every program fits. Data-dependent loops, arbitrary
-branches, indirect indexing, and pointer-heavy control flow often belong in
-other dialects such as `scf`, `cf`, `memref`, or `llvm`.
-
-## When It Matters
-
-The `affine` dialect matters when a compiler still wants to transform loop
-nests aggressively.
-
-It commonly appears in pipelines for:
-
-- Dense linear algebra kernels.
-- Stencil computations.
-- Tensor-to-loop lowering.
-- Locality optimization.
-- Loop tiling.
-- Loop fusion.
-- Loop unrolling and unroll-and-jam.
-- Scalar replacement of temporary memref values.
-- Raising simple `memref.load` and `memref.store` operations into analyzable
-  affine accesses.
-- Generating explicit copies into faster memory spaces.
-- Super-vectorization from loop nests to `vector` operations.
-- Mapping simple top-level affine loops to GPU kernels.
-
-A typical flow looks like this:
+Write `P` for the producer and `C` for the consumer. For each index,
+the ordering we must preserve on that temporary is `P(i)` before
+`C(i)`. Here are two schedules for the first few positions.
 
 ```text
-linalg / tensor / structured computation
-  -> affine.for, affine.load, affine.store, affine.apply
-  -> affine tiling, fusion, simplification, scalar replacement
-  -> affine vectorization or parallelization
-  -> lower-affine
-  -> scf / arith / memref / vector
-  -> target-specific lowering
+original:  P(0) P(1) P(2) ... P(7) C(0) C(1) C(2) ...
+fused:     P(0) C(0) P(1) C(1) P(2) C(2) ...
 ```
 
-The key point is that `affine` is usually a transformation dialect. You use it
-while the compiler still benefits from exact loop and index structure, then you
-lower it away before final code generation.
+The second order obeys every one of those dependences. A real pass
+also needs to account for the other reads and writes, aliases and
+any side effects. This is why we stated the buffer assumption
+rather than inferring it from the fact that `%a` and `%out` have
+different names.
 
-## When To Use It
+## One pass changes the schedule, another removes storage
 
-Use the `affine` dialect when loop bounds and memory indices are affine
-functions of known induction variables and symbols.
+```bash
+mlir-opt examples/loops.mlir --affine-scalrep
+mlir-opt examples/loops.mlir --affine-loop-fusion
+mlir-opt examples/loops.mlir --affine-loop-fusion --affine-scalrep
+```
 
-Use it for:
+In this build the first command leaves both loops and the temporary
+intact. The scalar computed at position 3 inside the first loop is
+not an SSA value available at position 3 inside the second.
 
-- Counted loops with statically analyzable bounds.
-- Loop nests over dense arrays.
-- Index computations that are linear plus constants, constant divisions, or
-  constant modulo.
-- Memref accesses where each subscript is analyzable.
-- Tiling and fusion pipelines.
-- Dependence-sensitive loop optimization.
-- Generating local buffers or explicit DMA-like transfers.
-- Expressing structured parallel loop bands with affine bounds.
+The second command creates one loop. The store and load through
+`%tmp` are still there. Inside one iteration, however, the stored
+value is now available where the load needs it. The third command
+forwards that value and removes the unnecessary temporary. Count
+the remaining accesses: one input load and one output store per
+iteration. The two additions still express the original computation.
 
-Do not force code into `affine` when the computation is not affine.
+This is a useful way to investigate a missed optimization. Check
+whether the pass had the right schedule to begin with. Scalar
+replacement alone could not connect the two original bodies.
 
-Use `scf` instead for:
+## Find the first counterexample to fusion
 
-- Data-dependent `while` loops.
-- Bounds computed by arbitrary operations.
-- Branches that depend on arbitrary boolean values.
-- Irregular algorithms.
-- Control flow where analysis precision is less important than generality.
+Imagine the second loop reads `%tmp[j + 1]` and its upper bound is
+7 to keep that access valid. The matching equation is now
+`i = j + 1`. Our proposed schedule executes `C(0)` before `P(1)`.
+The consumer would read an element that the producer has not yet
+written. Identical-looking loops and similar bounds cannot justify
+the change. A shifted schedule, a different slice of the producer
+or a separate loop may be necessary.
 
-Use `memref.load` and `memref.store` instead of `affine.load` and
-`affine.store` when the access indices are not valid affine expressions.
+Use affine access expressions while this kind of reasoning will
+help. If the address comes from a table of arbitrary indices,
+`memref.load` in an [`scf` loop](scf.md) can describe the program
+honestly. Replacing a data-dependent index with a convenient affine
+expression is valid only if you have proved the relationship.
 
-## Core Concepts
+## Core concepts
 
 ### Affine Expressions
 
@@ -142,12 +118,14 @@ In these examples:
 - `d0` and `d1` are dimensions.
 - `s0` is a symbol.
 - Constants can appear directly.
-- Multiplication is allowed by constants, not by arbitrary runtime values.
+- In a pure affine expression, a coefficient is an integer constant.
+  Semi-affine expressions allow additional symbolic operations, but a
+  pass that requires a pure affine map may reject them.
 
 The restrictions are intentional. They let MLIR compose, simplify, compare,
 and bound the expressions.
 
-### Dimensions And Symbols
+### Dimensions and Symbols
 
 Affine maps use dimensions and symbols:
 
@@ -174,7 +152,7 @@ operands are written in square brackets:
 
 Here `%i` and `%k` are dimension operands and `%offset` is a symbol operand.
 
-### Affine Maps And Integer Sets
+### Affine Maps and Integer Sets
 
 An affine map computes one or more index results:
 
@@ -203,13 +181,27 @@ The step is a positive constant. Lower and upper bounds are affine maps. If a
 bound map has multiple results, the lower bound is interpreted as a maximum
 and the upper bound is interpreted as a minimum.
 
-This is why custom syntax can use:
+Suppose `%n` counts the samples seen so far. You want to mark the
+eight most recent positions, but the output has room for just 64.
+Intersect the interval `[n - 8, n)` with `[0, 64)`:
 
 ```mlir
-affine.for %i = max #lb(%n) to min #ub(%n) {
-  ...
+#lb = affine_map<(d0) -> (0, d0 - 8)>
+#ub = affine_map<(d0) -> (d0, 64)>
+func.func @recent(%n: index, %out: memref<64xi32>, %v: i32) {
+  affine.for %i = max #lb(%n) to min #ub(%n) {
+    affine.store %v, %out[%i] : memref<64xi32>
+  }
+  return
 }
 ```
+
+With `n = 3` the loop writes positions 0, 1 and 2. With `n = 66` it
+writes 58 through 63. With `n = 72` both bounds are 64 and the body
+never runs. These are **absolute** sample positions, not indices into
+a ring buffer. Run `mlir-opt --lower-affine` and look for `arith.maxsi`
+and `arith.minsi` computing the bounds of a single `scf.for`. The
+compiler need not test each store against the capacity.
 
 ### Analyzable Memory Access
 
@@ -224,7 +216,7 @@ affine.store %v, %B[%i, %j] : memref<64x64xf32>
 This gives MLIR enough information for dependence analysis and transformations
 such as fusion, scalar replacement, and local buffer generation.
 
-### Affine Is Not The Final Form
+### Affine is Not the Final Form
 
 Backends generally do not consume Affine operations directly.
 
@@ -245,6 +237,9 @@ This is a common MLIR pattern: use a structured dialect while it helps
 optimization, then lower it to more general dialects.
 
 ## Operations
+
+::: {.op-index dialect="affine"}
+:::
 
 ### Index Operations
 
@@ -311,39 +306,67 @@ arithmetic does not overflow in the signed sense.
   step.
 
 ```mlir
-affine.for %i = 0 to 64 {
-  ...
+func.func @sum(%a: memref<64xi32>) -> i32 {
+  %zero = arith.constant 0 : i32
+  %result = affine.for %i = 0 to 64 iter_args(%total = %zero) -> i32 {
+    %v = affine.load %a[%i] : memref<64xi32>
+    %next = arith.addi %total, %v : i32
+    affine.yield %next : i32
+  }
+  return %result : i32
 }
 ```
 
-`affine.for` can carry loop-carried values through `iter_args`, similar to
-`scf.for`. If the loop produces results, the body must end with
-`affine.yield`.
+Here `%total` is zero on entry to the first iteration. If the first
+two elements are 7 and 3, `affine.yield` sends 7 to the second
+iteration and 10 to the third. The last yielded value becomes
+`%result`. With an empty range the initial value would be the
+answer. This is the same `iter_args` convention used by `scf.for`.
 
 `affine.if`
 : A structured conditional controlled by an affine integer set.
 
 ```mlir
-#set = affine_set<(d0)[s0] : (d0 >= 0, -d0 + s0 - 1 >= 0)>
-affine.if #set(%i)[%n] {
-  ...
+#inside = affine_set<(d0)[s0] : (d0 >= 0, -d0 + s0 - 1 >= 0)>
+func.func @read_or_zero(%a: memref<?xi32>, %i: index) -> i32 {
+  %zero = arith.constant 0 : i32
+  %axis = arith.constant 0 : index
+  %n = memref.dim %a, %axis : memref<?xi32>
+  %value = affine.if #inside(%i)[%n] -> i32 {
+    %v = affine.load %a[%i] : memref<?xi32>
+    affine.yield %v : i32
+  } else {
+    affine.yield %zero : i32
+  }
+  return %value : i32
 }
 ```
 
-Like `scf.if`, it can produce values from `then` and `else` regions.
+The second inequality says `n - i - 1 >= 0`. In integers that is
+`i < n`. At `i = n` the function yields zero without doing a load.
+Computing an unconditional load and selecting zero afterward would
+still access a nonexistent element. The empty-buffer case exposes
+that mistake even at `i = 0`.
 
 `affine.parallel`
 : A parallel loop band with affine bounds.
 
 ```mlir
-affine.parallel (%i) = (0) to (16) {
-  ...
+func.func @fill(%a: memref<16xi32>, %v: i32) {
+  affine.parallel (%i) = (0) to (16) {
+    affine.store %v, %a[%i] : memref<16xi32>
+  }
+  return
 }
 ```
 
-It can also express reductions with reduction kinds such as `"addf"`. The
-execution order is unspecified, so the body must be valid for parallel
-execution.
+Each iteration writes a distinct element of this identity-layout
+buffer. Changing `%a[%i]` to `%a[0]` would give different iterations
+the same destination. Even identical values would not justify
+conflicting ordinary writes. A reduction uses an explicit combining
+operation, such as `"addf"`, instead of hoping that concurrent stores
+accumulate. Check whether a change of reduction order is acceptable
+for your floating-point inputs.
 
 `affine.yield`
 : Terminates the region of `affine.for`, `affine.if`, or `affine.parallel`.
@@ -424,7 +447,7 @@ Affine data-copy and pipelining transformations.
 
 ## Transformations
 
-### Canonicalization And Simplification
+### Canonicalization and Simplification
 
 Most Affine ops have verifiers, folders, or canonicalization patterns.
 
@@ -465,7 +488,7 @@ The Affine dialect has a large loop-optimization surface:
 These are the main reason to use Affine in the first place. They are much more
 powerful when the compiler can see exact loop bounds and memory subscripts.
 
-### Memory And Locality Transformations
+### Memory and Locality Transformations
 
 Affine also has memory-specific transformations:
 
@@ -485,7 +508,7 @@ These passes are especially useful when a compiler is trying to reduce memory
 traffic, improve locality, or target a memory hierarchy with explicit fast and
 slow spaces.
 
-### Parallelization And Vectorization
+### Parallelization and Vectorization
 
 Affine can expose parallelism and vector structure:
 
@@ -511,7 +534,7 @@ that target Affine operations from a transform script.
 Use them when a pipeline wants to control Affine simplification or
 vectorization declaratively through Transform IR.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 ### `lower-affine`
 
@@ -545,7 +568,7 @@ Important rewrites include:
 This is usually the point where Affine's high-level restrictions are no longer
 needed.
 
-### Affine To GPU
+### Affine to GPU
 
 `convert-affine-for-to-gpu` converts top-level `affine.for` operations to GPU
 kernels.
@@ -560,28 +583,48 @@ Use this when affine loop nests are simple enough to map directly to GPU launch
 structure. More complex GPU pipelines may first go through `scf`, `gpu`,
 `linalg`, or `vector` transformations.
 
-### Raising From MemRef
+### Raising from MemRef
 
 `affine-raise-from-memref` goes in the opposite direction from lowering.
 
-It tries to turn supported:
+Save the following as `copy.mlir`. The loop already supplies an
+affine induction variable, but its body uses ordinary MemRef
+operations.
 
 ```mlir
-memref.load
-memref.store
+func.func @copy(%a: memref<8xi32>, %b: memref<8xi32>) {
+  affine.for %i = 0 to 8 {
+    %v = memref.load %a[%i] : memref<8xi32>
+    memref.store %v, %b[%i] : memref<8xi32>
+  }
+  return
+}
 ```
 
-into:
+Run `mlir-opt copy.mlir --affine-raise-from-memref`. With the
+original value names restored, the two instructions become:
 
 ```mlir
-affine.load
-affine.store
+%v = affine.load %a[%i] : memref<8xi32>
+affine.store %v, %b[%i] : memref<8xi32>
 ```
 
-This is useful when earlier passes produced ordinary memref operations but the
-indices are still affine and later Affine passes can optimize them.
+The new operations let affine analyses inspect the access maps.
+Now add an argument `%order: memref<8xindex>` whose elements all
+lie between 0 and 7. Replace the read with these two lines:
 
-## Example IR
+```mlir
+%j = memref.load %order[%i] : memref<8xindex>
+%v = memref.load %a[%j] : memref<8xi32>
+```
+
+The pass raises the read of `%order` and the write to `%b`, but
+the read of `%a` stays a `memref.load`. Its subscript was fetched
+from memory **inside the loop**. It might be a permutation, a
+repeated position or a different choice on every call. A guarantee
+that the index is in bounds is not an affine formula for it.
+
+## More examples
 
 ### Shifted Copy
 
@@ -651,7 +694,7 @@ func.func @sum16(%A: memref<16xf32>) -> f32 {
 The operation says the iterations can run in parallel and their yielded values
 are combined with a floating-point add reduction.
 
-### Linearize And Delinearize
+### Linearize and Delinearize
 
 ```mlir
 func.func @linearize(%i: index, %j: index) -> (index, index, index) {
@@ -680,41 +723,27 @@ func.func @vector_access(%A: memref<64xf32>,
 The access starts at an affine index, while the vector type describes the shape
 of the slice.
 
-## Mental Model
+## Lower only after using the access information
 
-Treat the `affine` dialect as a contract with the optimizer.
-
-When you write:
-
-```mlir
-affine.for %i = 0 to 64 {
-  %v = affine.load %A[%i] : memref<64xf32>
-}
+```bash
+mlir-opt examples/loops.mlir --affine-loop-fusion --affine-scalrep --lower-affine
 ```
 
-you are not just saying "run a loop and load memory." You are also saying:
+Now find `scf.for` and ordinary `memref.load` and `memref.store`
+operations. The index still has the same numerical meaning. What
+changed is how a later pass has to discover it. A pass that matches
+`affine.for` will not find a loop after this conversion.
 
-```text
-the loop range and memory access are structured enough for MLIR to analyze
-```
+For a tiling exercise, change the extent from eight to ten in both
+buffers and loop bounds. With a tile size of four, the last tile
+contains only positions 8 and 9. The minimum of the proposed tile
+end and the original upper bound gives the needed clipped bound.
+That is one reason affine upper bounds can have several results.
 
-That contract enables stronger transformations.
+## Common mistakes
 
-The tradeoff is that Affine is less general than `scf`. If the compiler cannot
-prove that a value is a valid dimension or symbol, or if the expression is not
-affine, the IR should use a more general dialect.
-
-Good beginner rule:
-
-```text
-Use affine when the loop math is simple and important.
-Use scf when the control flow is general.
-```
-
-## Gotchas
-
-- Affine expressions are not arbitrary arithmetic. Multiplication by a runtime
-  value is not affine.
+- Affine expressions are not arbitrary arithmetic. A product of two independent loop
+  dimensions is not a pure affine expression.
 - Dimension and symbol placement matters. A value that is valid as a symbol in
   one location may not be valid as a symbol somewhere else.
 - `affine.for` has a positive constant step.
@@ -732,18 +761,18 @@ Use scf when the control flow is general.
 - Affine is usually not a final backend dialect. Most pipelines eventually run
   `lower-affine`.
 
-## Source Map
+## Source references
 
 Primary definitions:
 
-- `mlir/include/mlir/Dialect/Affine/IR/AffineOps.td`
-- `mlir/include/mlir/Dialect/Affine/IR/AffineOps.h`
-- `mlir/lib/Dialect/Affine/IR/AffineOps.cpp`
-- `mlir/include/mlir/Dialect/Affine/Transforms/Passes.td`
-- `mlir/lib/Dialect/Affine/Transforms/`
-- `mlir/include/mlir/Dialect/Affine/TransformOps/AffineTransformOps.td`
-- `mlir/lib/Conversion/AffineToStandard/AffineToStandard.cpp`
-- `mlir/include/mlir/Conversion/Passes.td`
+- [`mlir/include/mlir/Dialect/Affine/IR/AffineOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Affine/IR/AffineOps.td)
+- [`mlir/include/mlir/Dialect/Affine/IR/AffineOps.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Affine/IR/AffineOps.h)
+- [`mlir/lib/Dialect/Affine/IR/AffineOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Affine/IR/AffineOps.cpp)
+- [`mlir/include/mlir/Dialect/Affine/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Affine/Transforms/Passes.td)
+- [`mlir/lib/Dialect/Affine/Transforms/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Affine/Transforms)
+- [`mlir/include/mlir/Dialect/Affine/TransformOps/AffineTransformOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Affine/TransformOps/AffineTransformOps.td)
+- [`mlir/lib/Conversion/AffineToStandard/AffineToStandard.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/AffineToStandard/AffineToStandard.cpp)
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td)
 
 All Affine dialect operations covered in this chapter:
 

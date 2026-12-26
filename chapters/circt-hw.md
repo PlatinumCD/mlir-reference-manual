@@ -1,26 +1,87 @@
 # CIRCT `hw` Dialect
 
-The CIRCT `hw` dialect is the common structural hardware dialect. It represents modules, ports, instances, hierarchy, constants, wires, aggregate hardware values, parameters, and hardware-specific types. It is the backbone that many other CIRCT dialects use when they need to describe a hardware design without committing to a single frontend language.
+A module definition is a reusable design. An instance is one occurrence
+of that design, with actual signals connected to its ports. If a module
+contains a register and you instantiate it twice, the two occurrences
+can store different values. They do not take turns using one register
+the way two calls might share a software routine's static variable.
 
-For a beginner, the simplest model is: `hw.module` is like a Verilog module, `hw.instance` is like instantiating another module, `hw.output` drives output ports, and the rest of the dialect provides hardware values and metadata needed to make that hierarchy precise.
+The `hw` dialect records this structure. Reach for it when you need to
+know **what is connected to what**: the ports on a block, which
+implementation an instance refers to, how an aggregate is laid out or
+which object a hierarchical name identifies. Look inside a block for
+[`comb`](circt-comb.md) to understand the logic and
+[`seq`](circt-seq.md) to find the state. A module boundary by itself
+does not consume a cycle.
 
-This dialect is not primarily about behavioral arithmetic. Arithmetic usually appears in dialects such as `comb`, `seq`, or other domain-specific CIRCT dialects. The `hw` dialect provides the structural shell in which those operations live.
+## One definition, two connections
 
-## When HW Is Important
+In [both-directions.mlir](../examples/circt/both-directions.mlir) the
+same four-bit subtractor is instantiated twice. Using subtraction
+instead of addition makes swapped wires observable.
 
-Use `hw` when the IR is describing hardware hierarchy. If you see `hw.module`, `hw.module.extern`, `hw.instance`, or `hw.output`, you are looking at the module-level structure of a design.
+```mlir
+hw.module private @Delta(in %x : i4, in %y : i4, out d : i4) {
+  %diff = comb.sub %x, %y : i4
+  hw.output %diff : i4
+}
 
-The dialect is important for lowering to SystemVerilog, for sharing infrastructure across hardware frontends, and for connecting higher-level dialects to concrete hardware modules. FIRRTL, Calyx, ESI, MSFT, and other CIRCT dialects can eventually interact with or lower through HW-style modules and instances.
+hw.module @Both(in %a : i4, in %b : i4, out ab : i4, out ba : i4) {
+  %first = hw.instance "forward" @Delta(x: %a: i4, y: %b: i4) -> (d: i4)
+  %second = hw.instance "backward" @Delta(x: %b: i4, y: %a: i4) -> (d: i4)
+  hw.output %first, %second : i4, i4
+}
+```
 
-You should also pay attention to HW when debugging name preservation, parameterization, aggregate ports, and non-local annotations. Operations like `hw.wire`, `hw.hierpath`, `hw.type_scope`, and `hw.typedecl` exist because hardware designs need stable names, hierarchical references, and reusable type declarations.
+Take the first instance apart:
 
-## Why It Is Needed
+| Spelling | Meaning |
+|---|---|
+| `@Delta` | Symbol of the module definition |
+| `"forward"` | Name of this instance inside `@Both` |
+| `x: %a: i4` | Connect the parent signal `%a` to input port `x` of the child |
+| `(d: i4)` | The child exposes one four-bit output named `d` |
+| `%first` | SSA name the parent uses for that output |
 
-MLIR's standard `func.func` is not enough for hardware. A function call consumes values and produces values in a mostly software-like way. A hardware module has named ports, instance names, output wires, parameters, inout ports, hierarchy, symbols, and emit-time concerns such as Verilog names.
+For `a = 2` and `b = 5`, the forward output is `2 - 5` modulo
+16, or 13. The backward output is 3. Both expressions describe
+hardware present in the same design. Nothing in the order of the
+two `hw.instance` lines forces one subtractor to finish before the other.
+The outputs are distinct nets, not successive assignments to one variable.
 
-The HW dialect gives CIRCT a target-independent representation of those concepts. It can model a module before it is emitted as Verilog. It can hold an external module declaration. It can represent generated modules that an outside generator will create. It can preserve a hierarchical path to a component inside an instance tree.
+Try changing the first input label from `x:` to `z:`. The verifier reports
+that input label 0 must be `x`. Now restore the label and exchange the
+two operands in the first instance, leaving the labels in place.
+Both operands are still `i4`, so the IR can verify even though the two
+outputs now agree at 3. A verifier cannot infer that your specification
+required opposite differences. Testing with `a = b` would miss the
+wiring bug too.
 
-This is why HW often appears near the end of hardware lowering pipelines. Earlier dialects may describe intent or behavior; HW describes the structural hardware container that will be emitted or optimized further.
+## Follow the hierarchy through a pass
+
+```bash
+circt-opt examples/circt/both-directions.mlir --hw-print-instance-graph -o /dev/null
+circt-opt examples/circt/both-directions.mlir --hw-flatten-modules
+```
+
+The first pass prints a graph in DOT notation. Follow the labeled edges,
+not the generated node IDs. The second inlines the private definition
+into both sites. What remains is equivalent to:
+
+```mlir
+hw.module @Both(in %a : i4, in %b : i4, out ab : i4, out ba : i4) {
+  %first = comb.sub %a, %b : i4
+  %second = comb.sub %b, %a : i4
+  hw.output %first, %second : i4, i4
+}
+```
+
+The number of module definitions fell from two to one. The number of
+subtractions visible in the text rose from one to two. The hardware
+described has not gained an extra subtractor: the two instance sites
+already represented two uses. Later synthesis may of course optimize
+the implementation. Counting operations in definitions without counting
+instances is a poor estimate of circuit cost.
 
 ## Type Inventory
 
@@ -37,7 +98,7 @@ The HW dialect defines hardware-specific types and type constraints.
 - `!hw.modty<...>` is a module type containing port information.
 - `!hw.string` is a string type for HW-centric dialects.
 
-The important beginner distinction is that these are hardware types, not software data structures. A packed array or struct describes bits on wires. An inout type describes a connection. A module type describes a port interface.
+A packed array or struct describes bits on wires. An inout type describes a connection. A module type describes a port interface.
 
 ## Attribute Inventory
 
@@ -54,9 +115,12 @@ The local HW attribute definitions include:
 
 These attributes explain why HW is more than a simple module graph. Hardware compilers must preserve names and parameters across many transformations.
 
-## Operation Inventory
+## Operation reference
 
-The local HW dialect defines twenty-eight operations.
+::: {.op-index dialect="hw"}
+:::
+
+The 28 operations below cover hierarchy, parameters, references, values and aggregates.
 
 ### Module and Hierarchy Operations
 
@@ -126,9 +190,9 @@ The local HW dialect defines twenty-eight operations.
 
 `hw.union_extract` interprets a union value as one of its fields and returns that field type.
 
-## Transformations and Conversions
+## Transformations and conversions
 
-The HW pass set in this checkout contains twelve named passes.
+The HW dialect pass definition file lists twelve passes. Other CIRCT libraries also register transformations on HW modules.
 
 `hw-print-instance-graph` prints a DOT graph of module hierarchy through instances. `hw-print-module-graph` prints a graph of HW modules and can include verbose SSA edge information. These are analysis and debugging passes.
 
@@ -152,41 +216,28 @@ The HW pass set in this checkout contains twelve named passes.
 
 `hw-convert-bitcasts` converts `hw.bitcast` operations on aggregates into explicit aggregate and bit-access operations. It currently supports `!hw.array` and `!hw.struct`, and it depends on the `comb` dialect.
 
-## What It Implies
+## What flattening must preserve
 
-When you see `hw.module`, think hardware hierarchy, not software function. Its ports are named hardware interface points. Its body computes values for output ports and instantiates other modules.
+Run `--hw-flatten-modules` on
+[byte-stage.mlir](../examples/circt/byte-stage.mlir) from the
+[CIRCT overview](circt-ecosystem.qmd). In this case `@SatAdd` and
+its instance survive the default pass. The module is public. A public
+definition can be an entry point for another design even when the file
+shows only one local user. Making the child private changes the
+assumption the compiler can make.
 
-When you see `hw.instance`, follow its module symbol. The operation is the edge from one module to another in the instance graph. Its result names usually correspond to output port names.
+Do not confuse this with `--hw-flatten-io`. That pass can turn a
+structured input into several ports, changing how a caller connects
+to the block. It need not remove the block itself. Before changing
+either kind of hierarchy, list the externally visible ports, names
+referenced by constraints or probes, and the values that must remain
+observable. A numerical test of the output alone cannot establish
+that another tool can still find a named instance.
 
-When you see `hw.wire` or `#hw.innerSym`, names are part of the semantic surface. Optimizations must be careful because a user or another tool may refer to that named thing.
+## Sources and tests
 
-When you see parameter attributes or `!hw.int<#hw.param.decl.ref<...>>`, the design is still parametric. A pass such as `hw-specialize` may later clone modules and resolve those parameters to concrete types.
-
-## How To Read HW IR
-
-Start at the top-level `mlir::ModuleOp`, then find public `hw.module` operations. These are the likely design entry points.
-
-Inside each module, read the port list first. Then inspect `hw.instance` operations to see the submodule hierarchy. Use `hw.output` to understand which values drive output ports.
-
-Next, look for structural value operations. Array, struct, and union operations describe aggregate wiring. `hw.bitcast` tells you bits are being reinterpreted without changing width. `hw.constant`, `hw.aggregate_constant`, and `hw.param.value` tell you which values are compile-time constants or parameter-derived.
-
-Finally, inspect names and references. `hw.wire`, `hw.hierpath`, `#hw.innerSym`, and `hw.typedecl` often explain why a value or type must survive transformations in a particular form.
-
-## Minimal Example
-
-This small example shows the basic hierarchy pattern:
-
-```mlir
-hw.module @And2(in %a: i1, in %b: i1, out y: i1) {
-  %y = comb.and %a, %b : i1
-  hw.output %y : i1
-}
-
-hw.module @Top(in %x: i1, in %z: i1, out out: i1) {
-  %inst.y = hw.instance "u_and" @And2(a: %x: i1, b: %z: i1) -> (y: i1)
-  %named = hw.wire %inst.y name "and_result" : i1
-  hw.output %named : i1
-}
-```
-
-The `comb.and` operation performs the combinational logic, but `hw` provides the hardware container: modules, instance, named wire, and output connection.
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/HW/HW.td)
+- [HW pass definitions and options](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/HW/Passes.td)
+- [Private and public module cases](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/HW/flatten-modules.mlir)
+- [Port flattening is a separate operation](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/HW/flatten-io.mlir)
+- [Reading the instance graph](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/HW/print-instance-graph.mlir)

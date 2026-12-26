@@ -1,35 +1,118 @@
 # IREE `iree_map` Dialect
 
-The IREE `iree_map` dialect is a small code generation dialect for map algebra. Unlike most MLIR dialects in this book, it does not define ordinary operations. Its public surface is made of attributes that describe hierarchical coordinate mappings. Those attributes are then used by IREE vector layout and GPU distribution code to decide which data coordinates are owned by which thread and which values remain local inside each thread.
+Two kernels work on a vector of 32 positions. Both use eight threads.
+Both give each thread four positions. Can you reuse the first kernel's
+output in the second kernel without moving any data between threads?
 
-For a beginner, the key idea is that `iree_map` describes layout as a mathematical object. A layout answers a question like: given coordinates in a vector or tensor, what one-dimensional index, lane, or thread ID do they map to? The dialect gives IREE a compact way to write row-major layouts, column-major layouts, strided layouts, broadcasts, and nested layouts that resemble the structure needed by vector and GPU code generation.
+It depends on **which four**. A vector type tells you how many values
+there are and their type, but not who owns each one. A change of shape
+that preserves ownership can sometimes be handled entirely inside each
+thread. A change that gives thread 3 a value held only by thread 6 needs
+communication, a different computation, or a different distribution
+upstream. That distinction is worth making before committing to instructions.
 
-This dialect is important because layout is not just metadata in a GPU compiler. It determines what each lane computes, how a vector is distributed across lanes, where broadcast values live, when a layout conversion needs shared memory, and how operations such as transpose or shape cast can be rewritten after distribution. IREE uses `iree_map` to make those decisions explicit and algebraic instead of scattering layout reasoning across ad hoc integer arithmetic.
+IREE's `iree_map` dialect describes mappings using attributes, so there
+is no `iree_map` instruction to schedule. Look for a `#` in another
+operation, often [`iree_vector_ext.to_layout`](iree-iree_vector_ext.md).
+Here is a way to see exactly what such an attribute changes.
 
-## Operation Inventory
+## Put each position in its own slot
 
-The `iree_map` dialect defines no operations in this checkout. There are no `iree_map.*` operation names to list.
+`vector.step` produces the sequence `0, 1, ..., 31`. Using the position
+itself as the value makes every mistake visible: unlike a vector of
+zeros, it will reveal an incorrect permutation. This is the payload of
+[thread-positions.mlir](../examples/ecosystem/thread-positions.mlir).
 
-Its inventory is attribute-based:
+```mlir
+#layout = #iree_map.pack_layout<((8, 4)) : ((1, 0))>
 
-```text
-#iree_map.pack_map
-#iree_map.pack_layout
+func.func @positions() -> vector<32xindex> {
+  %idx = vector.step : vector<32xindex>
+  %r = iree_vector_ext.to_layout %idx to layout(#layout) : vector<32xindex>
+  return %r : vector<32xindex>
+}
 ```
 
-This is a useful dialect-design lesson. MLIR dialects can define types, attributes, interfaces, and operations. `iree_map` is a dialect whose main job is to define attributes and attach behavior to them.
+The outer parentheses around `(8, 4)` matter. There is **one** logical
+dimension of length 32, factored into eight groups of four. Position `p`
+has coordinates `(p div 4, p mod 4)` in that factorization. Multiply by
+strides `(1, 0)` and add. For `p = 13` the result is
+`3 * 1 + 1 * 0 = 3`. That is a **thread number**, not the address of
+element 13. The remainder distinguishes values inside the thread.
+
+The file also contains a named Transform sequence. Its test operation
+invokes IREE's vector distribution patterns; no GPU is needed to inspect
+the rewrite. Run it from the manual root:
+
+```bash
+iree-opt examples/ecosystem/thread-positions.mlir \
+  --iree-transform-dialect-interpreter --canonicalize --cse
+```
+
+The rewritten function reads `gpu.thread_id x` and builds a base using
+affine index arithmetic. For the eight threads numbered 0 through 7,
+the base is four times the thread number. A broadcast copies it to four
+lanes; an `arith.addi` adds the constant `[0, 1, 2, 3]`. The intermediate
+vector type is now `vector<4xindex>`. The `to_simd` at the boundary
+connects this local result back to users of the original type.
+
+## Change the owner without changing the type
+
+Replace the first line with:
+
+```mlir
+#layout = #iree_map.pack_layout<((4, 8)) : ((0, 1))>
+```
+
+The coordinates now have base 8 in the inner dimension, and the second
+coordinate is the owner. Position 13 belongs to thread 5. Run the same
+command again: the vector constant is now `[0, 8, 16, 24]` and the
+broadcast uses the thread's index within the eight-thread group.
+
+| Thread | Contiguous groups | Interleaved groups |
+|---:|:---|:---|
+| 0 | 0, 1, 2, 3 | 0, 8, 16, 24 |
+| 3 | 12, 13, 14, 15 | 3, 11, 19, 27 |
+| 7 | 28, 29, 30, 31 | 7, 15, 23, 31 |
+
+Both columns cover all 32 positions exactly once. They are not
+interchangeable as local arrays. In this specific example the compiler
+can generate positions cheaply on each thread. A vector of expensive
+computed values would make the ownership change much more consequential.
+
+## Attribute reference
+
+The two attributes serve different purposes. A pack map computes a linear index. A pack layout interprets an index as a thread ID and separates out the values local to each thread.
 
 ## Pack Maps
 
-`#iree_map.pack_map` is the base attribute. It represents a mapping from coordinates to a one-dimensional index using a shape and a stride. The syntax is:
+A `#iree_map.pack_map` takes a coordinate to a single integer.
+The two tuples inside its angle brackets give the shape and the
+stride for each coordinate. Try these three attributes on a module.
+The `demo` keys just keep the maps visible when you run `iree-opt`.
 
 ```mlir
-#iree_map.pack_map<(shape) : (stride)>
+module attributes {
+  demo.row = #iree_map.pack_map<(4, 8) : (8, 1)>,
+  demo.col = #iree_map.pack_map<(4, 8) : (1, 4)>,
+  demo.broadcast = #iree_map.pack_map<(4, 8) : (0, 1)>
+} {}
 ```
 
-For a flat two-dimensional layout such as `#iree_map.pack_map<(4, 8) : (8, 1)>`, a coordinate `(c0, c1)` maps to `c0 * 8 + c1 * 1`. That is the ordinary row-major layout for a 4-by-8 space. A column-major version would be `#iree_map.pack_map<(4, 8) : (1, 4)>`, where the first coordinate changes fastest.
+For coordinate `(2, 3)`, multiply each coordinate by its stride
+and add the products:
 
-Stride zero means broadcast. For example, `#iree_map.pack_map<(4, 8) : (0, 1)>` ignores the first coordinate when computing the one-dimensional index. All rows at the same column map to the same index. This is how the dialect can say that one dimension is replicated rather than uniquely owned.
+| Map | Calculation | Index | Where does `(3, 3)` go? |
+|---|---|---:|---:|
+| Row-major | `2 * 8 + 3` | 19 | 27 |
+| Column-major | `2 + 3 * 4` | 14 | 15 |
+| Broadcast | `2 * 0 + 3` | 3 | 3 |
+
+The first two maps place all 32 coordinates at distinct indices.
+The third uses only eight indices. A zero stride deliberately loses
+the row number: that models sharing a value across rows, not a
+one-to-one rearrangement. Identical shapes alone cannot tell you
+whether you can recover the original coordinate from the index.
 
 Pack maps can be hierarchical. The shape and stride are not just flat lists of integers; they are `IntTuple` trees. A shape like `((2, 4), 8)` has a nested first mode. The corresponding stride must have the same tree structure, such as `((16, 1), 4)`. The verifier requires shape and stride to be congruent, shape leaves to be positive, and stride leaves to be non-negative.
 
@@ -77,13 +160,13 @@ The interface also validates that a layout matches a shaped type. For vectors, t
 
 Interface methods also support layout permutation, projection, affine-map application, reshape, recombination, and deciding whether a conversion between two layouts needs shared memory. If the coalesced source and target pack layouts differ, the conversion is treated as needing shared memory. That is a practical code generation decision encoded through the layout abstraction.
 
-## Transformations And Conversions
+## Transformations and conversions
 
 The `iree_map` directory does not register a standalone pass like `iree-map-lower`. Its transformations are exposed as pattern population functions and external interfaces used by IREE codegen.
 
 `registerIREEMapExternalInterfaces` registers the `PackLayoutAttr` vector layout model. This makes map layouts visible to vector layout analysis and distribution infrastructure.
 
-`populateMapDistributeGenericPatterns` adds PackLayout-specific distribution patterns for generic vector operations. In this checkout, it covers:
+`populateMapDistributeGenericPatterns` adds PackLayout-specific distribution patterns for generic vector operations. In this revision, it covers:
 
 ```text
 vector.shape_cast
@@ -98,12 +181,25 @@ The helper `buildThreadOffsets` is the key lowering utility. It collects positiv
 
 The test transform operation `transform.iree.test_gpu_vector_distribution` wires these patterns into vector distribution for tests. It creates a lane ID from `gpu.thread_id x`, populates general GPU distribution patterns, nested-layout distribution patterns, and the `iree_map` generic patterns, then runs vector distribution. Production pipelines can use the same underlying interfaces and pattern helpers without treating `iree_map` as a separate lowering pass.
 
-## When To Use It
+## Check a layout before changing the pass
 
-Use `iree_map` when you need to describe how logical vector or tensor coordinates map to a linear lane or thread space. It is especially useful in GPU codegen, SIMT distribution, vector layout conversion, and layouts with nested tiling or broadcasted per-thread values.
+First multiply the leaf sizes **within each top-level mode** and compare
+with the corresponding vector dimension. Then write down the owners
+of a few positions, especially on opposite sides of a group boundary.
+Finally check whether the consumer needs exactly those same positions
+or only the same number of them.
 
-Do not use it to represent computation. There are no arithmetic, memory, or control-flow operations in this dialect. Computation remains in dialects such as `vector`, `arith`, `linalg`, `iree_vector_ext`, GPU, and LLVM-related dialects. `iree_map` describes the layout facts that those computations rely on.
+A malformed tree and a poor layout choice fail differently. In
+`#iree_map.pack_map<(4, 8) : (1, (2, 3))>` the stride tree branches
+where the shape has a single leaf. Parsing the attribute reports that
+shape and stride must be congruent. Both layouts in the experiment are
+well formed; choosing between them is a question for distribution and
+the surrounding data flow, not the parser.
 
-When reading IR, look for `#iree_map.pack_layout` attached to `iree_vector_ext.to_layout` operations or attributes. Positive strides tell you which coordinates are distributed across lanes. Zero strides tell you which coordinates are broadcast or retained inside the per-thread value. Nested tuples tell you that one logical dimension has been split into smaller layout factors.
+## Sources and tests
 
-The dialect implies that IREE is doing layout-aware code generation. A pack layout is not decorative metadata; it can change how vector operations are distributed, whether a layout conversion needs shared memory, how transposes expand in per-thread space, and how `vector.step` is reconstructed after distribution.
+- [Dialect definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/Map/IR/IREEMapBase.td)
+- [Pack map and pack layout attributes](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/Map/IR/IREEMapAttrs.td)
+- [Distribution tests for steps, casts, broadcasts and transposes](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/Map/Transforms/test/map_distribute_generic_ops.mlir)
+- [Map algebra worked out on concrete coordinates](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/Map/IR/unittests/PackMapTest.cpp)
+- [Rejected shape and stride trees](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/Map/IR/test/invalid.mlir)

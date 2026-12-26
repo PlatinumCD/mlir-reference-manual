@@ -1,86 +1,105 @@
 # CIRCT `arc` Dialect
 
-## Beginner Summary
+A counter increments on a rising edge. A simulator evaluates the
+circuit twice while the clock stays high. Does the counter increment
+twice? If your simulator implements `if (clk) ++count;`, it does.
+The circuit does not.
 
-The CIRCT `arc` dialect is a simulation-oriented hardware dialect for
-representing state transfer in a circuit. Its core abstraction is an "arc": a
-function-like piece of logic that computes the next value of state from current
-inputs and current state. Around that, the dialect models simulation state,
-memories, clocks, coroutine-style processes, tracing taps, runtime metadata,
-and lowering paths to functions and LLVM.
+The `arc` dialect is a way to turn a hardware description into an
+efficient **program that simulates the hardware**. It separates the
+logic that computes a next value from the state and scheduling rules
+that determine when that value takes effect. Arcilator uses these
+representations on the way to LLVM and executable code. For a
+synthesizable Verilog description of the circuit, the normal
+[Seq](circt-seq.md) and [SV](circt-sv.md) path is a better fit.
 
-For a beginner, the useful mental model is:
+## One step is not one cycle
 
-```text
-hw / llhd / seq / comb design
-  -> convert-to-arcs
-  -> arc.define + arc.state + arc.model
-  -> Arc optimization and state lowering
-  -> explicit state storage, runtime metadata, funcs
-  -> lower-arc-to-llvm
+[count.mlir](../examples/circt/count.mlir) contains the following
+circuit followed by a software driver. The clock is exposed as a
+one-bit port so the driver can set it. `seq.to_clock` marks its
+role inside the hardware.
+
+```mlir
+hw.module @Count(in %clk: i1, in %reset: i1, out value: i8) {
+  %clock = seq.to_clock %clk
+  %zero = hw.constant 0 : i8
+  %one = hw.constant 1 : i8
+  %q = seq.compreg %next, %clock reset %reset, %zero : i8
+  %next = comb.add %q, %one : i8
+  hw.output %q : i8
+}
 ```
 
-Arc is not a high-level hardware design dialect for authoring circuits. It is a
-canonical, compiler-friendly representation used by CIRCT's arcilator flow to
-turn hardware into executable simulation code.
+The feedback from `%q` to `%next` is intentional. The register
+separates successive values in time. Reading the module as a C++
+loop would miss that separation.
 
-## Why This Dialect Exists
+```bash
+arcilator examples/circt/count.mlir --run --jit-entry=main
+```
 
-Hardware simulation needs a different shape than source RTL. Source-oriented IR
-has modules, instances, wires, registers, memories, clocks, procedural regions,
-and hierarchy. A fast software simulator wants explicit update functions,
-explicit state storage, predictable evaluation order, and a way to connect the
-generated code to a runtime.
+A JIT-enabled build prints:
 
-The `arc` dialect exists to bridge that gap. It outlines logic between state
-elements into reusable arc definitions, represents registers and memories as
-state-transfer operations, and then progressively lowers that model into
-functions, storage layouts, runtime descriptors, and LLVM-compatible code.
+```text
+reset = 00
+rise = 01
+held = 01
+rise = 02
+```
 
-The dialect also gives CIRCT places to optimize simulation-specific structure:
-deduplicating equivalent arcs, inlining tiny arcs, splitting loops, inferring
-enables and resets, turning suitable logic into lookup tables, vectorizing
-repeated scalar operations, and preserving observability with taps.
+The driver creates one model instance, sets reset and drives a low
+then a high clock. It removes reset, drives low and high again,
+then does something unusual: it calls `arc.sim.step` without
+touching the clock. These are the three operations behind the
+`held` line:
 
-## When It Matters
+```mlir
+arc.sim.step %m : !arc.sim.instance<@Count>
+%c = arc.sim.get_port %m, "value" : i8, !arc.sim.instance<@Count>
+arc.sim.emit "held", %c : i8
+```
 
-You will see `arc` in CIRCT's arcilator pipeline and in tests that exercise
-simulation lowering. It matters when you are debugging:
+This evaluates the model again. It does **not** invent a new clock
+transition. The driver has to provide the low level and the next
+high level to reach 2. Driving both levels between evaluations
+would also be wrong: the simulator would never observe the low one.
 
-- how registers became state-transfer functions;
-- why a model's state storage has a particular layout;
-- how memory read and write ports are scheduled;
-- how clock trees, initial blocks, final blocks, and coroutine processes lower;
-- how signal tracing metadata is preserved;
-- why a simulator output contains a generated runtime model descriptor;
-- where large logic cones were deduplicated, inlined, vectorized, or converted
-  to lookup tables.
+## Find where edge detection appears
 
-If `hw`, `seq`, and `comb` are still close to structural hardware, `arc` is the
-point where the compiler starts thinking like a simulator generator.
+```bash
+arcilator examples/circt/count.mlir --emit-mlir --until-after=arc-conv \
+  -o arcs.mlir
+arcilator examples/circt/count.mlir --emit-mlir --until-after=state-lowering \
+  -o state.mlir
+```
 
-## When To Use It
+In `arcs.mlir` find `arc.define`, then the `arc.call` and `arc.state`
+inside `@Count`. The call computes ordinary logic. The state
+operation records the clock, reset and a latency of one. It is the
+boundary across which a value must persist. Two models can share
+the same logic definition without sharing a counter.
 
-Most users should not write Arc IR by hand. Use it when working on CIRCT's
-simulation compiler, debugging the arcilator pipeline, adding support for a new
-simulation feature, or investigating why generated simulation code behaves a
-certain way.
+In `state.mlir` look for two allocations, one for an `i8` counter
+and one for an `i1`. That extra bit stores the **previous clock**.
+Compare the generated XOR and AND to this table:
 
-Use Arc concepts when you need to answer questions like:
+| Previous | Current | Changed? | Changed AND current | Effect |
+|--:|--:|--:|--:|:--|
+| 0 | 0 | 0 | 0 | No edge |
+| 0 | 1 | 1 | 1 | Reset or increment |
+| 1 | 0 | 1 | 0 | Falling edge |
+| 1 | 1 | 0 | 0 | Held high |
 
-- What state exists in this model?
-- Which arc computes the next value for a state element?
-- What latency is associated with a state transfer?
-- Which values are trace taps?
-- How are arrays, memories, or coroutine processes represented before LLVM
-  lowering?
-- Which pass is responsible for converting this construct into functions or
-  runtime calls?
+An `arc.state_read` obtains the old level. An `arc.state_write`
+saves the current one for next time. The old SSA value is still
+available for the comparison even after the state write. Inside
+the rising-edge branch the simulator either writes zero or reads,
+increments and writes the counter. The two allocations do not imply
+the original circuit gained a physical register. One is bookkeeping
+required by the simulation algorithm.
 
-For ordinary hardware transformations, prefer the higher-level CIRCT dialects.
-For final executable simulation lowering, Arc is the dialect to inspect.
-
-## Core Types And Attributes
+## Core Types and Attributes
 
 `!arc.state<T>` is a reference-like handle to a stored value of type `T`. It is
 read with `arc.state_read` and updated with `arc.state_write`.
@@ -107,71 +126,12 @@ bufferized.
 more names. The dialect also defines enum attributes for `arc.zero_count` and
 the `arc-lower-vectorizations` mode option.
 
-## Complete Operation Inventory
+## Operation reference
 
-The current `arc` dialect defines 57 concrete operations:
+::: {.op-index dialect="arc"}
+:::
 
-```text
-arc.alloc_memory
-arc.alloc_state
-arc.alloc_storage
-arc.arrayref.alloc
-arc.arrayref.copy
-arc.arrayref.create
-arc.arrayref.from_array
-arc.arrayref.get
-arc.arrayref.inject
-arc.arrayref.slice
-arc.arrayref.to_array
-arc.call
-arc.coroutine.call
-arc.coroutine.define
-arc.coroutine.halt
-arc.coroutine.instance
-arc.coroutine.pc_is_halt
-arc.coroutine.pc_is_return
-arc.coroutine.return
-arc.coroutine.start_pc
-arc.coroutine.undefined_state
-arc.coroutine.yield
-arc.current_time
-arc.define
-arc.execute
-arc.final
-arc.get_next_wakeup
-arc.initial
-arc.lut
-arc.memory
-arc.memory_read
-arc.memory_read_port
-arc.memory_write
-arc.memory_write_port
-arc.model
-arc.output
-arc.root_input
-arc.root_output
-arc.runtime.model
-arc.set_next_wakeup
-arc.sim.emit
-arc.sim.get_next_wakeup
-arc.sim.get_port
-arc.sim.get_time
-arc.sim.instantiate
-arc.sim.set_input
-arc.sim.set_time
-arc.sim.step
-arc.state
-arc.state_read
-arc.state_write
-arc.storage.get
-arc.tap
-arc.terminate
-arc.vectorize
-arc.vectorize.return
-arc.zero_count
-```
-
-## How To Read The Operation Groups
+### Reading the operation groups
 
 Arc definitions and calls are built around `arc.define`, `arc.call`,
 `arc.output`, and `arc.state`. `arc.define` is a function-like state-transfer
@@ -181,7 +141,7 @@ terminates an arc or other Arc region.
 
 Model and storage operations describe the simulator object. `arc.model`
 contains the stratified model body. `arc.alloc_state`, `arc.alloc_memory`,
-`arc.alloc_storage`, `arc.root_input`, `arc.root_output`, and `arc.storage.get`
+`arc.root_input`, `arc.root_output`, and `arc.storage.get`
 allocate or address pieces of model storage. `arc.state_read`,
 `arc.state_write`, `arc.current_time`, `arc.get_next_wakeup`,
 `arc.set_next_wakeup`, and `arc.terminate` interact with stored simulation
@@ -202,24 +162,32 @@ values, creates initial PC/state values, and runs a coroutine continuously in an
 `hw.module`.
 
 Simulation orchestration operations are `arc.sim.*`. They instantiate models,
-set inputs, read ports, step simulation, emit values to a driver, get or set
-time, and query the next wakeup.
+set inputs or time, read ports, step or run the simulation and emit values.
+`arc.as_context` obtains an instance context from storage or an instance
+handle. `arc.inferred_context` stands in for the context before it is
+threaded through calls. `arc.context.state_offset` addresses a state or
+memory using a byte offset relative to the start of model state.
 
 Optimization helper operations include `arc.lut`, `arc.zero_count`,
 `arc.vectorize`, `arc.vectorize.return`, and `arc.tap`. Arrayref operations
 represent bufferized arrays with reference semantics.
 
-## Transformations And Conversions
+## Transformations and conversions
 
-The Arc dialect itself registers these 30 passes:
+The 34 Arc passes in this build are:
+
+<details>
+<summary>34 names in this group</summary>
 
 ```text
 arc-add-taps
 arc-allocate-state
 arc-canonicalizer
 arc-dedup
+arc-extract-model-functions
 arc-find-initial-vectors
 arc-generate-driver
+arc-infer-context
 arc-infer-memories
 arc-infer-state-properties
 arc-inline
@@ -227,9 +195,10 @@ arc-insert-runtime
 arc-latency-retiming
 arc-lower-arcs-to-funcs
 arc-lower-arrays
-arc-lower-clocks-to-funcs
+arc-lower-context-ops
 arc-lower-coroutines
 arc-lower-lut
+arc-lower-processes
 arc-lower-state
 arc-lower-vectorizations
 arc-lower-verif-simulations
@@ -237,6 +206,7 @@ arc-make-tables
 arc-merge-ifs
 arc-merge-taps
 arc-mux-to-control-flow
+arc-outline
 arc-print-cost-model
 arc-remove-i0-types
 arc-resolve-xmr
@@ -245,6 +215,8 @@ arc-split-funcs
 arc-split-loops
 arc-strip-sv
 ```
+
+</details>
 
 The entry conversion is `convert-to-arcs`, declared in CIRCT's conversion pass
 table rather than the Arc pass table. It outlines logic between registers into
@@ -259,14 +231,18 @@ dialect support.
 
 The arcilator pipeline ties these pieces together. It runs simulation and
 memory preparation, converts to arcs, optionally deduplicates, flattens modules,
-canonicalizes, optimizes arcs, lowers state, allocates state storage, lowers
-arcs and clocks to functions, inserts runtime support, optionally lowers arrays,
+canonicalizes, optimizes arcs, lowers state, allocates state storage, converts
+arc definitions to functions, inserts runtime support, optionally lowers arrays,
 and finally lowers Arc to LLVM.
 
-## What The Major Passes Do
+## What the Major Passes Do
 
-State and runtime passes are the backbone of the dialect. `arc-lower-state`
-turns state operations into explicit reads and writes grouped by clock tree.
+`arc-outline` extracts pure operations, and `arc-lower-processes` turns
+LLHD processes into coroutines. `arc-extract-model-functions` separates
+initialization, evaluation and finalization. `arc-infer-context` and
+`arc-lower-context-ops` resolve access to the active instance.
+
+`arc-lower-state` turns state operations into explicit reads and writes grouped by clock tree.
 `arc-allocate-state` computes storage layout for model state. `arc-insert-runtime`
 adds structures and calls needed by the Arc runtime library. `arc-generate-driver`
 emits a driver function that instantiates a model and repeatedly advances
@@ -285,42 +261,36 @@ turns coroutine definitions into state-machine functions with explicit state and
 program counters. `arc-lower-arrays` uses bufferized arrayrefs. `arc-lower-lut`
 lowers lookup tables into `hw` and `comb`. `arc-lower-vectorizations` removes
 `arc.vectorize` boundaries in stages or fully, using either packed integers or
-SIMD vector types. `arc-lower-arcs-to-funcs` and `arc-lower-clocks-to-funcs`
-convert remaining Arc callable structure into functions.
+SIMD vector types. [`arc-lower-arcs-to-funcs`](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/Arc/ArcPasses.td#L179)
+converts arc definitions to functions. A call to one of those
+functions computes a result. Deciding **when** that computation
+runs belongs to the model's evaluation and clock logic. Calling
+an extracted function need not advance simulation time.
 
 Observability and analysis passes include `arc-add-taps`, `arc-merge-taps`,
 `arc-infer-memories`, `arc-infer-state-properties`, `arc-find-initial-vectors`,
 `arc-make-tables`, and `arc-print-cost-model`.
 
-## What The Dialect Implies
+## Choose how time advances
 
-Seeing Arc means the compiler is no longer just preserving source hardware
-structure. It is preparing a simulator. State is becoming explicit storage,
-clocked updates are becoming scheduled state writes, and hierarchy is being
-reshaped into model and function boundaries that a runtime can execute.
+Use `arc.sim.step` when the harness controls input changes. Its
+optional time increment is applied **after** evaluation and is
+measured in femtoseconds. Time and clock level are separate: adding
+time does not toggle an external input. Use `arc.sim.run` when the
+model schedules its own future wakeups. It advances to scheduled
+events until termination or until there is nothing left to do.
+A quiescent model waiting for an external clock is not evidence
+that a complete test ran.
 
-It also implies that observability is an active concern. Taps, trace tap
-metadata, root inputs, root outputs, and runtime model metadata exist because a
-simulator must expose values to users and trace files, not merely compute final
-outputs.
+For a diagnostic exercise, remove the low step immediately before
+the last rising edge from the driver. Leave both assignments. With
+no intervening evaluation, the last emitted value stays `01`. Check
+the driver trace before changing the adder or the reset logic.
 
-The practical implication is that Arc IR should be read in terms of execution:
-what state exists, what reads happen before writes, which arc computes which
-next value, how time advances, and how the generated runtime will call into the
-model.
+## Sources and tests
 
-## How To Use It In Practice
-
-When reading an Arc file, start at `arc.model` and list its storage, root inputs,
-root outputs, initial regions, final regions, and clock-like regions. Then find
-the `arc.define` operations and see which `arc.state`, `arc.call`, or memory
-port operations use them.
-
-For correctness bugs, inspect `arc.state_read`, `arc.state_write`, memory
-ports, enables, resets, wakeups, and coroutine PCs. For performance bugs, look
-for too many small arcs, missed deduplication, large unsplit functions, missed
-vectorization, or expensive mux/control-flow shapes.
-
-The shortest beginner rule is: Arc is the circuit after it has become a
-simulation problem. Read it as a state machine plus runtime interface, not as
-source RTL.
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/Arc/Arc.td)
+- [JIT driver and clock toggles](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/integration_test/arcilator/JIT/counter.mlir)
+- [Initialization and finalization](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/integration_test/arcilator/JIT/lifecycle.mlir)
+- [Simulation status, context and time semantics](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/Arc/ArcOps.td)
+- [Arc transformation definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/Arc/ArcPasses.td)

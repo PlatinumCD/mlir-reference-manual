@@ -1,89 +1,88 @@
 # `nvgpu` Dialect
 
-## Beginner Summary
+A warp is going to multiply a `16 x 16` matrix by a `16 x 8`
+matrix. The first operand you see in the IR is a vector with only
+**eight** elements. Did an optimization lose the rest of the
+matrix?
 
-The `nvgpu` dialect is MLIR's structured NVIDIA GPU dialect.
+No. You are reading the *piece held by one thread* of a cooperative
+instruction. NVGPU lets a compiler express decisions such as
+“use this NVIDIA matrix instruction” or “stage this tile through
+shared memory” while still working with MLIR vectors, memrefs
+and explicit dependency tokens. A [Linalg contraction](linalg.md)
+can describe the mathematics without committing to any of that.
+[NVVM](nvvm.md) will go further and name the low-level operand
+groups, registers and intrinsics.
 
-It sits between portable GPU/vector IR and the lower-level `nvvm` dialect. It
-represents NVIDIA-specific GPU concepts such as asynchronous global-to-shared
-copies, Tensor Core MMA instructions, Tensor Memory Accelerator operations,
-memory barriers, and warpgroup MMA while still using MLIR types such as
-`memref` and `vector`.
+## Account for every element before reading the layout
 
-Think of `nvgpu` as the stage where a compiler is still using understandable
-MLIR data structures, but it has already decided that the target is NVIDIA
-hardware.
+Open [mma.mlir](../examples/mma.mlir). Its function is an
+instruction-level test, not a stand-alone kernel. A participating
+warp of 32 threads needs to supply the fragments in the layout
+required by this particular form of `mma.sync`.
 
-Most users should not start by writing `nvgpu` directly. A typical pipeline
-starts with higher-level dialects such as `linalg`, `tensor`, `scf`, `gpu`, and
-`vector`, then lowers selected parts into `nvgpu` when NVIDIA-specific hardware
-features are needed.
-
-## Why This Dialect Exists
-
-Portable GPU IR needs to describe ideas such as threads, blocks, memory
-transfers, vector operations, and matrix multiplication without committing to
-one vendor.
-
-NVIDIA GPUs expose features that are more specific than that:
-
-- `ldmatrix` loads for matrix fragments in shared memory.
-- Warp-level `mma.sync` and sparse `mma.sp.sync` Tensor Core operations.
-- Device-side asynchronous copies from global memory to shared memory.
-- Shared-memory memory barriers, or mbarriers, used by newer async operations.
-- Tensor Memory Accelerator, or TMA, descriptors, prefetches, loads, and stores.
-- Warpgroup MMA, or WGMMA, where multiple warps cooperate on matrix multiply.
-- NVIDIA-specific reciprocal lowering details.
-
-The `nvgpu` dialect exists so MLIR can represent those choices before dropping
-all the way to `nvvm` intrinsics and PTX-like operations. This middle level is
-useful because it keeps the IR structured enough for compiler transformations
-while exposing enough target information to select real NVIDIA instructions.
-
-## When It Matters
-
-The `nvgpu` dialect matters in NVIDIA GPU code generation after the compiler has
-already selected tiling, memory placement, vector shapes, and GPU mapping.
-
-A common pipeline shape is:
-
-```text
-linalg / tensor / scf / vector
-  -> tiling, fusion, vectorization, and bufferization
-  -> gpu modules, kernels, blocks, and threads
-  -> nvgpu for NVIDIA-specific async copy, MMA, TMA, and WGMMA operations
-  -> convert-nvgpu-to-nvvm
-  -> convert-gpu-to-nvvm and convert-math-to-nvvm as needed
-  -> convert-nvvm-to-llvm
-  -> LLVM/NVPTX/PTX lowering
+```mlir
+func.func @mma_sync(%arg0: vector<4x2xf16>,
+                    %arg1: vector<2x2xf16>,
+                    %arg2: vector<2x2xf16>) -> vector<2x2xf16> {
+  %d = nvgpu.mma.sync(%arg0, %arg1, %arg2) mmaShape = [16, 8, 16] :
+    (vector<4x2xf16>, vector<2x2xf16>, vector<2x2xf16>) -> vector<2x2xf16>
+  return %d : vector<2x2xf16>
+}
 ```
 
-It is especially important when optimizing matrix-heavy kernels, shared-memory
-data movement, or kernels that use Hopper-era features such as TMA and WGMMA.
+The operation computes `D = A * B + C`. Read `mmaShape` as
+`[M, N, K]`, **not** as the three dimensions of one tensor. The
+inner dimension `K` is reduced. For a fixed row and column of D,
+multiply 16 corresponding pairs, accumulate and include the
+original C entry. If every element of A is 1, every element of B
+is 2, and C starts at 3, each resulting entry should be 35.
 
-## When To Use It
+| Matrix | Logical shape | Values in a lane's fragment | Across 32 lanes |
+|---|---|---|---|
+| A | 16 by 16 | `4 * 2 = 8` | 256 |
+| B | 16 by 8 | `2 * 2 = 4` | 128 |
+| C or D | 16 by 8 | `2 * 2 = 4` | 128 |
 
-Use `nvgpu` when the IR is already targeting NVIDIA GPUs and the compiler needs
-to express NVIDIA-specific hardware operations without immediately losing MLIR's
-structured `memref` and `vector` information.
+This accounting catches a wrong shape, but it **cannot** catch
+all wrong layouts. An arbitrary eight values per lane still adds
+up to 256. If two rows are exchanged, the constant-valued test
+also passes. A second test can use an identity matrix for A, a
+different small value at each position of B, and zero C. The
+expected D now reproduces B, so misplaced values become visible.
+Use small exactly representable values when debugging layout;
+save rounding tests for a separate experiment.
 
-Use it for:
+## Watch the fragment become operands
 
-- Turning global-to-shared vector transfers into asynchronous device copies.
-- Representing `ldmatrix` loads from shared memory into register fragments.
-- Representing warp-level dense and sparse Tensor Core MMA.
-- Modeling mbarrier allocation, initialization, arrival, and waiting.
-- Building TMA descriptors and issuing TMA loads, stores, fences, and prefetches.
-- Representing warpgroup descriptors, accumulators, WGMMA execution, and stores.
-- Preparing NVIDIA-specific operations for lowering into `nvvm`.
+```bash
+mlir-opt examples/mma.mlir --convert-nvgpu-to-nvvm
+```
 
-Do not use it as a portable GPU abstraction. Code that must target NVIDIA,
-AMD, Intel, CPU vector units, and SPIR-V backends should stay in higher-level
-dialects until the target-specific split is intentional.
+Find the one `nvvm.mma.sync`. In this lowering, A becomes four
+two-half vectors, B becomes two, and C becomes two. The output
+also gives the row and column layouts. Trace an `llvm.extractvalue`
+on each side of the instruction. On the way in, it separates a
+fragment into arguments. On the way out, it unpacks the returned
+structure to rebuild a result with the expected type.
 
-## Core Concepts
+The casts next to the function signature are useful evidence:
+this pass changed the instruction before converting the enclosing
+function. Finish the boundary conversion in this example with:
 
-### NVGPU Is Not NVVM
+```bash
+mlir-opt examples/mma.mlir --convert-nvgpu-to-nvvm --convert-to-llvm \
+  --reconcile-unrealized-casts | mlir-translate --mlir-to-llvmir
+```
+
+Look for `llvm.nvvm.mma.m16n8k16.row.col.f16.f16`. Translation
+establishes a path to an intrinsic. It has not checked that a
+particular device supports it or that the calling kernel supplies
+the right values in all participating lanes.
+
+## Core concepts
+
+### NVGPU is Not NVVM
 
 `nvgpu` is NVIDIA-specific, but it is still higher-level than `nvvm`.
 
@@ -107,7 +106,7 @@ loads also move data into shared memory, and mbarriers live in shared memory.
 If a memref is in the wrong memory space, the IR may parse but fail verification
 or fail to lower into the intended NVIDIA instruction.
 
-### Async Copy Tokens And Groups
+### Async Copy Tokens and Groups
 
 `nvgpu.device_async_copy` starts a device-side asynchronous copy and returns a
 `!nvgpu.device.async.token`.
@@ -169,6 +168,9 @@ The dialect models WGMMA with:
 
 ## Operations
 
+::: {.op-index dialect="nvgpu"}
+:::
+
 ### Device Async Copy Operations
 
 - `nvgpu.device_async_copy` starts an asynchronous device-side copy from source
@@ -183,7 +185,7 @@ The dialect models WGMMA with:
 These operations usually appear after vector transfers have been mapped to a
 GPU memory movement pattern.
 
-### Matrix Fragment And MMA Operations
+### Matrix Fragment and MMA Operations
 
 - `nvgpu.ldmatrix` loads a matrix fragment from shared memory into vector
   registers. It is the structured NVGPU counterpart to NVIDIA `ldmatrix`.
@@ -191,7 +193,11 @@ GPU memory movement pattern.
 - `nvgpu.mma.sp.sync` represents warp-level sparse matrix multiply-accumulate
   with structured sparse metadata.
 
-These operations are important for Tensor Core lowering. Their `mmaShape`
+- `nvgpu.mma.block_scale` includes scale information for blocks
+  of input elements. Inspect the scales as well as the packed
+  data when two products disagree.
+
+For the dense and sparse synchronous forms, the `mmaShape`
 attributes describe the warp-level MMA shape, while their vector operands
 describe per-thread fragments.
 
@@ -241,6 +247,17 @@ perform efficiently.
 These operations are target-specific and require shapes and memory layouts that
 match NVIDIA WGMMA constraints.
 
+### Floating-point fragments
+
+`nvgpu.addf` and `nvgpu.subf` expose elementwise arithmetic
+to target-specific lowering. A vector operand need not map to
+one instruction: pairs can be processed together and an odd
+trailing element can require separate work. `nvgpu.extf` and
+`nvgpu.truncf` change precision. In a low-precision kernel,
+trace whether narrowing happens before accumulation or after
+it. Rounding every partial sum is different from rounding the
+final result once.
+
 ### Reciprocal Operation
 
 - `nvgpu.rcp` represents reciprocal calculation for `vector` values of `f32`.
@@ -279,7 +296,7 @@ The NVGPU transform dialect operations are:
 These transformations are structural. They work only when the surrounding IR has
 the expected loops, memory spaces, vector transfer shapes, and matmul forms.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 The main conversion pass is:
 
@@ -325,34 +342,19 @@ The implication is that `nvgpu` is not usually the end of the pipeline. It is a
 target-aware staging dialect that lets the compiler express NVIDIA GPU choices
 before final lowering.
 
-## Example IR
+## More examples
 
-### Loading A Matrix Fragment
+### Loading a Matrix Fragment
 
 ```mlir
 func.func @ldmatrix(%arg0: memref<?x?xf16, 3>, %x: index, %y: index) {
-  %l = nvgpu.ldmatrix %arg0[%x, %y] {numTiles = 4 : i32, transpose = false} :
+  %l = nvgpu.ldmatrix %arg0[%x, %y] numTiles = 4 transpose = false :
     memref<?x?xf16, 3> -> vector<4x2xf16>
   return
 }
 ```
 
 This example loads a matrix fragment from shared memory address space `3`.
-
-### Warp-Level MMA
-
-```mlir
-func.func @mma_sync(%arg0: vector<4x2xf16>,
-                    %arg1: vector<2x2xf16>,
-                    %arg2: vector<2x2xf16>) -> vector<2x2xf16> {
-  %d = nvgpu.mma.sync(%arg0, %arg1, %arg2) {mmaShape = [16, 8, 16]} :
-    (vector<4x2xf16>, vector<2x2xf16>, vector<2x2xf16>) -> vector<2x2xf16>
-  return %d : vector<2x2xf16>
-}
-```
-
-The `mmaShape` is the warp-level operation shape. The vector types describe the
-per-thread fragments.
 
 ### Sparse MMA
 
@@ -361,7 +363,7 @@ func.func @mma_sp_sync(%a: vector<4x2xf16>,
                        %b: vector<4x2xf16>,
                        %c: vector<2x2xf16>,
                        %meta: vector<2xi16>) -> vector<2x2xf16> {
-  %d = nvgpu.mma.sp.sync(%a, %b, %c) metadata(%meta) {mmaShape = [16, 8, 32]} :
+  %d = nvgpu.mma.sp.sync(%a, %b, %c) metadata(%meta) mmaShape = [16, 8, 32] :
     (vector<4x2xf16>, vector<4x2xf16>, vector<2x2xf16>) -> vector<2x2xf16>
   return %d : vector<2x2xf16>
 }
@@ -377,12 +379,13 @@ func.func @async_copy(%dst : memref<2x7x5xf32, 3>, %src : memref<4x5xf32>) {
   %copy = nvgpu.device_async_copy %src[%c0, %c0], %dst[%c0, %c0, %c0], 4
     : memref<4x5xf32> to memref<2x7x5xf32, 3>
   %group = nvgpu.device_async_create_group %copy
-  nvgpu.device_async_wait %group {numGroups = 1 : i32}
+  nvgpu.device_async_wait %group numGroups = 0
   return
 }
 ```
 
-The copy is started, grouped, and then waited on before the function returns.
+The copy is started and committed. Zero pending groups are allowed
+when the wait returns. The final exercise follows this dependency into NVVM.
 
 ### Mbarrier Lifecycle
 
@@ -428,7 +431,7 @@ func.func @warpgroup_mma(%descA: !nvgpu.warpgroup.descriptor<tensor = memref<128
                          %dst: memref<128x128xf32, 3>) {
   %acc = nvgpu.warpgroup.mma.init.accumulator
     -> !nvgpu.warpgroup.accumulator<fragmented = vector<128x128xf32>>
-  %out = nvgpu.warpgroup.mma %descA, %descB, %acc {transposeB} :
+  %out = nvgpu.warpgroup.mma %descA, %descB, %acc transposeB :
     !nvgpu.warpgroup.descriptor<tensor = memref<128x64xf16, 3>>,
     !nvgpu.warpgroup.descriptor<tensor = memref<64x128xf16, 3>>,
     !nvgpu.warpgroup.accumulator<fragmented = vector<128x128xf32>>
@@ -446,7 +449,7 @@ The accumulator is a fragmented value collectively owned by the warpgroup.
 
 ```mlir
 func.func @rcp(%in: vector<32x16xf32>) -> vector<32x16xf32> {
-  %out = nvgpu.rcp %in {approx = true, ftz = true} : vector<32x16xf32>
+  %out = nvgpu.rcp %in <{approx = true, ftz = true}> : vector<32x16xf32>
   return %out : vector<32x16xf32>
 }
 ```
@@ -454,27 +457,39 @@ func.func @rcp(%in: vector<32x16xf32>) -> vector<32x16xf32> {
 The reciprocal operation is specialized for NVIDIA lowering and currently
 targets `f32` vector values.
 
-## Mental Model
+## A second dependency: when is shared memory ready?
 
-The `nvgpu` dialect means:
+[stage.mlir](../examples/stage.mlir) is the copy-group example
+above. Inspect it after conversion:
 
-```text
-The compiler has chosen NVIDIA GPU behavior, but it still wants structured MLIR
-operations before final NVVM/PTX lowering.
+```bash
+mlir-opt examples/stage.mlir --convert-nvgpu-to-nvvm
 ```
 
-A beginner can read `nvgpu` IR as a set of explicit hardware commitments:
+Four `f32` elements become a **16-byte** transfer. Find the copy,
+`nvvm.cp.async.commit.group` and `nvvm.cp.async.wait.group 0`.
+The immediate is the number of most recent groups that may remain
+pending, not the number to complete. With only a single group
+issued, permitting one outstanding group would not establish that
+its destination was ready.
 
-- This data lives in global or shared memory.
-- This copy can run asynchronously.
-- This wait or mbarrier controls when async work is complete.
-- This vector fragment participates in a Tensor Core operation.
-- This descriptor tells NVIDIA hardware how to move or multiply a tile.
+Separate three decisions when scheduling a tiled multiply:
 
-Those commitments make the IR less portable but more useful for generating fast
-NVIDIA GPU code.
+1. Which thread issues each copy, and which shared addresses does
+   it own? The small test shows one issue, not an address mapping
+   for a whole block.
+2. What independent work fits between issuing the copy and waiting?
+   Waiting immediately is easy to reason about but exposes little
+   overlap.
+3. Which threads consume the destination? Completing a thread's own
+   outstanding copies is not in general the same as synchronizing
+   the whole block. Arrange the appropriate cross-thread ordering
+   before using other threads' data or recycling the buffer.
 
-## Gotchas
+A faster schedule must preserve all three facts. A token lets you
+represent the dependency. It cannot decide the mapping for you.
+
+## Common mistakes
 
 - `nvgpu` is NVIDIA-specific. Do not expect it to lower to non-NVIDIA GPU
   backends.
@@ -496,21 +511,19 @@ NVIDIA GPU code.
   `nvgpu-optimize-shared-memory` pass exists because valid shared-memory IR can
   still be slow.
 
-## Source Map
+## Source references
 
-Primary source files in the LLVM tree:
-
-- `mlir/include/mlir/Dialect/NVGPU/IR/NVGPU.td`
-- `mlir/include/mlir/Dialect/NVGPU/IR/NVGPUOps.td`
-- `mlir/include/mlir/Dialect/NVGPU/IR/NVGPUTypes.td`
-- `mlir/include/mlir/Dialect/NVGPU/TransformOps/NVGPUTransformOps.td`
-- `mlir/include/mlir/Dialect/NVGPU/Transforms/Passes.td`
-- `mlir/lib/Dialect/NVGPU/Transforms/`
-- `mlir/lib/Dialect/NVGPU/TransformOps/`
-- `mlir/lib/Conversion/NVGPUToNVVM/`
-- `mlir/lib/Conversion/VectorToGPU/`
+- [`mlir/include/mlir/Dialect/NVGPU/IR/NVGPU.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/NVGPU/IR/NVGPU.td)
+- [`mlir/include/mlir/Dialect/NVGPU/IR/NVGPUOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/NVGPU/IR/NVGPUOps.td)
+- [`mlir/include/mlir/Dialect/NVGPU/IR/NVGPUTypes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/NVGPU/IR/NVGPUTypes.td)
+- [`mlir/include/mlir/Dialect/NVGPU/TransformOps/NVGPUTransformOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/NVGPU/TransformOps/NVGPUTransformOps.td)
+- [`mlir/include/mlir/Dialect/NVGPU/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/NVGPU/Transforms/Passes.td)
+- [`mlir/lib/Dialect/NVGPU/Transforms/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/NVGPU/Transforms)
+- [`mlir/lib/Dialect/NVGPU/TransformOps/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/NVGPU/TransformOps)
+- [`mlir/lib/Conversion/NVGPUToNVVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/NVGPUToNVVM)
+- [`mlir/lib/Conversion/VectorToGPU/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/VectorToGPU)
 
 Useful tests:
 
-- `mlir/test/Dialect/NVGPU/`
-- `mlir/test/Conversion/NVGPUToNVVM/`
+- [`mlir/test/Dialect/NVGPU/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/NVGPU)
+- [`mlir/test/Conversion/NVGPUToNVVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/NVGPUToNVVM)

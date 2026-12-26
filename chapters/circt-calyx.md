@@ -1,38 +1,79 @@
 # CIRCT `calyx` Dialect
 
-The CIRCT `calyx` dialect models the Calyx intermediate language inside MLIR. Calyx is an intermediate language for hardware accelerator compilers. Its central idea is to combine a structural hardware language with a software-like control language.
+You have an adder, an XOR circuit and a register. Which values feed
+the adder? When is the register allowed to capture the answer? How
+does the controller learn the write is complete? The first question is
+about **wiring**. The other two are about **control**. Calyx keeps
+those descriptions separate so a hardware compiler can change the
+schedule without losing the resources being scheduled.
 
-For a beginner, the useful mental model is this: Calyx separates what hardware exists from when that hardware runs. The structural side contains components, ports, cells, memories, registers, wires, and assignments. The control side contains a schedule made from `seq`, `par`, `if`, `while`, `repeat`, `invoke`, and `enable` operations. A group of assignments describes a hardware action, and the control program decides when groups execute.
+This is useful in high-level synthesis (HLS), where a compiler turns
+a program into hardware. Use Calyx when you need to name actions,
+share a resource across those actions or express that one action must
+wait for another. It has both explicitly timed constructs and actions
+that report completion. A Calyx program is not necessarily a table of
+fixed clock cycles.
 
-The local checkout defines 68 `calyx` operations and 18 Calyx-related passes.
+## See the resources behind two expressions
 
-## When Calyx Is Important
+The [mix.mlir](../examples/circt/mix.mlir) function also appears in
+the [Handshake chapter](circt-handshake.md). For `a = 5` and `b = 3`
+the sum is 8. The exclusive OR of `00001000` with `00000101` is
+`00001101`, or 13. Both operations work on eight bits.
 
-`calyx` is important in high-level synthesis and accelerator compiler flows. It is useful when a compiler has a program with loops, memory accesses, arithmetic, function-like calls, or parallel regions and wants to generate custom hardware with an explicit schedule.
+```mlir
+func.func @mix(%a: i8, %b: i8) -> i8 {
+  %sum = arith.addi %a, %b : i8
+  %result = arith.xori %sum, %a : i8
+  return %result : i8
+}
+```
 
-Use this dialect when you need to answer questions like:
+```bash
+circt-opt examples/circt/mix.mlir --lower-scf-to-calyx -o mix-calyx.mlir
+```
 
-- What hardware resources are allocated for this accelerator?
-- Which assignments run as one scheduled action?
-- Is this operation part of structural datapath logic or control scheduling?
-- Are two groups meant to run sequentially or in parallel?
-- Has the schedule been compiled into group go/done wiring or an FSM?
-- Are registers, memories, and library operators still Calyx cells?
-- Has Calyx been lowered to `hw`, `comb`, `seq`, `sv`, or `fsm`?
+The function had two data inputs and one result. The generated
+`calyx.component` has two data inputs **plus** `clk`, `reset` and
+`go`. The outputs are the data result and `done`. The caller now
+needs a protocol for starting work and knowing when the result is
+ready.
 
-You usually encounter this dialect as a compilation target from SCF, LoopSchedule, Dahlia-like frontends, or other accelerator-oriented IRs. It is also useful as a readable way to inspect HLS output before it becomes lower-level hardware.
+Read the declarations first. In this example the compiler creates
+one `calyx.std_add`, one `calyx.std_xor` and a `calyx.register` for
+the returned value. Each declaration can have several SSA results.
+For the adder, those are the left input port, right input port and
+output port. They do **not** represent three arithmetic results.
 
-## Why It Is Needed
+## Trace one group backward
 
-Plain RTL can represent the final circuit, but it is not always a good place to express scheduling decisions. A compiler for custom hardware often wants to say: "these assignments form one action," "this action repeats," "these actions can run together," or "call this subcomponent and wait for its done signal." Those ideas are awkward if the compiler lowers immediately to wires, registers, and FSM state bits.
+Look in `calyx.wires` for the return group, named `@ret_assign_0` in
+this build. Read the assignment destinations, not their textual order.
 
-The `calyx` dialect keeps the structural and scheduling layers explicit. A `calyx.group` contains assignments that execute together. A `calyx.control` region says when groups run. Component interfaces have conventional `go`, `done`, `clk`, and `reset` ports. Cells expose named ports as SSA values, which lets MLIR transformations track data dependencies while preserving Calyx's hardware model.
+| Destination | Source | Why it is there |
+|---|---|---|
+| Adder left and right | Component inputs 0 and 1 | Compute the sum |
+| XOR left | Adder output | Consume the sum |
+| XOR right | Component input 0 | Use the original `a` again |
+| Return register data | XOR output | Store the final result |
+| Return register write enable | True while the group is active | Request the capture |
+| Group completion | Return register's `done` | Let control advance after the write |
 
-The implication is that Calyx is not only a netlist dialect. It is a scheduled hardware IR. Seeing Calyx usually means the compiler is still carrying both datapath structure and a control program.
+The two arithmetic operations occupy the same group. Their dependence
+is a path through combinational logic, not a promise of an intermediate
+register. Counting operations in the source function would predict
+neither the number of registers nor a clock frequency. If that path
+is too long, a redesigned schedule may have to save the sum and keep
+the matching copy of `a` for the next step.
 
-## Types And Attributes
+Now find `calyx.control`. Its sequence enables the group. If the
+register's input is correct but the result is stale, start with
+the group enable, write enable and completion signal. Changing the
+XOR cell is unlikely to repair a missing register write.
 
-This checkout does not define custom Calyx types in TableGen. Calyx operations use ordinary MLIR and CIRCT value types such as signless integers, function types, and hardware-related types from dependent dialects.
+## Types and attributes
+
+Calyx operations use ordinary MLIR and CIRCT value types such as signless integers, function types, and hardware-related types from dependent dialects.
 
 The important Calyx metadata is carried through operation attributes and interfaces. Component ports have names, directions, and dictionaries of port attributes. Common port attributes include `clk`, `reset`, `go`, and `done`, which identify the control interface required by a normal `calyx.component`.
 
@@ -42,11 +83,14 @@ The dialect uses a `Direction` concept with input and output cases. It also reco
 
 For a beginner, the key point is that a Calyx SSA value often represents a named hardware port, not just a computed value. When you see `%r.in` or `%r.done`, that is a port of a cell, and assignments connect ports together.
 
-## Operation Inventory
+## Operation reference
 
-This checkout defines 68 `calyx` operations. They fall into four broad groups: structural containers, scheduled groups and assignments, control operations, and primitive/library cells.
+::: {.op-index dialect="calyx"}
+:::
 
-### Components, Cells, Wires, And Groups
+The 68 operations fall into four groups: structural containers, scheduled groups and assignments, control operations, and primitive/library cells.
+
+### Components, Cells, Wires, and Groups
 
 These operations define the main structural shape of a Calyx program:
 
@@ -125,6 +169,9 @@ Memory ops can have multiple dimensions. Their size attributes describe each dim
 
 These operations model standard Calyx library primitives:
 
+<details>
+<summary>27 names in this group</summary>
+
 ```text
 calyx.std_add
 calyx.std_sub
@@ -155,11 +202,13 @@ calyx.std_wire
 calyx.std_signext
 ```
 
+</details>
+
 These are hardware cells rather than normal MLIR arithmetic ops. For example, `calyx.std_add` exposes left, right, and out ports. `calyx.std_mux` exposes condition, true, false, and output ports. Shift, compare, pad, slice, not, wire, and sign-extension cells follow the same port-based style.
 
 The unsigned comparison cells include `calyx.std_lt`, `calyx.std_le`, `calyx.std_gt`, `calyx.std_ge`, `calyx.std_eq`, and `calyx.std_neq`. The signed comparison cells include `calyx.std_slt`, `calyx.std_sle`, `calyx.std_sgt`, `calyx.std_sge`, `calyx.std_seq`, and `calyx.std_sneq`.
 
-### Pipelined And Floating-Point Library Cells
+### Pipelined and Floating-Point Library Cells
 
 These operations model multi-cycle arithmetic and IEEE 754-style primitives:
 
@@ -181,17 +230,17 @@ The pipelined standard cells have `clk`, `reset`, `go`, input, output, and `done
 
 ### Complete Op List
 
-For reference, the exact Calyx operation names in this checkout are:
+For reference, the exact Calyx operation names in this revision are:
 
 ```text
 calyx.assign, calyx.comb_component, calyx.comb_group, calyx.component, calyx.constant, calyx.control, calyx.cycle, calyx.enable, calyx.group, calyx.group_done, calyx.group_go, calyx.ieee754.add, calyx.ieee754.compare, calyx.ieee754.divSqrt, calyx.ieee754.fpToInt, calyx.ieee754.intToFp, calyx.ieee754.mul, calyx.if, calyx.instance, calyx.invoke, calyx.memory, calyx.par, calyx.primitive, calyx.register, calyx.repeat, calyx.seq, calyx.seq_mem, calyx.static_group, calyx.static_if, calyx.static_par, calyx.static_repeat, calyx.static_seq, calyx.std_add, calyx.std_and, calyx.std_divs_pipe, calyx.std_divu_pipe, calyx.std_eq, calyx.std_ge, calyx.std_gt, calyx.std_le, calyx.std_lsh, calyx.std_lt, calyx.std_mult_pipe, calyx.std_mux, calyx.std_neq, calyx.std_not, calyx.std_or, calyx.std_pad, calyx.std_rems_pipe, calyx.std_remu_pipe, calyx.std_rsh, calyx.std_seq, calyx.std_sge, calyx.std_sgt, calyx.std_shru, calyx.std_signext, calyx.std_sle, calyx.std_slice, calyx.std_slt, calyx.std_sneq, calyx.std_srsh, calyx.std_sub, calyx.std_wire, calyx.std_xor, calyx.undef, calyx.undefined, calyx.while, calyx.wires
 ```
 
-## Transformations And Conversions
+## Transformations and conversions
 
 The Calyx passes can be read as four related pipelines: prepare structured loops for Calyx, lower source IR into Calyx, compile Calyx control, and lower Calyx into FSM or hardware.
 
-### Lowering Into Calyx
+### Lowering into Calyx
 
 `lower-scf-to-calyx` lowers SCF and standard MLIR operations into Calyx. It can choose a top-level function as the entry component and has options for source-location metadata and JSON memory content output.
 
@@ -221,7 +270,7 @@ The Calyx passes can be read as four related pipelines: prepare structured loops
 
 `calyx-native` calls out to the native Rust-based Calyx compiler, runs a specified native pass pipeline, and returns a valid Calyx dialect program.
 
-### Lowering Through FSM
+### Lowering through FSM
 
 `lower-calyx-to-fsm` lowers the Calyx control schedule to an `fsm.machine` nested inside the `calyx.control` region. The intermediate FSM still refers to Calyx groups and can be optimized before final materialization.
 
@@ -229,7 +278,7 @@ The Calyx passes can be read as four related pipelines: prepare structured loops
 
 `calyx-remove-groups-fsm` outlines the FSM to module scope, instantiates it in the Calyx component, replaces group go/done behavior with wires, and removes the remaining group structure.
 
-### Lowering Out Of Calyx
+### Lowering Out of Calyx
 
 `lower-calyx-to-hw` lowers Calyx to the lower CIRCT hardware dialects. Components become HW modules, wires and assignments become hardware wiring, library cells lower to `comb`, `seq`, `sv`, or `hw` constructs where supported, and already-compiled control can become ordinary hardware logic.
 
@@ -241,53 +290,42 @@ The exact Calyx-related pass names covered in this chapter are:
 affine-parallel-unroll, affine-ploop-unparallelize, calyx-affine-to-scf, calyx-clk-insertion, calyx-compile-control, calyx-gicm, calyx-go-insertion, calyx-native, calyx-remove-comb-groups, calyx-remove-groups, calyx-remove-groups-fsm, calyx-reset-insertion, exclude-exec-region-canonicalize, lower-calyx-to-fsm, lower-calyx-to-hw, lower-loopschedule-to-calyx, lower-scf-to-calyx, materialize-calyx-to-fsm
 ```
 
-## What It Implies
+## Make the controller visible
 
-Seeing `calyx.component` means the IR still has a Calyx component boundary, including port metadata and the structural/control split.
+First stop after adding the clock, reset and group guards:
 
-Seeing `calyx.wires`, `calyx.group`, `calyx.comb_group`, or `calyx.static_group` means assignments are still grouped into scheduled actions. A group is not just a block of code. It is a named action that can be enabled by control.
-
-Seeing `calyx.control`, `calyx.seq`, `calyx.par`, `calyx.if`, `calyx.while`, `calyx.repeat`, or `calyx.invoke` means the schedule is still explicit. The compiler has not fully lowered control into go/done wiring or FSM state.
-
-Seeing `calyx.group_go` means `calyx-go-insertion` or a similar preparation step has made group activation explicit. Seeing no groups after `calyx-remove-groups` means the design is closer to plain structural hardware.
-
-Seeing `calyx.register`, `calyx.memory`, `calyx.seq_mem`, or a `calyx.std_*` operation means hardware resources are still represented as Calyx cells with named ports. After `lower-calyx-to-hw`, those cells should become lower CIRCT hardware operations or module instances.
-
-Seeing `lower-calyx-to-fsm` in a pipeline means the schedule is being represented as FSM control before hardware lowering. Seeing `lower-calyx-to-hw` means the compiler is leaving the Calyx abstraction.
-
-## How To Read Calyx IR
-
-Start with the component signature. Find the ports marked `go`, `done`, `clk`, and `reset`, then identify ordinary data inputs and outputs.
-
-Next, inspect `calyx.wires`. Cells such as registers, memories, arithmetic operators, and component instances define hardware resources. Assignments connect their ports. If assignments are inside a group, they are only active when that group runs.
-
-Then read the control region. A simple schedule might enable one group. A more complex schedule might sequence groups, run some in parallel, branch on a condition group, repeat a body, or invoke another component.
-
-Finally, check which lowering stage you are in. If control operations are still present, Calyx is still scheduled. If groups have been compiled or removed, the design is moving toward explicit wiring, FSMs, or `hw` modules.
-
-## Minimal Example
-
-This simplified example shows the shape of a Calyx component with one group and a schedule that enables it:
-
-```mlir
-calyx.component @AddOne(%in: i32, %go: i1 {go}, %clk: i1 {clk}, %reset: i1 {reset})
-    -> (%out: i32, %done: i1 {done}) {
-  %one.out = calyx.constant @one <1 : i32> : i32
-  %add.left, %add.right, %add.out = calyx.std_add @add : i32, i32, i32
-
-  calyx.wires {
-    calyx.group @compute {
-      calyx.assign %add.left = %in : i32
-      calyx.assign %add.right = %one.out : i32
-      calyx.assign %out = %add.out : i32
-      calyx.group_done %go : i1
-    }
-  }
-
-  calyx.control {
-    calyx.enable @compute
-  }
-}
+```bash
+circt-opt examples/circt/mix.mlir --lower-scf-to-calyx \
+  --calyx-clk-insertion --calyx-reset-insertion --calyx-go-insertion
 ```
 
-The important reading is the split. The adder and constant are structural cells. The group wires their ports for one action. The control region says that the component runs by enabling that action. Later passes can insert group go signals, compile the schedule, remove groups, or lower the whole component to ordinary hardware dialects.
+The return register now has explicit clock and reset assignments.
+Notice the guard on its write enable: the group's `go` qualifies the
+assignment. This explains how two groups can describe different
+drivers of a shared resource without both being active at once.
+Putting two writers in a parallel block does not by itself arbitrate
+their conflict. Either guarantee mutual exclusion or supply distinct
+resources.
+
+For a coordinated path through controller generation, use CIRCT's
+HLS driver:
+
+```bash
+hlstool examples/circt/mix.mlir --calyx-hw --ir --output-level=sv -o controlled.mlir
+```
+
+This emits **MLIR**, not a Verilog text file. In this build
+`hw.module @mix` contains an instance named `"controller"` of
+`@control_mix`. Look for the eight-bit `comb.add` and `comb.xor` in
+the data path and the state updates in the control module. The
+original group is no longer the unit of execution. Its job has been
+distributed between signals in the controller and guarded assignments
+in the datapath.
+
+## Sources and tests
+
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/Calyx/Calyx.td)
+- [Registers and groups created from arithmetic](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/SCFToCalyx/convert_simple.mlir)
+- [Guarding assignments with group activation](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Calyx/go-insertion.mlir)
+- [Control compiled into state and wires](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Calyx/compile-control.mlir)
+- [The HLS driver route through Calyx and FSM](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/integration_test/Dialect/Calyx/simple_arith.mlir)

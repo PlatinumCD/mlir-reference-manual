@@ -1,77 +1,94 @@
 # `ptr` Dialect
 
-## Beginner Summary
+A routine receives a pointer to the beginning of a row of floating-
+point samples. It wants the third sample. What should it add to the
+pointer: 2, 8, or something else?
 
-The `ptr` dialect gives MLIR an opaque pointer type and pointer operations.
+With a [memref](memref.md) the compiler knows the element type,
+shape and indexing layout. With an opaque `ptr` value it knows the
+memory space but does not have a row length, element type or stride.
+The operation performing the access has to supply much of what the
+type used to tell us. That is a useful trade at a low-level
+interface, provided the missing information really is available
+somewhere else.
 
-Its main type is `!ptr.ptr<memory-space>`. This represents a pointer-like
-handle to memory without baking in an element type. The dialect also provides
-operations for pointer constants, loads, stores, pointer arithmetic,
-masked/vector memory access, and conversions between opaque pointers and other
-pointer-like types such as `memref`.
+## Keep a record of the units
 
-Think of `ptr` as a target-independent pointer vocabulary that sits between
-higher-level memory abstractions and lower-level LLVM pointer operations.
+Assume the caller supplies a valid, suitably aligned array of at
+least three consecutive `f32` elements in the generic memory space.
+This is [pointer.mlir](../examples/pointer.mlir).
 
-## Why This Dialect Exists
+```mlir
+func.func @read_third(%base: !ptr.ptr<#ptr.generic_space>) -> f32 {
+  %two = index.constant 2
+  %size = ptr.type_offset f32 : index
+  %delta = index.mul %two, %size
+  %at = ptr.ptr_add %base, %delta : !ptr.ptr<#ptr.generic_space>, index
+  %v = ptr.load %at : !ptr.ptr<#ptr.generic_space> -> f32
+  return %v : f32
+}
+```
 
-MLIR has several ways to talk about memory:
+The constant 2 counts **elements**. `ptr.type_offset` asks for the
+spacing of successive `f32` elements in the target layout. Multiplying
+the two gives a displacement in **bytes**, the unit needed by
+`ptr.ptr_add`. On a layout with four-byte spacing and an illustrative
+base address of 1000, the elements start at 1000, 1004 and 1008.
 
-- `memref` describes shaped memory with layout metadata.
-- `llvm.ptr` is the LLVM dialect pointer type near LLVM lowering.
-- GPU and target dialects carry target-specific address spaces.
+An offset of 2 bytes would land inside the first sample. An offset
+of 8 elements would overshoot this three-element example altogether.
+Both mistakes can survive ordinary integer type checking. Keeping
+units in the names of intermediate values is a practical defense.
 
-The `ptr` dialect provides a common opaque pointer layer. It can represent a
-raw pointer value while still keeping memory-space information, data-layout
-queries, and metadata conversions explicit.
+What if the input is every other element of a larger array? The
+third visible sample is four underlying elements away. The pointer
+alone cannot distinguish this case. Pass a stride, preserve a
+descriptor, or require contiguity in the interface. Replacing a
+view with its base pointer is not a complete lowering of indexing.
 
-This is useful because pointer-like objects often have two parts:
+## Inspect what the LLVM conversion covers
 
-- The actual address.
-- Metadata needed to reconstruct a richer object, such as a memref descriptor.
+```bash
+mlir-opt examples/pointer.mlir --convert-to-llvm --reconcile-unrealized-casts
+```
 
-The dialect separates those ideas with `ptr.to_ptr`, `ptr.get_metadata`, and
-`ptr.from_ptr`.
+The result is deliberately an **intermediate** program in the
+reference build. Read the two `llvm.getelementptr` operations
+separately. One computes the offset of a single `f32` relative to
+a zero pointer and converts that offset to an integer. It does not
+load from address zero. The second uses `i8` elements to advance
+the actual base by a byte displacement.
 
-## When It Matters
+Near the end, the pointer passes through an
+`unrealized_conversion_cast` to a `ptr` value and a `ptr.load`
+survives. The [conversion patterns](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/PtrToLLVM/PtrToLLVM.cpp)
+cover the address calculation in this example but not that load.
+The generic pass can succeed even though the final LLVM translator
+cannot consume the remaining operations. A repeated cast cleanup
+does not supply missing load semantics.
 
-The `ptr` dialect matters in pipelines that need to manipulate pointer values
-without immediately committing to LLVM IR.
+To isolate the issue, change the function to return
+`!ptr.ptr<#ptr.generic_space>`, remove the load and return `%at`
+with the pointer type. The calculation alone can now cross the
+boundary. In a production lowering, choose a path that implements
+the required memory operation and preserves its address space,
+alignment and access guarantees.
 
-It appears around:
+## Distinguish pointer arithmetic from permission to read
 
-- Lowering memrefs or other pointer-like objects.
-- Target-independent pointer arithmetic.
-- Address constants and null pointers.
-- Memory-space-aware loads and stores.
-- Masked loads/stores and gather/scatter operations.
-- Data-layout-driven pointer sizes, alignments, and type offsets.
-- Conversion paths that eventually produce LLVM pointer operations.
+A numerically plausible address can still refer to freed storage,
+the wrong memory space or bytes outside the allocation. Neither a
+successful addition nor a well-typed `ptr.load` proves the caller's
+preconditions. In particular, an `inbounds` flag is a promise under
+the operation's rules, not a generated bounds check.
 
-It is especially important when a compiler wants an opaque pointer type but
-still wants memory space attributes and pointer-like metadata to remain visible.
+If the caller cannot guarantee three elements, keep the length and
+guard the access. [The control-flow example](cf.md) shows how to
+skip a load entirely when it would be invalid. For a dense tensor
+pipeline, defer pointer-only reasoning until the remaining consumers
+no longer need the higher-level shape and alias information.
 
-## When To Use It
-
-Use `ptr` when your IR needs explicit pointer values.
-
-Use it for:
-
-- Representing null or raw-address pointer constants.
-- Performing byte-based pointer arithmetic.
-- Loading from or storing to an opaque pointer.
-- Computing pointer differences.
-- Modeling masked loads/stores and gather/scatter memory operations.
-- Converting a pointer-like object to an opaque pointer.
-- Reconstructing a pointer-like object from a pointer plus metadata.
-- Querying the byte offset of one element of a type.
-
-Do not use `ptr` as a replacement for `memref` when shape, layout, and bounds
-are still semantically important. Use `memref` while the compiler benefits from
-structured memory information, and lower toward `ptr` when raw pointer behavior
-is the useful abstraction.
-
-## Core Concepts
+## Core concepts
 
 ### Opaque Pointers
 
@@ -90,8 +107,9 @@ Example:
 %x = ptr.load %p : !ptr.ptr<#ptr.generic_space> -> f32
 ```
 
-The pointer says where to load from. The operation says the loaded value type is
-`f32`.
+The pointer identifies the address and memory space. The access requests
+an `f32`. Check the caller's storage contract before assuming that request
+is valid.
 
 ### Memory Spaces
 
@@ -154,7 +172,7 @@ Example:
 
 Sizes and alignments are stored in bits and must be divisible by 8.
 
-## Types And Attributes
+## Types and Attributes
 
 | Type or attribute | Meaning |
 | --- | --- |
@@ -173,6 +191,9 @@ The dialect also defines enum properties for:
 - Pointer difference flags: `none`, `nuw`, and `nsw`.
 
 ## Operations
+
+::: {.op-index dialect="ptr"}
+:::
 
 The dialect has 13 operations.
 
@@ -203,7 +224,7 @@ The dialect has 13 operations.
 
 The attribute is typed by the result pointer type.
 
-### Loads And Stores
+### Loads and Stores
 
 `ptr.load` and `ptr.store` are scalar memory operations.
 
@@ -224,7 +245,7 @@ They support memory modifiers:
 Atomic loads and stores require explicit alignment and support only valid atomic
 value types for the memory space.
 
-### Masked And Vectorized Memory Ops
+### Masked and Vectorized Memory Ops
 
 The dialect supports shaped memory access:
 
@@ -298,11 +319,11 @@ Important folds include:
 The metadata rule is deliberately conservative. A raw pointer plus arbitrary
 metadata is not always equivalent to the original pointer-like object.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 Ptr-to-LLVM lowering is exposed through the generic `convert-to-llvm` pass by a
 Ptr dialect conversion interface. There is no standalone `convert-ptr-to-llvm`
-pass in the local pass registry inspected for this chapter.
+pass in the reference build.
 
 The current Ptr-to-LLVM conversion patterns cover:
 
@@ -323,9 +344,9 @@ every Ptr memory operation such as `ptr.load`, `ptr.store`, `ptr.gather`, or
 lowering pipeline must ensure they are handled by the appropriate conversion or
 legalization path for the target.
 
-## Example IR
+## More examples
 
-### Null Pointer And Byte Offset
+### Null Pointer and Byte Offset
 
 ```mlir
 func.func @offset(%p: !ptr.ptr<#ptr.generic_space>, %i: index)
@@ -339,7 +360,7 @@ func.func @offset(%p: !ptr.ptr<#ptr.generic_space>, %i: index)
 }
 ```
 
-### Load And Store
+### Load and Store
 
 ```mlir
 func.func @load_store(%p: !ptr.ptr<#ptr.generic_space>, %v: f32) -> f32 {
@@ -361,7 +382,7 @@ func.func @masked(%p: !ptr.ptr<#ptr.generic_space>,
 }
 ```
 
-### Memref Pointer And Metadata Round Trip
+### Memref Pointer and Metadata Round Trip
 
 ```mlir
 func.func @round_trip(%m: memref<?xf32, #ptr.generic_space>)
@@ -375,31 +396,22 @@ func.func @round_trip(%m: memref<?xf32, #ptr.generic_space>)
 }
 ```
 
-## Mental Model
+## Isolate the zero-offset case
 
-The easiest mental model is:
+Change the element index in the opening function from 2 to 0.
+Run `--canonicalize` before conversion. In this build the type
+offset, multiplication and pointer addition vanish; the load uses
+the original base. The simplification says that the two addresses
+are identical. It does not say whether the original base can be
+dereferenced.
 
-- `memref` is structured memory with shape and layout.
-- `ptr` is a raw address plus a memory-space contract.
-- `ptr_metadata` is the extra information needed to rebuild structured memory.
-- `llvm.ptr` is the final LLVM pointer representation after lowering.
+This case also makes a useful test of an address calculation pass.
+A zero offset can hide a missing scale factor. Keep a second test
+with a nonzero position and a type larger than one byte.
 
-So a lowering can peel a memref into:
+## Common mistakes
 
-```text
-raw pointer: ptr.to_ptr
-metadata:    ptr.get_metadata
-```
-
-and later rebuild it with:
-
-```text
-ptr.from_ptr
-```
-
-## Gotchas
-
-### Pointer Arithmetic Is In Bytes
+### Pointer Arithmetic is in Bytes
 
 `ptr.ptr_add` offsets are byte offsets. Use `ptr.type_offset` if you want to
 advance by one element of a type.
@@ -409,7 +421,7 @@ advance by one element of a type.
 The pointer type is opaque. The element type belongs to the load, store, or
 type-offset operation.
 
-### Metadata Is Not Optional For Every Reconstruction
+### Metadata is Not Optional for Every Reconstruction
 
 Some pointer-like types need metadata. Rebuilding a memref from a pointer
 without correct metadata can be invalid or semantically wrong.
@@ -420,27 +432,27 @@ The memory-space attribute can decide whether a load, store, atomic operation,
 or cast is legal. `#ptr.generic_space` is permissive, but target memory spaces
 may not be.
 
-### Conversion Is Partial
+### Conversion is Partial
 
 Do not assume every Ptr operation disappears after `convert-to-llvm`. Check the
 target pipeline. In the inspected source, the Ptr conversion interface handles
 types, constants, pointer arithmetic, type offsets, and memref pointer/metadata
 casts, but not every memory operation.
 
-## Source Map
+## Source references
 
 Use these source files when you want to inspect or update the dialect:
 
 | Area | File |
 | --- | --- |
-| Dialect and types | `mlir/include/mlir/Dialect/Ptr/IR/PtrDialect.td` |
-| Operations | `mlir/include/mlir/Dialect/Ptr/IR/PtrOps.td` |
-| Attributes | `mlir/include/mlir/Dialect/Ptr/IR/PtrAttrDefs.td` |
-| Enums | `mlir/include/mlir/Dialect/Ptr/IR/PtrEnums.td` |
-| Memory-space interface | `mlir/include/mlir/Dialect/Ptr/IR/MemorySpaceInterfaces.td` |
-| Dialect implementation | `mlir/lib/Dialect/Ptr/IR/PtrDialect.cpp` |
-| Type implementation | `mlir/lib/Dialect/Ptr/IR/PtrTypes.cpp` |
-| Attribute implementation | `mlir/lib/Dialect/Ptr/IR/PtrAttrs.cpp` |
-| LLVM conversion | `mlir/lib/Conversion/PtrToLLVM/PtrToLLVM.cpp` |
-| Dialect tests | `mlir/test/Dialect/Ptr/` |
-| LLVM conversion tests | `mlir/test/Conversion/PtrToLLVM/` |
+| Dialect and types | [`mlir/include/mlir/Dialect/Ptr/IR/PtrDialect.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Ptr/IR/PtrDialect.td) |
+| Operations | [`mlir/include/mlir/Dialect/Ptr/IR/PtrOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Ptr/IR/PtrOps.td) |
+| Attributes | [`mlir/include/mlir/Dialect/Ptr/IR/PtrAttrDefs.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Ptr/IR/PtrAttrDefs.td) |
+| Enums | [`mlir/include/mlir/Dialect/Ptr/IR/PtrEnums.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Ptr/IR/PtrEnums.td) |
+| Memory-space interface | [`mlir/include/mlir/Dialect/Ptr/IR/MemorySpaceInterfaces.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Ptr/IR/MemorySpaceInterfaces.td) |
+| Dialect implementation | [`mlir/lib/Dialect/Ptr/IR/PtrDialect.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Ptr/IR/PtrDialect.cpp) |
+| Type implementation | [`mlir/lib/Dialect/Ptr/IR/PtrTypes.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Ptr/IR/PtrTypes.cpp) |
+| Attribute implementation | [`mlir/lib/Dialect/Ptr/IR/PtrAttrs.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Ptr/IR/PtrAttrs.cpp) |
+| LLVM conversion | [`mlir/lib/Conversion/PtrToLLVM/PtrToLLVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/PtrToLLVM/PtrToLLVM.cpp) |
+| Dialect tests | [`mlir/test/Dialect/Ptr/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Ptr) |
+| LLVM conversion tests | [`mlir/test/Conversion/PtrToLLVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/PtrToLLVM) |

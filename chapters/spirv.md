@@ -1,89 +1,93 @@
 # `spirv` Dialect
 
-## Beginner Summary
+A compute shader should fill an eight-element buffer with the
+numbers 1 through 8. The arithmetic takes one addition. Most of
+the work of shipping the shader is answering other questions:
+Which invocation am I? Where did the host put the buffer? How far
+apart are consecutive elements? Which entry point should the driver
+launch? A correct addition cannot rescue a disagreement on any one
+of these points.
 
-The `spirv` dialect is MLIR's representation of SPIR-V.
+SPIR-V is an intermediate language consumed by environments such
+as Vulkan and OpenCL. MLIR's `spirv` dialect represents its
+instructions and module-level contracts in a form MLIR passes can
+inspect. Compared with a [GPU kernel](gpu.md), many choices are
+now explicit. Compared with a binary, the module is still easy
+to transform and diagnose. Use this level when the choice of
+execution environment and supported features is part of the
+problem.
 
-SPIR-V is a binary intermediate language used for graphics shaders and compute
-kernels in Khronos ecosystems such as Vulkan, OpenCL, and OpenGL. In MLIR, the
-`spirv` dialect gives that world a structured textual IR with MLIR parsing,
-verification, transformation, and conversion support.
+## Read a complete compute shader from the outside in
 
-Think of `spirv` as the point where a compiler has stopped describing a generic
-loop, tensor, GPU kernel, or vector operation and has started describing
-something that should map closely to SPIR-V instructions.
+Here is [step.mlir](../examples/step.mlir). Its host must bind a
+writable buffer of at least 32 bytes at descriptor set 0, binding
+0, and dispatch **one** workgroup in each dimension. The shader
+has no bounds check. These conditions are part of this example,
+not facts inferred by a validator.
 
-The dialect is target-facing. It is still MLIR, but it is much closer to a
-portable GPU/shader binary format than dialects like `linalg`, `tensor`, `scf`,
-`vector`, or `gpu`.
-
-## Why This Dialect Exists
-
-MLIR needs a way to lower generic program structure into SPIR-V without losing
-all compiler structure at once.
-
-The `spirv` dialect exists to:
-
-- Model SPIR-V instructions as MLIR operations.
-- Model SPIR-V modules, functions, globals, entry points, execution modes,
-  memory models, storage classes, decorations, and capabilities.
-- Keep SPIR-V-specific validation visible in MLIR instead of waiting until
-  binary serialization.
-- Support transformations that are specific to Vulkan, OpenCL, WebGPU, GLSL,
-  and SPIR-V extensions.
-- Serialize to and deserialize from SPIR-V binary form.
-- Provide a target for conversions from `arith`, `cf`, `func`, `gpu`, `index`,
-  `math`, `memref`, `scf`, `tensor`, `vector`, `ub`, `complex`, and TOSA-related
-  dialects.
-
-The dialect mostly tracks the semantic level of the SPIR-V specification. Some
-operations differ representationally where MLIR regions, types, attributes, or
-symbols make the IR easier to analyze and rewrite.
-
-## When It Matters
-
-The `spirv` dialect matters late in compilation for SPIR-V targets.
-
-Typical Vulkan or compute pipeline shape:
-
-```text
-linalg / tensor / scf / vector / gpu
-  -> tiling, fusion, bufferization, and GPU mapping
-  -> arith/cf/func/gpu/index/math/memref/scf/vector conversions
-  -> spirv.module with storage classes, entry points, and capabilities
-  -> SPIR-V-specific cleanup, ABI lowering, layout decoration, and VCE update
-  -> SPIR-V binary serialization or further lowering when appropriate
+```mlir
+!Output = !spirv.ptr<!spirv.struct<(!spirv.array<8 x i32, stride=4> [0])>, StorageBuffer>
+spirv.module Logical GLSL450 requires #spirv.vce<v1.3, [Shader], []> {
+  spirv.GlobalVariable @gid built_in("GlobalInvocationId") : !spirv.ptr<vector<3xi32>, Input>
+  spirv.GlobalVariable @out bind(0, 0) : !Output
+  spirv.func @step() -> () "None" {
+    %id = spirv.mlir.addressof @gid : !spirv.ptr<vector<3xi32>, Input>
+    %vec = spirv.Load "Input" %id : vector<3xi32>
+    %x = spirv.CompositeExtract %vec[0 : i32] : vector<3xi32>
+    %one = spirv.Constant 1 : i32
+    %next = spirv.IAdd %x, %one : i32
+    %out = spirv.mlir.addressof @out : !Output
+    %zero = spirv.Constant 0 : i32
+    %slot = spirv.AccessChain %out[%zero, %x] :
+        !Output, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
+    spirv.Store "StorageBuffer" %slot, %next : i32
+    spirv.Return
+  }
+  spirv.EntryPoint "GLCompute" @step, @gid
+  spirv.ExecutionMode @step "LocalSize", 8, 1, 1
+}
 ```
 
-It also matters when debugging why a Vulkan, OpenCL, or WebGPU target accepts or
-rejects an operation. In SPIR-V, type bitwidths, storage classes, capabilities,
-extensions, addressing model, memory model, and client API rules are part of
-the contract.
+Start at the bottom. `EntryPoint` exposes `@step` as a compute
+entry point. `LocalSize` fixes eight invocations across x and one
+each across y and z **per workgroup**. The host supplies a
+workgroup count, not an invocation count. Dispatching eight
+workgroups along x would start 64 invocations, most of them
+outside this array.
 
-## When To Use It
+Now read the globals. `@gid` is supplied by the execution
+environment. Its storage class is `Input`, and its three coordinates
+are loaded as a vector. `@out` is storage made accessible through a
+resource binding. It is a pointer to a structure whose first member
+starts at byte offset zero and contains eight 32-bit elements with a
+four-byte stride. The type alias `!Output` saves typing; it doesn't
+allocate that buffer.
 
-Use `spirv` when your compiler pipeline is intentionally targeting SPIR-V or a
-SPIR-V-based environment.
+### Follow invocation five
 
-Use it for:
+| Intermediate | What it refers to | Value for this invocation |
+|---|---|---|
+| `%id` | Address of the built-in input | A pointer, not the number 5 |
+| `%vec` | Loaded coordinates | `(5, 0, 0)` |
+| `%x` | Component zero | 5 |
+| `%next` | Value to write | 6 |
+| `%slot` | Member 0, array element 5 | Byte offset 20 from the buffer base |
 
-- Device shader or compute code for Vulkan, OpenCL, OpenGL, or WebGPU-related
-  flows.
-- Inspecting the result of GPU-to-SPIR-V or vector-to-SPIR-V lowering.
-- Representing SPIR-V memory, pointer, global variable, entry point, execution
-  mode, and storage class decisions.
-- Representing SPIR-V arithmetic, logical, bit, control-flow, atomic, image,
-  group, subgroup, cooperative matrix, and extension operations.
-- Running SPIR-V-specific cleanup passes before serialization.
-- Lowering SPIR-V into LLVM dialect for supported host/runtime-oriented flows.
+`CompositeExtract` looks inside a value. `AccessChain` walks
+through the type of an object and returns an **address**. Only
+`Store` changes the buffer. Because the eight invocations write
+distinct slots, they can run in any order without coordinating
+with each other. The host still needs the appropriate execution
+and memory synchronization before consuming the result.
 
-Do not use `spirv` as the first IR for normal compiler optimization. For most
-programs, start in higher-level dialects and let conversion passes introduce
-SPIR-V when the target constraints are known.
+This is why the host's launch geometry matters to correctness.
+Changing the workgroup count in y to two would leave x in range,
+but two invocations would now write each slot. Equal data is not
+a synchronization mechanism.
 
-## Core Concepts
+## Core concepts
 
-### Modules, Addressing Model, And Memory Model
+### Modules, Addressing Model, and Memory Model
 
 A full SPIR-V program is represented with `spirv.module`.
 
@@ -98,7 +102,7 @@ spirv.module Logical GLSL450 {
 These choices are not decoration. They affect what pointers, storage classes,
 memory operations, and capabilities are legal.
 
-### Target Environment And Availability
+### Target Environment and Availability
 
 SPIR-V has versions, capabilities, extensions, and client API limits. MLIR
 models this through target environment attributes such as `spirv.target_env`.
@@ -154,7 +158,7 @@ Lowering from `scf` or `cf` to `spirv` must respect these rules. `scf` ops that
 yield values may need SPIR-V variables plus loads and stores because SPIR-V
 structured control flow does not yield values the same way MLIR `scf` does.
 
-### ABI And Interface Variables
+### ABI and Interface Variables
 
 SPIR-V entry functions cannot use ordinary function parameters in the same way
 as high-level MLIR functions. For GPU lowering, resource arguments often become
@@ -167,10 +171,12 @@ those attributes into `spirv.GlobalVariable`, `spirv.EntryPoint`, and
 
 ## Operations
 
-The `spirv` dialect is large because SPIR-V is large. It includes core
-instructions, extended instruction sets, and vendor or extension operations.
+::: {.op-index dialect="spirv"}
+:::
 
-The most useful beginner grouping is:
+The index contains 455 operations, including core instructions,
+extended instruction sets and vendor-specific extensions.
+To identify what a module requires, first separate the following groups:
 
 - Structure and module operations: `spirv.module`, `spirv.func`,
   `spirv.EntryPoint`, `spirv.ExecutionMode`, `spirv.ExecutionModeId`,
@@ -203,114 +209,30 @@ The most useful beginner grouping is:
 - Vendor and extension operations: `spirv.EXT.*`, `spirv.KHR.*`, and
   `spirv.INTEL.*`.
 
-### Complete Generated Operation Inventory
+### A stronger name can mean a stronger promise
 
-The generated operation list in this LLVM checkout is:
+Suppose a storage buffer ends with a runtime-sized array.
+`spirv.ArrayLength` can obtain its length. Computing the address
+of element `i` is a separate operation. `spirv.InBoundsAccessChain`
+uses the same shape of operands as `spirv.AccessChain` but
+promises that the resulting pointer is within the base object.
+The word *in bounds* is not a runtime range check. You need
+a proof, for example from a dominating branch on the index,
+before making that stronger claim.
 
-`spirv.AccessChain`, `spirv.All`, `spirv.Any`, `spirv.ARM.Graph`, `spirv.ARM.GraphConstant`
-`spirv.ARM.GraphEntryPoint`, `spirv.ARM.GraphOutputs`, `spirv.AtomicAnd`
-`spirv.AtomicCompareExchange`, `spirv.AtomicCompareExchangeWeak`, `spirv.AtomicExchange`
-`spirv.AtomicIAdd`, `spirv.AtomicIDecrement`, `spirv.AtomicIIncrement`, `spirv.AtomicISub`
-`spirv.AtomicLoad`, `spirv.AtomicOr`, `spirv.AtomicSMax`, `spirv.AtomicSMin`
-`spirv.AtomicStore`, `spirv.AtomicUMax`, `spirv.AtomicUMin`, `spirv.AtomicXor`, `spirv.Bitcast`
-`spirv.BitCount`, `spirv.BitFieldInsert`, `spirv.BitFieldSExtract`, `spirv.BitFieldUExtract`
-`spirv.BitReverse`, `spirv.BitwiseAnd`, `spirv.BitwiseOr`, `spirv.BitwiseXor`, `spirv.Branch`
-`spirv.BranchConditional`, `spirv.CL.acos`, `spirv.CL.acosh`, `spirv.CL.asin`, `spirv.CL.asinh`
-`spirv.CL.atan`, `spirv.CL.atan2`, `spirv.CL.atanh`, `spirv.CL.cbrt`, `spirv.CL.ceil`
-`spirv.CL.clz`, `spirv.CL.cos`, `spirv.CL.cosh`, `spirv.CL.erf`, `spirv.CL.erfc`, `spirv.CL.exp`
-`spirv.CL.exp10`, `spirv.CL.exp2`, `spirv.CL.expm1`, `spirv.CL.fabs`, `spirv.CL.floor`
-`spirv.CL.fma`, `spirv.CL.fmax`, `spirv.CL.fmin`, `spirv.CL.ldexp`, `spirv.CL.log`
-`spirv.CL.log10`, `spirv.CL.log1p`, `spirv.CL.log2`, `spirv.CL.mix`, `spirv.CL.pow`
-`spirv.CL.pown`, `spirv.CL.printf`, `spirv.CL.rint`, `spirv.CL.rootn`, `spirv.CL.round`
-`spirv.CL.rsqrt`, `spirv.CL.s_abs`, `spirv.CL.s_max`, `spirv.CL.s_min`, `spirv.CL.sin`
-`spirv.CL.sinh`, `spirv.CL.sqrt`, `spirv.CL.tan`, `spirv.CL.tanh`, `spirv.CL.trunc`
-`spirv.CL.u_max`, `spirv.CL.u_min`, `spirv.CompositeConstruct`, `spirv.CompositeExtract`
-`spirv.CompositeInsert`, `spirv.Constant`, `spirv.ControlBarrier`, `spirv.ConvertFToS`
-`spirv.ConvertFToU`, `spirv.ConvertPtrToU`, `spirv.ConvertSToF`, `spirv.ConvertUToF`
-`spirv.ConvertUToPtr`, `spirv.CopyMemory`, `spirv.Dot`, `spirv.EmitVertex`, `spirv.EndPrimitive`
-`spirv.EntryPoint`, `spirv.ExecutionMode`, `spirv.ExecutionModeId`, `spirv.ExperimentalML.Call`
-`spirv.EXT.AtomicFAdd`, `spirv.EXT.ConstantCompositeReplicate`, `spirv.EXT.EmitMeshTasks`
-`spirv.EXT.SetMeshOutputs`, `spirv.EXT.SpecConstantCompositeReplicate`, `spirv.FAdd`
-`spirv.FConvert`, `spirv.FDiv`, `spirv.FMod`, `spirv.FMul`, `spirv.FNegate`, `spirv.FOrdEqual`
-`spirv.FOrdGreaterThan`, `spirv.FOrdGreaterThanEqual`, `spirv.FOrdLessThan`
-`spirv.FOrdLessThanEqual`, `spirv.FOrdNotEqual`, `spirv.FRem`, `spirv.FSub`, `spirv.func`
-`spirv.FunctionCall`, `spirv.FUnordEqual`, `spirv.FUnordGreaterThan`
-`spirv.FUnordGreaterThanEqual`, `spirv.FUnordLessThan`, `spirv.FUnordLessThanEqual`
-`spirv.FUnordNotEqual`, `spirv.GenericCastToPtr`, `spirv.GenericCastToPtrExplicit`
-`spirv.GL.Acos`, `spirv.GL.Acosh`, `spirv.GL.Asin`, `spirv.GL.Asinh`, `spirv.GL.Atan`
-`spirv.GL.Atan2`, `spirv.GL.Atanh`, `spirv.GL.Ceil`, `spirv.GL.Cos`, `spirv.GL.Cosh`
-`spirv.GL.Cross`, `spirv.GL.Degrees`, `spirv.GL.Distance`, `spirv.GL.Exp`, `spirv.GL.Exp2`
-`spirv.GL.FAbs`, `spirv.GL.FClamp`, `spirv.GL.FindILsb`, `spirv.GL.FindSMsb`
-`spirv.GL.FindUMsb`, `spirv.GL.Floor`, `spirv.GL.Fma`, `spirv.GL.FMax`, `spirv.GL.FMin`
-`spirv.GL.FMix`, `spirv.GL.Fract`, `spirv.GL.FrexpStruct`, `spirv.GL.FSign`
-`spirv.GL.InverseSqrt`, `spirv.GL.Ldexp`, `spirv.GL.Length`, `spirv.GL.Log`, `spirv.GL.Log2`
-`spirv.GL.Normalize`, `spirv.GL.PackHalf2x16`, `spirv.GL.PackSnorm4x8`, `spirv.GL.Pow`
-`spirv.GL.Radians`, `spirv.GL.Reflect`, `spirv.GL.Round`, `spirv.GL.RoundEven`, `spirv.GL.SAbs`
-`spirv.GL.SClamp`, `spirv.GL.Sin`, `spirv.GL.Sinh`, `spirv.GL.SMax`, `spirv.GL.SMin`
-`spirv.GL.Sqrt`, `spirv.GL.SSign`, `spirv.GL.Tan`, `spirv.GL.Tanh`, `spirv.GL.Trunc`
-`spirv.GL.UClamp`, `spirv.GL.UMax`, `spirv.GL.UMin`, `spirv.GL.UnpackHalf2x16`
-`spirv.GL.UnpackSnorm4x8`, `spirv.GlobalVariable`, `spirv.GroupBroadcast`, `spirv.GroupFAdd`
-`spirv.GroupFMax`, `spirv.GroupFMin`, `spirv.GroupIAdd`, `spirv.GroupNonUniformAll`
-`spirv.GroupNonUniformAllEqual`, `spirv.GroupNonUniformAny`, `spirv.GroupNonUniformBallot`
-`spirv.GroupNonUniformBallotBitCount`, `spirv.GroupNonUniformBallotFindLSB`
-`spirv.GroupNonUniformBallotFindMSB`, `spirv.GroupNonUniformBitwiseAnd`
-`spirv.GroupNonUniformBitwiseOr`, `spirv.GroupNonUniformBitwiseXor`
-`spirv.GroupNonUniformBroadcast`, `spirv.GroupNonUniformBroadcastFirst`
-`spirv.GroupNonUniformElect`, `spirv.GroupNonUniformFAdd`, `spirv.GroupNonUniformFMax`
-`spirv.GroupNonUniformFMin`, `spirv.GroupNonUniformFMul`, `spirv.GroupNonUniformIAdd`
-`spirv.GroupNonUniformIMul`, `spirv.GroupNonUniformLogicalAnd`, `spirv.GroupNonUniformLogicalOr`
-`spirv.GroupNonUniformLogicalXor`, `spirv.GroupNonUniformQuadSwap`
-`spirv.GroupNonUniformRotateKHR`, `spirv.GroupNonUniformShuffle`
-`spirv.GroupNonUniformShuffleDown`, `spirv.GroupNonUniformShuffleUp`
-`spirv.GroupNonUniformShuffleXor`, `spirv.GroupNonUniformSMax`, `spirv.GroupNonUniformSMin`
-`spirv.GroupNonUniformUMax`, `spirv.GroupNonUniformUMin`, `spirv.GroupSMax`, `spirv.GroupSMin`
-`spirv.GroupUMax`, `spirv.GroupUMin`, `spirv.IAdd`, `spirv.IAddCarry`, `spirv.IEqual`
-`spirv.Image`, `spirv.ImageDrefGather`, `spirv.ImageFetch`, `spirv.ImageQuerySize`
-`spirv.ImageRead`, `spirv.ImageSampleExplicitLod`, `spirv.ImageSampleImplicitLod`
-`spirv.ImageSampleProjDrefImplicitLod`, `spirv.ImageWrite`, `spirv.IMul`
-`spirv.InBoundsPtrAccessChain`, `spirv.INotEqual`, `spirv.INTEL.ControlBarrierArrive`
-`spirv.INTEL.ControlBarrierWait`, `spirv.INTEL.ConvertBF16ToF`, `spirv.INTEL.ConvertFToBF16`
-`spirv.INTEL.MaskedGather`, `spirv.INTEL.MaskedScatter`, `spirv.INTEL.RoundFToTF32`
-`spirv.INTEL.SubgroupBlockRead`, `spirv.INTEL.SubgroupBlockWrite`, `spirv.IsFinite`
-`spirv.IsInf`, `spirv.IsNan`, `spirv.IsNormal`, `spirv.ISub`, `spirv.ISubBorrow`
-`spirv.KHR.AssumeTrue`, `spirv.KHR.CooperativeMatrixLength`, `spirv.KHR.CooperativeMatrixLoad`
-`spirv.KHR.CooperativeMatrixMulAdd`, `spirv.KHR.CooperativeMatrixStore`, `spirv.KHR.Expect`
-`spirv.KHR.GroupFMul`, `spirv.KHR.GroupIMul`, `spirv.KHR.SubgroupBallot`, `spirv.Kill`
-`spirv.Load`, `spirv.LogicalAnd`, `spirv.LogicalEqual`, `spirv.LogicalNot`
-`spirv.LogicalNotEqual`, `spirv.LogicalOr`, `spirv.MatrixTimesMatrix`, `spirv.MatrixTimesScalar`
-`spirv.MatrixTimesVector`, `spirv.MemoryBarrier`, `spirv.MemoryNamedBarrier`
-`spirv.mlir.addressof`, `spirv.mlir.loop`, `spirv.mlir.merge`, `spirv.mlir.referenceof`
-`spirv.mlir.selection`, `spirv.mlir.yield`, `spirv.module`, `spirv.NamedBarrierInitialize`
-`spirv.Not`, `spirv.Ordered`, `spirv.OuterProduct`, `spirv.PtrAccessChain`
-`spirv.PtrCastToGeneric`, `spirv.Return`, `spirv.ReturnValue`, `spirv.SampledImage`
-`spirv.SConvert`, `spirv.SDiv`, `spirv.SDot`, `spirv.SDotAccSat`, `spirv.Select`
-`spirv.SGreaterThan`, `spirv.SGreaterThanEqual`, `spirv.ShiftLeftLogical`
-`spirv.ShiftRightArithmetic`, `spirv.ShiftRightLogical`, `spirv.SLessThan`
-`spirv.SLessThanEqual`, `spirv.SMod`, `spirv.SMulExtended`, `spirv.SNegate`
-`spirv.SpecConstant`, `spirv.SpecConstantComposite`, `spirv.SpecConstantOperation`, `spirv.SRem`
-`spirv.Store`, `spirv.SUDot`, `spirv.SUDotAccSat`, `spirv.Switch`, `spirv.Tosa.Abs`
-`spirv.Tosa.Add`, `spirv.Tosa.ArgMax`, `spirv.Tosa.ArithmeticRightShift`, `spirv.Tosa.AvgPool2D`
-`spirv.Tosa.BitwiseAnd`, `spirv.Tosa.BitwiseNot`, `spirv.Tosa.BitwiseOr`
-`spirv.Tosa.BitwiseXor`, `spirv.Tosa.Cast`, `spirv.Tosa.Ceil`, `spirv.Tosa.Clamp`
-`spirv.Tosa.Clz`, `spirv.Tosa.Concat`, `spirv.Tosa.Conv2D`, `spirv.Tosa.Conv3D`
-`spirv.Tosa.Cos`, `spirv.Tosa.DepthwiseConv2D`, `spirv.Tosa.Equal`, `spirv.Tosa.Erf`
-`spirv.Tosa.Exp`, `spirv.Tosa.FFT2D`, `spirv.Tosa.Floor`, `spirv.Tosa.Gather`
-`spirv.Tosa.Greater`, `spirv.Tosa.GreaterEqual`, `spirv.Tosa.IntDiv`, `spirv.Tosa.Log`
-`spirv.Tosa.LogicalAnd`, `spirv.Tosa.LogicalLeftShift`, `spirv.Tosa.LogicalNot`
-`spirv.Tosa.LogicalOr`, `spirv.Tosa.LogicalRightShift`, `spirv.Tosa.LogicalXor`
-`spirv.Tosa.MatMul`, `spirv.Tosa.Maximum`, `spirv.Tosa.MaxPool2D`, `spirv.Tosa.Minimum`
-`spirv.Tosa.Mul`, `spirv.Tosa.Negate`, `spirv.Tosa.Pad`, `spirv.Tosa.Pow`
-`spirv.Tosa.Reciprocal`, `spirv.Tosa.ReduceAll`, `spirv.Tosa.ReduceAny`, `spirv.Tosa.ReduceMax`
-`spirv.Tosa.ReduceMin`, `spirv.Tosa.ReduceProduct`, `spirv.Tosa.ReduceSum`, `spirv.Tosa.Rescale`
-`spirv.Tosa.Reshape`, `spirv.Tosa.Resize`, `spirv.Tosa.Reverse`, `spirv.Tosa.RFFT2D`
-`spirv.Tosa.Rsqrt`, `spirv.Tosa.Scatter`, `spirv.Tosa.Select`, `spirv.Tosa.Sigmoid`
-`spirv.Tosa.Sin`, `spirv.Tosa.Slice`, `spirv.Tosa.Sub`, `spirv.Tosa.Table`, `spirv.Tosa.Tanh`
-`spirv.Tosa.Tile`, `spirv.Tosa.Transpose`, `spirv.Tosa.TransposeConv2D`, `spirv.Transpose`
-`spirv.UConvert`, `spirv.UDiv`, `spirv.UDot`, `spirv.UDotAccSat`, `spirv.UGreaterThan`
-`spirv.UGreaterThanEqual`, `spirv.ULessThan`, `spirv.ULessThanEqual`, `spirv.UMod`
-`spirv.UMulExtended`, `spirv.Undef`, `spirv.Unordered`, `spirv.Unreachable`, `spirv.Variable`
-`spirv.VectorExtractDynamic`, `spirv.VectorInsertDynamic`, `spirv.VectorShuffle`
-`spirv.VectorTimesMatrix`, `spirv.VectorTimesScalar`
+Likewise, `spirv.SatConvertSToU` is not a reinterpretation of
+the sign bit. Converting -1 to an unsigned value with saturation
+gives zero. Look for its counterpart `spirv.SatConvertUToS`
+when the destination is signed. Availability also matters:
+an operation listed here may be unavailable under the target
+environment selected for a particular shader.
+
+Use the lookup to isolate an instruction set. For example,
+`spirv.CL.` includes OpenCL math operations such as
+`spirv.CL.hypot`, while `spirv.GL.NMin` belongs to the GLSL
+family and has a specific rule for NaNs. Do not silently swap
+one instruction set for another because the last part of an
+operation name sounds familiar.
 
 ## Transformations
 
@@ -338,7 +260,7 @@ SPIR-V-specific transformation passes:
 These passes are usually used after conversion into `spirv`, before binary
 serialization or target-specific handoff.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 Common paths into `spirv`:
 
@@ -383,20 +305,21 @@ surface. If a conversion fails, the reason is often not just "the pattern is
 missing"; it may be that the target environment does not allow the operation,
 type, storage class, extension, or capability.
 
-## Example IR
+## More examples
 
 ### Arithmetic
 
 ```mlir
 func.func @spirv_arithmetic(%x: i32, %y: i32) -> i32 {
   %sum = spirv.IAdd %x, %y : i32
-  %twice = spirv.IMul %sum, %sum : i32
-  return %twice : i32
+  %square = spirv.IMul %sum, %sum : i32
+  return %square : i32
 }
 ```
 
-This looks similar to ordinary arithmetic, but the operations are SPIR-V
-instructions with SPIR-V type legality rules.
+With inputs 2 and 3 this returns 25, the square of the sum. This and
+the following `func.func` snippets isolate individual instructions for
+`mlir-opt`. They are **not** complete modules for the serializer.
 
 ### Composite Construction
 
@@ -439,7 +362,7 @@ func.func @spirv_branch() -> () {
 
 SPIR-V control flow has its own terminators and structured-control-flow rules.
 
-### Module, Global Variable, And Access Chain
+### Module, Global Variable, and Access Chain
 
 ```mlir
 spirv.module Logical GLSL450 {
@@ -456,26 +379,41 @@ spirv.module Logical GLSL450 {
 `spirv.AccessChain` computes a pointer into a composite object. This is common
 when lowering structured memory references into SPIR-V pointer operations.
 
-## Mental Model
+## Separate serialization, validation and execution
 
-The `spirv` dialect means:
+From the examples directory's parent, use the MLIR translator and
+the separate SPIRV-Tools utilities:
 
-```text
-The compiler is now speaking in SPIR-V concepts: modules, storage classes,
-capabilities, extensions, entry points, pointer types, and SPIR-V instructions.
+```bash
+mlir-translate --no-implicit-module --serialize-spirv examples/step.mlir -o step.spv
+spirv-val --target-env vulkan1.1 step.spv
+spirv-dis step.spv
+mlir-translate --deserialize-spirv step.spv
 ```
 
-A beginner can read `spirv` IR by asking:
+The serializer wants a `spirv.module` at the top level. If it
+reports that it got a `builtin.module`, check the implicit wrapper
+before changing the shader. Define the globals before taking their
+addresses. A symbol reference that MLIR can resolve is not by
+itself a promise that the serializer can assign a forward reference
+an ID in every position.
 
-- What target environment is this module meant for?
-- What addressing and memory model does the module use?
-- Which storage class does each pointer refer to?
-- Are the integer, float, vector, image, matrix, and pointer types legal for the
-  target?
-- Which capabilities and extensions are implied by the operations?
-- Which high-level dialects have already been lowered away?
+For this module `spirv-val` succeeds without printing anything.
+In the disassembly look for `OpExecutionMode ... LocalSize 8 1 1`,
+`ArrayStride 4`, the binding and descriptor set decorations, and
+an `OpStore`. The deserializer can expand the alias and show the
+`Block` decoration explicitly. Compare the layout and the
+instruction dependencies, not the spelling of numeric IDs.
 
-## Gotchas
+Validation checks rules for the selected environment. It did
+not look at your host program, bind a resource or observe eight
+numbers. A hardware test would also initialize a buffer with a
+sentinel, dispatch once, synchronize, and check for exactly
+`[1, 2, 3, 4, 5, 6, 7, 8]`. A buffer left at its initial value
+points to a different investigation than a consistent stride
+error.
+
+## Common mistakes
 
 - `spirv` is target-facing. It is not a general-purpose high-level GPU dialect.
 - Target environment matters. The same op may be legal under one version,
@@ -496,24 +434,22 @@ A beginner can read `spirv` IR by asking:
 - `convert-spirv-to-llvm` is useful for supported lowering paths, but SPIR-V is
   often intended to serialize to SPIR-V binary rather than pass through LLVM.
 
-## Source Map
+## Source references
 
-Primary source files in the LLVM tree:
-
-- `mlir/include/mlir/Dialect/SPIRV/IR/SPIRVBase.td`
-- `mlir/include/mlir/Dialect/SPIRV/IR/SPIRVOps.td`
-- `mlir/include/mlir/Dialect/SPIRV/IR/SPIRVAttributes.td`
-- `mlir/include/mlir/Dialect/SPIRV/IR/SPIRVTypes.h`
-- `mlir/include/mlir/Dialect/SPIRV/Transforms/Passes.td`
-- `mlir/lib/Dialect/SPIRV/IR/`
-- `mlir/lib/Dialect/SPIRV/Transforms/`
-- `mlir/lib/Dialect/SPIRV/Linking/`
+- [`mlir/include/mlir/Dialect/SPIRV/IR/SPIRVBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SPIRV/IR/SPIRVBase.td)
+- [`mlir/include/mlir/Dialect/SPIRV/IR/SPIRVOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SPIRV/IR/SPIRVOps.td)
+- [`mlir/include/mlir/Dialect/SPIRV/IR/SPIRVAttributes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SPIRV/IR/SPIRVAttributes.td)
+- [`mlir/include/mlir/Dialect/SPIRV/IR/SPIRVTypes.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SPIRV/IR/SPIRVTypes.h)
+- [`mlir/include/mlir/Dialect/SPIRV/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SPIRV/Transforms/Passes.td)
+- [`mlir/lib/Dialect/SPIRV/IR/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/SPIRV/IR)
+- [`mlir/lib/Dialect/SPIRV/Transforms/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/SPIRV/Transforms)
+- [`mlir/lib/Dialect/SPIRV/Linking/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/SPIRV/Linking)
 - `mlir/lib/Conversion/*ToSPIRV/`
-- `mlir/lib/Conversion/SPIRVToLLVM/`
+- [`mlir/lib/Conversion/SPIRVToLLVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/SPIRVToLLVM)
 
 Useful tests:
 
-- `mlir/test/Dialect/SPIRV/IR/`
-- `mlir/test/Dialect/SPIRV/Transforms/`
+- [`mlir/test/Dialect/SPIRV/IR/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/SPIRV/IR)
+- [`mlir/test/Dialect/SPIRV/Transforms/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/SPIRV/Transforms)
 - `mlir/test/Conversion/*ToSPIRV/`
-- `mlir/test/Conversion/SPIRVToLLVM/`
+- [`mlir/test/Conversion/SPIRVToLLVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/SPIRVToLLVM)

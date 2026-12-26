@@ -1,55 +1,91 @@
 # `emitc` Dialect
 
-## Beginner Summary
+A firmware team already has a C++ compiler, a build system, and a
+library that only exposes headers. They want to inspect the generated
+source and compile it with the same flags as the rest of the product.
+Sending them an LLVM object file might solve the computation but
+miss the integration requirement.
 
-The `emitc` dialect represents C and C++ code inside MLIR. It is used near the end of a lowering pipeline when the goal is to print readable C/C++ instead of lowering to LLVM IR, SPIR-V, or another binary-oriented target.
+EmitC makes **source code** the compiler's output. Its operations
+represent things the next compiler will recognize: not just sums
+and loops, but writable locations, expressions, declarations, files,
+calls and includes. The point of keeping those things in MLIR until
+the end is that a pass can still reason about their structure.
+Inside a string of C++ text, a reference is just a sequence of
+characters.
 
-For a beginner, the important idea is that EmitC is source-oriented. It has operations for C-like arithmetic, function calls, variables, assignments, arrays, pointers, includes, globals, control flow, classes, fields, and raw verbatim text. The final step is usually the `mlir-to-cpp` translation, which prints EmitC IR as C/C++ code.
+## A place to write and a value to keep
 
-Use EmitC when your compiler should produce C or C++ as an output artifact. Do not use it as a replacement for `arith`, `scf`, `memref`, or `func` early in a compiler pipeline.
+A caller wants to increase a counter and receive its *old* value.
+Suppose the array is `[3, 10, 2, 6]`, the slot is 1, and the
+deposit is 7. The answer is 10. The new array contains 17 in that
+slot. A generator that prints `return counts[slot];` **after** the
+assignment would return 17 instead. We have to represent both a
+location and a snapshot of its previous contents.
 
-## Why This Dialect Exists
+[deposit.mlir](../examples/deposit.mlir) expresses the difference:
 
-Many compiler pipelines lower to LLVM or a hardware dialect. Some pipelines instead need a portable C or C++ source file. This can be useful for:
+```mlir
+emitc.include <"stddef.h">
+emitc.include <"stdint.h">
 
-- Generating code for platforms where a C/C++ compiler is the final backend.
-- Integrating with build systems or embedded toolchains.
-- Emitting readable reference code.
-- Lowering MLIR programs into C APIs, C++ classes, or C-like kernels.
-- Preserving source-level constructs that would be awkward after LLVM lowering.
+emitc.func @deposit(%counts: !emitc.array<4xui32>, %slot: !emitc.size_t,
+                    %delta: ui32) -> ui32 {
+  %cell = emitc.subscript %counts[%slot] :
+      (!emitc.array<4xui32>, !emitc.size_t) -> !emitc.lvalue<ui32>
+  %before = emitc.load %cell : !emitc.lvalue<ui32>
+  %after = emitc.add %before, %delta : (ui32, ui32) -> ui32
+  emitc.assign %after : ui32 to %cell : !emitc.lvalue<ui32>
+  emitc.return %before : ui32
+}
+```
 
-The `emitc` dialect exists because C/C++ has concepts that generic SSA dialects do not model directly: lvalues, declarations, includes, arrays as source types, pointer syntax, class fields, raw code fragments, and operator precedence.
+| Name | Kind | What remains true after the assignment? |
+|---|---|---|
+| `%cell` | `!emitc.lvalue<ui32>` | Still identifies the same writable slot |
+| `%before` | `ui32` | Still the number 10 |
+| `%after` | `ui32` | Still the number 17 |
 
-## When It Matters
+An SSA value naming a location is defined once. The **contents**
+of that location can change more than once. `emitc.load` is the
+moment this program commits to the old contents. `emitc.assign`
+takes the new value and the destination; it doesn't redefine
+`%cell`. Compare the distinction between a [memref](memref.md)
+and the scalar returned by `memref.load`.
 
-EmitC matters when the pipeline target is source code rather than object code. It is especially relevant after the program has already been simplified into structured loops, scalar arithmetic, memref-like access, and function calls.
+### What the next compiler sees
 
-Typical users include:
+```bash
+mlir-translate --mlir-to-cpp examples/deposit.mlir
+```
 
-- Code generators that want to emit C99 or C++11-compatible code.
-- MLIR examples and integrations that need a human-readable output target.
-- Embedded or accelerator flows that use vendor C/C++ compilers downstream.
-- Frontends that want to lower a restricted MLIR program to portable source.
-- Tests that check how MLIR constructs print as C/C++.
+The two headers make `size_t` and `uint32_t` visible. The body in
+this build prints as:
 
-## When To Use It
+```cpp
+uint32_t deposit(uint32_t v1[4], size_t v2, uint32_t v3) {
+  uint32_t v4 = v1[v2];
+  uint32_t v5 = v4 + v3;
+  v1[v2] = v5;
+  return v4;
+}
+```
 
-Use `emitc` when:
+Find the one subscript read and the one subscript write. The
+variable names are unimportant. The read has to occur before the
+write, and the return has to use the saved value. In a function
+parameter the array spelling does not enforce a runtime check of
+the caller's buffer size. The caller still owes the function
+accessible storage and a valid index.
 
-- You are deliberately targeting C or C++ source emission.
-- Your IR is already close to C-like structured control flow.
-- You need explicit arrays, pointers, lvalues, assignments, and source-level calls.
-- You need to inject target-specific C/C++ names with opaque calls or verbatim text.
-- You want to use `mlir-translate -mlir-to-cpp`.
+Choosing `ui32` here deliberately asks for an unsigned C++ type.
+When lowering signless integer arithmetic, make sure the generated
+source implements the original overflow behavior. Signed overflow
+in ordinary C++ addition is not a general implementation of
+fixed-width wrapping addition. Also examine integer promotions
+for types narrower than `int`.
 
-Avoid using EmitC when:
-
-- You still need high-level tensor, vector, affine, or sparse optimizations.
-- You need LLVM-level ABI control, instruction selection, or binary codegen.
-- You want aggressive target-specific optimization inside MLIR.
-- The code depends on C/C++ semantics that the EmitC emitter does not model.
-
-## Core Concepts
+## Core concepts
 
 ### Source-Oriented IR
 
@@ -109,15 +145,18 @@ The final printer is registered as `mlir-to-cpp`. It expects the translated oper
 
 ## Operations
 
+::: {.op-index dialect="emitc"}
+:::
+
 EmitC operations are best understood by source-code role.
 
-### Modules, Files, Includes, And Raw Text
+### Modules, Files, Includes, and Raw Text
 
 - `emitc.file` groups code for a named output file id. The C++ translation can filter by `-file-id`.
 - `emitc.include` emits an include directive, either quoted or angled.
 - `emitc.verbatim` emits raw source text and can substitute operands into placeholders.
 
-### Functions And Calls
+### Functions and Calls
 
 - `emitc.func` defines an EmitC function with an SSACFG region.
 - `emitc.return` returns from an `emitc.func`.
@@ -126,7 +165,7 @@ EmitC operations are best understood by source-code role.
 - `emitc.call_opaque` emits a call to a named C/C++ function or expression that is not modeled as an MLIR symbol.
 - `emitc.member_call_opaque` emits an opaque member call, such as a C++ method call on a receiver.
 
-### Values, Variables, Loads, And Assignments
+### Values, Variables, Loads, and Assignments
 
 - `emitc.constant` creates a typed constant from a typed attribute or an opaque attribute.
 - `emitc.literal` creates a source expression from literal text.
@@ -135,7 +174,18 @@ EmitC operations are best understood by source-code role.
 - `emitc.assign` writes a value into an lvalue.
 - `emitc.yield` terminates regions in EmitC control-flow and expression operations.
 
-### Arithmetic, Logical, And Comparison Operators
+The compound assignments `emitc.add_assign`, `emitc.sub_assign`,
+`emitc.mul_assign`, `emitc.div_assign` and `emitc.rem_assign`
+update a location. The distinction between the value before and
+after an update is particularly visible in `emitc.post_increment`
+and `emitc.pre_increment`. For an initial 10, both leave 11 in
+storage. The expression `x++` produces 10; `++x` produces 11.
+The corresponding decrement operations are `emitc.post_decrement`
+and `emitc.pre_decrement`. Do not replace an increment expression
+with a load of the updated location without checking which result
+the consumer needs.
+
+### Arithmetic, Logical, and Comparison Operators
 
 - `emitc.add` emits `+`.
 - `emitc.sub` emits `-`.
@@ -157,7 +207,7 @@ EmitC operations are best understood by source-code role.
 - `emitc.conditional` emits a ternary conditional expression.
 - `emitc.cast` emits a cast between EmitC-supported types.
 
-### Pointers, Arrays, Members, And Globals
+### Pointers, Arrays, Members, and Globals
 
 - `emitc.address_of` emits address-of on an lvalue.
 - `emitc.dereference` emits pointer dereference and returns an lvalue.
@@ -174,7 +224,7 @@ EmitC operations are best understood by source-code role.
 - `emitc.do` emits a do-while loop.
 - `emitc.switch` emits a switch statement with case regions and an optional default.
 
-### Classes And Fields
+### Classes and Fields
 
 - `emitc.class` defines a C++ class, struct, or union-like aggregate.
 - `emitc.field` defines a field inside an `emitc.class`.
@@ -200,7 +250,7 @@ The broader conversion passes that produce EmitC are:
 - `convert-memref-to-emitc`: converts supported `memref` operations to EmitC arrays, pointers, subscripts, loads, stores, allocations, and copies. It has a `lower-to-cpp` option.
 - `convert-scf-to-emitc`: converts structured `scf` control flow to EmitC structured statements while preserving structured control flow.
 
-## Conversions/Lowering Paths
+## Conversions and lowering
 
 A common EmitC pipeline is:
 
@@ -218,9 +268,10 @@ The generic `convert-to-emitc` pass can use dialect conversion interfaces to del
 
 EmitC does not usually lower onward to LLVM. It is itself a target-facing representation. The "lowering" after EmitC is source translation to C/C++ text.
 
-## Example IR
+## More examples
 
-This example emits a simple C-like function with arithmetic operators.
+This scalar kernel computes `a * x + y`. A separate multiplication
+and addition do not by themselves require a fused instruction.
 
 ```mlir
 emitc.include <"math.h">
@@ -232,7 +283,7 @@ emitc.func @saxpy(%x: f32, %y: f32, %a: f32) -> f32 {
 }
 ```
 
-This example shows source-level array access, lvalues, and assignment.
+For a write-only operation there is no reason to load the old value:
 
 ```mlir
 emitc.func @store(%buffer: !emitc.array<4xf32>, %i: !emitc.size_t, %value: f32) {
@@ -242,7 +293,8 @@ emitc.func @store(%buffer: !emitc.array<4xf32>, %i: !emitc.size_t, %value: f32) 
 }
 ```
 
-This example shows a C++ class wrapper shape.
+A field belongs to an instance. Inside the method, `get_field` refers
+to that field rather than a global array:
 
 ```mlir
 emitc.class final @Model {
@@ -254,7 +306,8 @@ emitc.class final @Model {
 }
 ```
 
-This example shows file grouping and a forward declaration.
+Declarations and definitions have distinct positions in a translation
+unit. Here they share a named file group:
 
 ```mlir
 emitc.file "header" {
@@ -266,21 +319,45 @@ emitc.file "header" {
 }
 ```
 
-## Mental Model
+## Which temporary can disappear?
 
-Think of EmitC as "C/C++ before printing." It is still MLIR, so it has SSA values, verifiers, regions, symbols, and passes. But the meaning of each operation is tied to the source text it will emit.
+Try the expression-formation pass before printing:
 
-The central question is not "what machine instruction does this become?" The question is "what C/C++ source fragment does this represent?"
+```bash
+mlir-opt examples/deposit.mlir --form-expressions | mlir-translate --mlir-to-cpp
+```
 
-That explains many design choices:
+The version used for this chapter prints these three statements:
 
-- `!emitc.lvalue<T>` exists because assignment and address-of need locations.
-- `emitc.expression` exists because source code has nested expressions and precedence.
-- `emitc.opaque` exists because C/C++ ecosystems often need names and types MLIR does not model.
-- `emitc.verbatim` exists because no source dialect can model every target header, macro, pragma, or vendor API.
-- `emitc.file` exists because source generation may produce more than one output file.
+```cpp
+uint32_t v4 = v1[v2];
+v1[v2] = v4 + v3;
+return v4;
+```
 
-## Gotchas
+It moved the addition into the assignment. That sum was used
+only once and its inputs are already available there. The saved
+load is still present. Substituting the subscript directly into
+the return would perform another read at a different point.
+Expression formation has to respect effects, evaluation order
+and use counts, not just produce shorter text.
+
+To test the compiled program, run the
+[paired LLVM and EmitC experiment](llvm.md#link-the-result-and-check-both-answers)
+with [check-update.cpp](../examples/check-update.cpp). The
+generated C++ expects a pointer, an index and a delta; its LLVM
+counterpart in the experiment takes a flattened descriptor as
+well as the two scalars. Similar computation doesn't imply the
+same calling convention.
+
+If a vendor API has no dedicated operation, consider
+`emitc.call_opaque` and a matching include. Prefer that to a
+verbatim statement when the arguments and results can remain
+ordinary SSA values. You get visible dependencies, but still
+have to check the external declaration, overload and semantics
+with the real downstream compiler.
+
+## Common mistakes
 
 - EmitC is a target dialect. Running high-level optimizations after converting to EmitC is usually too late.
 - Opaque types, opaque attributes, `emitc.literal`, and `emitc.verbatim` are powerful but weakly checked. Use them for target integration, not as a way to avoid modeling important semantics.
@@ -293,37 +370,35 @@ That explains many design choices:
 - The `mlir-to-cpp` translation expects almost all relevant IR to be EmitC-compatible. Leftover high-level dialect operations usually cause translation failures.
 - `emitc.verbatim` can easily generate invalid C/C++ if the format string and operands do not match the intended output.
 
-## Source Map
+## Source references
 
-Primary source files:
-
-- `mlir/include/mlir/Dialect/EmitC/IR/EmitCBase.td`
-- `mlir/include/mlir/Dialect/EmitC/IR/EmitC.td`
-- `mlir/include/mlir/Dialect/EmitC/IR/EmitCTypes.td`
-- `mlir/include/mlir/Dialect/EmitC/IR/EmitCAttributes.td`
-- `mlir/include/mlir/Dialect/EmitC/IR/EmitCInterfaces.td`
-- `mlir/include/mlir/Dialect/EmitC/Transforms/Passes.td`
-- `mlir/lib/Dialect/EmitC/IR/EmitC.cpp`
-- `mlir/lib/Dialect/EmitC/Transforms/FormExpressions.cpp`
-- `mlir/lib/Dialect/EmitC/Transforms/WrapFuncInClass.cpp`
-- `mlir/include/mlir/Conversion/Passes.td`
-- `mlir/lib/Conversion/ConvertToEmitC/`
-- `mlir/lib/Conversion/ArithToEmitC/`
-- `mlir/lib/Conversion/FuncToEmitC/`
-- `mlir/lib/Conversion/MathToEmitC/`
-- `mlir/lib/Conversion/MemRefToEmitC/`
-- `mlir/lib/Conversion/SCFToEmitC/`
-- `mlir/include/mlir/Target/Cpp/CppEmitter.h`
-- `mlir/lib/Target/Cpp/TranslateToCpp.cpp`
-- `mlir/lib/Target/Cpp/TranslateRegistration.cpp`
+- [`mlir/include/mlir/Dialect/EmitC/IR/EmitCBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/EmitC/IR/EmitCBase.td)
+- [`mlir/include/mlir/Dialect/EmitC/IR/EmitC.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/EmitC/IR/EmitC.td)
+- [`mlir/include/mlir/Dialect/EmitC/IR/EmitCTypes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/EmitC/IR/EmitCTypes.td)
+- [`mlir/include/mlir/Dialect/EmitC/IR/EmitCAttributes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/EmitC/IR/EmitCAttributes.td)
+- [`mlir/include/mlir/Dialect/EmitC/IR/EmitCInterfaces.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/EmitC/IR/EmitCInterfaces.td)
+- [`mlir/include/mlir/Dialect/EmitC/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/EmitC/Transforms/Passes.td)
+- [`mlir/lib/Dialect/EmitC/IR/EmitC.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/EmitC/IR/EmitC.cpp)
+- [`mlir/lib/Dialect/EmitC/Transforms/FormExpressions.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/EmitC/Transforms/FormExpressions.cpp)
+- [`mlir/lib/Dialect/EmitC/Transforms/WrapFuncInClass.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/EmitC/Transforms/WrapFuncInClass.cpp)
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td)
+- [`mlir/lib/Conversion/ConvertToEmitC/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ConvertToEmitC)
+- [`mlir/lib/Conversion/ArithToEmitC/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ArithToEmitC)
+- [`mlir/lib/Conversion/FuncToEmitC/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/FuncToEmitC)
+- [`mlir/lib/Conversion/MathToEmitC/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/MathToEmitC)
+- [`mlir/lib/Conversion/MemRefToEmitC/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/MemRefToEmitC)
+- [`mlir/lib/Conversion/SCFToEmitC/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/SCFToEmitC)
+- [`mlir/include/mlir/Target/Cpp/CppEmitter.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Target/Cpp/CppEmitter.h)
+- [`mlir/lib/Target/Cpp/TranslateToCpp.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/Cpp/TranslateToCpp.cpp)
+- [`mlir/lib/Target/Cpp/TranslateRegistration.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/Cpp/TranslateRegistration.cpp)
 
 Useful tests:
 
-- `mlir/test/Dialect/EmitC/ops.mlir`
-- `mlir/test/Dialect/EmitC/types.mlir`
-- `mlir/test/Dialect/EmitC/attrs.mlir`
-- `mlir/test/Dialect/EmitC/form-expressions.mlir`
-- `mlir/test/Dialect/EmitC/wrap-func-in-class.mlir`
-- `mlir/test/Conversion/MemRefToEmitC/`
-- `mlir/test/Conversion/ConvertToEmitC/`
-- `mlir/test/Target/Cpp/`
+- [`mlir/test/Dialect/EmitC/ops.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/EmitC/ops.mlir)
+- [`mlir/test/Dialect/EmitC/types.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/EmitC/types.mlir)
+- [`mlir/test/Dialect/EmitC/attrs.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/EmitC/attrs.mlir)
+- [`mlir/test/Dialect/EmitC/form-expressions.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/EmitC/form-expressions.mlir)
+- [`mlir/test/Dialect/EmitC/wrap-func-in-class.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/EmitC/wrap-func-in-class.mlir)
+- [`mlir/test/Conversion/MemRefToEmitC/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/MemRefToEmitC)
+- [`mlir/test/Conversion/ConvertToEmitC/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/ConvertToEmitC)
+- [`mlir/test/Target/Cpp/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Target/Cpp)

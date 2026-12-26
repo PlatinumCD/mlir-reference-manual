@@ -1,66 +1,120 @@
 # `transform` Dialect
 
-## Beginner Summary
+Your optimizer exits successfully, but the two identical additions
+you wanted to remove are both still there. Did common subexpression
+elimination fail? Or did it never see the function?
 
-The `transform` dialect is a dialect for controlling compiler transformations.
+The `transform` dialect lets you write a program that operates **on
+another program**. The computation being optimized is the *payload*.
+The instructions that find and change it form the *transform IR*.
+This separation is useful when a compiler engineer wants to vary
+the order of transformations or target particular operations without
+editing a C++ pass for every experiment.
 
-Most MLIR dialects describe the program being compiled. The Transform dialect
-describes how to transform that program. The program being transformed is called
-the payload IR. The Transform dialect script is called transform IR.
+## Inspect the target before changing it
 
-A transform script can find operations, keep handles to them, apply patterns,
-run focused transformations, compose alternatives, and call named transform
-sequences. It is useful when a normal pass is too broad and a rewrite pattern is
-too local.
+[Schedule.mlir](../examples/schedule.mlir) puts the payload and the
+schedule in one module so you can run them together.
 
-## Why This Dialect Exists
+```mlir
+module attributes {transform.with_named_sequence} {
+  func.func @twice(%x: i32, %y: i32) -> i32 {
+    %a = arith.addi %x, %y : i32
+    %b = arith.addi %x, %y : i32
+    %out = arith.muli %a, %b : i32
+    return %out : i32
+  }
+  transform.named_sequence @__transform_main(
+      %root: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %root
+        : (!transform.any_op) -> !transform.any_op
+    transform.print %f name = "before" : !transform.any_op
+    transform.apply_cse to %f : !transform.any_op
+    transform.yield
+  }
+}
+```
 
-MLIR already has passes and rewrite patterns. The Transform dialect fills the
-space between them.
+There are two sets of SSA values. The function's `%x` and `%y`
+are integers that a caller supplies. With inputs 2 and 3, both
+additions compute 5, so the result is 25. The sequence's `%root`
+and `%f` are **handles**. They identify parts of the IR during
+compilation. There is no runtime integer hiding in `%f`.
 
-- A rewrite pattern is usually local: match one operation shape and rewrite it.
-- A pass is usually broad: walk an IR scope and transform everything matching
-  its rules.
-- Transform IR is programmable orchestration: pick specific payload operations,
-  transform them, use the new handles, and continue.
+```bash
+mlir-opt examples/schedule.mlir --transform-interpreter
+```
 
-This is especially important for optimization pipelines where order and target
-selection matter. For example, a transform script can match one `linalg.matmul`,
-tile it, vectorize the tiled body, apply cleanup patterns, and then lower only
-the selected pieces.
+Start with the printout labeled `before`. The structured match
+has found `@twice` inside the module. Its handle is associated with
+one function. The CSE step operates on that function. In the
+final module, one addition remains and the multiplication consumes
+its result twice. The result for 2 and 3 is still 25. The schedule
+itself can still be present in the printed module; interpreting
+it and removing it are separate concerns.
 
-## When It Matters
+The root argument is marked `transform.readonly`. That describes
+the sequence's use of the **handle**. It does not prohibit changes
+to the payload under the handle. CSE can edit the function body
+without consuming the module handle.
 
-The Transform dialect matters when:
+## Reproduce a silent miss
 
-- You need to script a sequence of transformations in IR.
-- You want transformations to be reproducible and inspectable.
-- You need fine-grained control over which payload ops are transformed.
-- You are tuning linear algebra, vector, GPU, loop, or bufferization pipelines.
-- You need a reusable transform library with named transform sequences.
-- You want to debug why a transform handle became invalid.
+Replace just the match operation in the sequence with:
 
-It is often used in advanced MLIR pipelines, especially for structured
-operations and hardware-specific lowering strategies.
+```mlir
+%f = transform.select "func.func" in %root
+    : (!transform.any_op) -> !transform.any_op
+```
 
-## When To Use It
+Run the interpreter again. The print header is present, but no
+function appears under it. The final function still has both adds.
+Why? `transform.select` **filters the operations already associated
+with a handle**. The root handle here contains the module. A module
+is not a function. The filter returned an empty association.
+The original `transform.structured.match` searched inside the root.
 
-Use Transform IR when a pass pipeline does not give you enough control. It is a
-good fit when you want to say:
+This is a frequent source of confusion when developing schedules.
+A handle can have the right type and refer to zero operations.
+Print the handle, or use `transform.num_associations` and inspect
+its parameter, before tuning an optimization that might never have
+run. A selection that accepts an empty result does not automatically
+trigger a fallback.
 
-1. Find these operations.
-2. Apply this transformation to exactly those operations.
-3. Use the produced handles for later transformations.
-4. Try another plan if this plan fails.
+## When does a handle go stale?
 
-Do not use it as a replacement for the pass manager or pattern infrastructure.
-Transform ops usually call into pass, pattern, analysis, or utility code. The
-dialect provides the control layer, not every transformation implementation by
-itself.
+Consider matching a [matrix product](linalg.md) and tiling it into
+loops. The original operation may be replaced. A transform that
+consumes its input handle can invalidate other handles to that
+operation or nested objects as well. Use the output handles returned
+by the tiling operation to schedule the next step. Reusing an old
+handle because it has the right printed type is like using the
+address of an operation that has been erased.
 
-## Core Concepts
+Separate **failure** from **invalidation**. A silenceable failure
+can report that a valid transformation is inapplicable to this
+payload. A definite failure means the interpreter cannot safely
+continue as requested. Suppressing failures does not make a stale
+handle valid. Use an alternative strategy only when the operation
+and enclosing control construct support that recovery.
 
-### Payload IR And Transform IR
+## Choose a schedule or a pass
+
+A fixed pass pipeline is often the simplest way to run a cleanup
+over every function. A transform schedule becomes useful when
+some matrix products need one tile shape, others need another,
+and a later transformation should consume precisely the loops
+created by the earlier one. It can also invoke existing passes
+without hiding the target selection.
+
+For a rule that describes a local operand graph, consider
+[PDL](pdl.md). For control over where to run that rule, what to do
+after it succeeds and how to pass its results to the next action,
+the Transform dialect supplies a different level of control.
+
+## Core concepts
+
+### Payload IR and Transform IR
 
 Payload IR is the IR being transformed. Transform IR is the script that controls
 the transformation.
@@ -148,9 +202,12 @@ That is why this chapter has two layers:
 
 ## Core Operation Groups
 
+::: {.op-index dialect="transform"}
+:::
+
 The core Transform dialect has 37 operations.
 
-### Control And Structure
+### Control and Structure
 
 | Operation | Purpose |
 | --- | --- |
@@ -162,11 +219,11 @@ The core Transform dialect has 37 operations.
 | `transform.include` | Includes/calls another named sequence. |
 | `transform.yield` | Yields values from transform regions. |
 
-### Finding And Navigating Payload IR
+### Finding and Navigating Payload IR
 
 | Operation | Purpose |
 | --- | --- |
-| `transform.select` | Selects nested payload operations by operation name. |
+| `transform.select` | Filters the operations already associated with its input handle by name. |
 | `transform.collect_matching` | Collects payload ops accepted by a matcher sequence. |
 | `transform.match.operation_name` | Checks that a handle is associated with operations with given names. |
 | `transform.match.operation_empty` | Checks that a payload operation is empty. |
@@ -178,7 +235,7 @@ The core Transform dialect has 37 operations.
 | `transform.get_result` | Gets payload results as value handles. |
 | `transform.get_type` | Gets type parameters from payload values. |
 
-### Handle And Parameter Utilities
+### Handle and Parameter Utilities
 
 | Operation | Purpose |
 | --- | --- |
@@ -209,9 +266,11 @@ The core Transform dialect has 37 operations.
 
 ## Extension Operation Inventory
 
-This checkout exposes 233 unique `transform.*` operations across the core
-dialect and its registered extensions. Core ops were grouped above. The
-extension ops are grouped below by the TableGen source that defines them.
+The LLVM source in this revision defines 249 distinct `transform.*`
+operations across the core dialect and its extensions. A driver
+chooses which extensions to load. The groups below are organized
+by their source definitions. For 72 additional operations defined
+outside LLVM, see the [IREE extension exercise](external-ecosystem.md#same-dialect-different-registrations).
 
 ### Debug, Tune, SMT, PDL, IRDL
 
@@ -222,22 +281,27 @@ extension ops are grouped below by the TableGen source that defines them.
 - PDL: `transform.pdl_match`, `transform.with_pdl_patterns`.
 - IRDL: `transform.irdl.collect_matching`.
 
-### Affine And DLTI
+### Affine and DLTI
 
 - Affine: `transform.affine.simplify_bounded_affine_ops`,
   `transform.affine.simplify_min_max_affine_ops`,
   `transform.affine.super_vectorize`.
 - DLTI: `transform.dlti.query`.
 
-### Arm Neon, Arm SVE, And X86 Patterns
+### Arm Neon, Arm SVE, and X86 Patterns
 
 - Arm Neon: `transform.apply_patterns.arm_neon.vector_contract_to_bfmmla`,
   `transform.apply_patterns.arm_neon.vector_contract_to_i8mm`.
 - Arm SVE: `transform.apply_patterns.arm_sve.vector_contract_to_bfmmla`,
-  `transform.apply_patterns.arm_sve.vector_contract_to_i8mm`.
+  `transform.apply_patterns.arm_sve.vector_contract_to_i8mm`,
+  `transform.apply_patterns.arm_sve.vector_contract_to_indexed_fmla`.
 - X86: `transform.apply_patterns.x86.shuffle_vector_fma_ops`,
   `transform.apply_patterns.x86.sink_vector_producer_ops`,
-  `transform.apply_patterns.x86.vector_contract_bf16_to_fma`,
+  `transform.apply_patterns.x86.vector_contract_16bit_fp_to_fma`,
+  `transform.apply_patterns.x86.math_rsqrt_approximation`,
+  `transform.apply_patterns.x86.move_accumulator_for_contract_loop`,
+  `transform.apply_patterns.x86.prepare_vector_contract_loops`,
+  `transform.apply_patterns.x86.vector_contract_multi_level_unroll_for_amx`,
   `transform.apply_patterns.x86.vector_contract_to_amx_dot_product`,
   `transform.apply_patterns.x86.vector_contract_to_fma`,
   `transform.apply_patterns.x86.vector_contract_to_packed_type_dot_product`.
@@ -256,7 +320,7 @@ extension ops are grouped below by the TableGen source that defines them.
   `transform.func.deduplicate_func_args`,
   `transform.func.replace_func_signature`.
 
-### GPU And NVGPU
+### GPU and NVGPU
 
 - GPU conversion/pattern ops:
   `transform.apply_conversion_patterns.gpu.gpu_subgroup_reduce_to_nvvm`,
@@ -265,8 +329,7 @@ extension ops are grouped below by the TableGen source that defines them.
   `transform.apply_conversion_patterns.gpu.gpu_wmma_to_nvvm`,
   `transform.apply_patterns.gpu.eliminate_barriers`,
   `transform.apply_patterns.gpu.gpu_rewrite_patterns`,
-  `transform.apply_patterns.gpu.gpu_shuffle_to_amdgpu`,
-  `transform.apply_patterns.gpu.unroll_vectors_subgroup_mma`.
+  `transform.apply_patterns.gpu.gpu_shuffle_to_amdgpu`.
 - GPU mapping ops: `transform.gpu.map_forall_to_blocks`,
   `transform.gpu.map_nested_forall_to_threads`.
 - NVGPU: `transform.apply_conversion_patterns.nvgpu.nvgpu_to_nvvm`,
@@ -293,6 +356,9 @@ extension ops are grouped below by the TableGen source that defines them.
   `transform.apply_patterns.linalg.decompose_pack_unpack`,
   `transform.apply_patterns.linalg.decompose_pad`,
   `transform.apply_patterns.linalg.erase_unnecessary_inputs`,
+  `transform.apply_patterns.linalg.erase_unused_operands_and_results`,
+  `transform.apply_patterns.linalg.fold_reshape_ops_by_expansion`,
+  `transform.apply_patterns.linalg.swap_extract_slice_with_fill`,
   `transform.apply_patterns.linalg.extract_slice_sinking`,
   `transform.apply_patterns.linalg.fold_add_into_dest`,
   `transform.apply_patterns.linalg.fold_pack_unpack_into_empty`,
@@ -339,7 +405,7 @@ extension ops are grouped below by the TableGen source that defines them.
   `transform.structured.vectorize_children_and_apply_patterns`,
   `transform.structured.winograd_conv2d`.
 
-### Loop And SCF
+### Loop and SCF
 
 - Loop extension: `transform.loop.hoist_loop_invariant_subsets`.
 - SCF conversion/pattern ops:
@@ -352,8 +418,16 @@ extension ops are grouped below by the TableGen source that defines them.
   `transform.loop.outline`, `transform.loop.parallel_for_to_nested_fors`,
   `transform.loop.peel`, `transform.loop.pipeline`,
   `transform.loop.promote_if_one_iteration`, `transform.loop.unroll`,
-  `transform.loop.unroll_and_jam`.
+  `transform.loop.unroll_and_jam`, `transform.loop.unroll_full`.
 - SCF transform: `transform.scf.take_assumed_branch`.
+
+### Math
+
+`transform.apply_patterns.math.f32_expansion` and
+`transform.apply_patterns.math.polynomial_approximation`
+provide different ways to implement math operations. Match
+the accuracy requirements of the computation before choosing
+an approximation.
 
 ### MemRef
 
@@ -365,11 +439,12 @@ extension ops are grouped below by the TableGen source that defines them.
   `transform.apply_patterns.memref.extract_address_computations`,
   `transform.apply_patterns.memref.fold_memref_alias_ops`,
   `transform.apply_patterns.memref.resolve_ranked_shaped_type_result_dims`.
-- MemRef transforms: `transform.memref.alloca_to_global`,
+- MemRef transforms: `transform.memref.alloc_to_global`,
+  `transform.memref.alloca_to_global`,
   `transform.memref.erase_dead_alloc_and_stores`,
   `transform.memref.make_loop_independent`, `transform.memref.multibuffer`.
 
-### Sparse Tensor And Tensor
+### Sparse Tensor and Tensor
 
 - Sparse tensor: `transform.sparse_tensor.match.sparse_inout`.
 - Tensor patterns: `transform.apply_patterns.tensor.bubble_up_extract_slice`,
@@ -386,7 +461,9 @@ extension ops are grouped below by the TableGen source that defines them.
 
 ### Vector
 
-- Conversion: `transform.apply_conversion_patterns.vector.vector_to_llvm`.
+- Conversion: `transform.apply_conversion_patterns.vector.vector_to_llvm`,
+  `transform.apply_conversion_patterns.vector.linearize`,
+  `transform.apply_conversion_patterns.vector.linearize_type_converter`.
 - Pattern descriptors:
   `transform.apply_patterns.vector.cast_away_vector_leading_one_dim`,
   `transform.apply_patterns.vector.drop_inner_most_unit_dims_from_xfer_ops`,
@@ -402,7 +479,10 @@ extension ops are grouped below by the TableGen source that defines them.
   `transform.apply_patterns.vector.lower_gather`,
   `transform.apply_patterns.vector.lower_interleave`,
   `transform.apply_patterns.vector.lower_masked_transfers`,
-  `transform.apply_patterns.vector.lower_masks`,
+  `transform.apply_patterns.vector.remove_masks_from_compute_ops`,
+  `transform.apply_patterns.vector.lower_step`,
+  `transform.apply_patterns.vector.lower_transpose_to_interleave`,
+  `transform.apply_patterns.vector.unroll_contract`,
   `transform.apply_patterns.vector.lower_outerproduct`,
   `transform.apply_patterns.vector.lower_scan`,
   `transform.apply_patterns.vector.lower_shape_cast`,
@@ -457,7 +537,7 @@ Important `-transform-interpreter` options include:
 - `debug-bind-trailing-args`: bind extra entry point arguments for debugging.
 - `disable-expensive-checks`: skip expensive interpreter checks for speed.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 The Transform dialect is not normally lowered to target code. It is consumed by
 the transform interpreter.
@@ -473,20 +553,20 @@ That said, Transform IR can drive conversions of payload IR:
 
 So the transform IR is not the object being converted. The payload IR is.
 
-## Example IR
+## More examples
 
 ### A Simple Sequence
 
 ```mlir
 transform.sequence failures(propagate) {
 ^bb0(%root: !transform.any_op):
-  %funcs = transform.select "func.func" in %root
+  %funcs = transform.structured.match ops{["func.func"]} in %root
     : (!transform.any_op) -> !transform.any_op
   transform.apply_cse to %funcs : !transform.any_op
 }
 ```
 
-This sequence selects all nested `func.func` operations under the payload root
+This sequence searches for nested `func.func` operations under the payload root
 and runs CSE inside them.
 
 ### A Named Entry Point
@@ -495,9 +575,9 @@ and runs CSE inside them.
 module attributes { transform.with_named_sequence } {
   transform.named_sequence @__transform_main(
       %root: !transform.any_op {transform.readonly}) {
-    %funcs = transform.select "func.func" in %root
+    %funcs = transform.structured.match ops{["func.func"]} in %root
       : (!transform.any_op) -> !transform.any_op
-    transform.print %funcs {name = "functions"} : !transform.any_op
+    transform.print %funcs name = "functions" : !transform.any_op
     transform.yield
   }
 }
@@ -527,7 +607,7 @@ transform.sequence failures(suppress) {
   %chosen = transform.alternatives %root
     : !transform.any_op -> !transform.any_op {
   ^bb1(%scope: !transform.any_op):
-    %loops = transform.select "scf.for" in %scope
+    %loops = transform.structured.match ops{["scf.for"]} in %scope
       : (!transform.any_op) -> !transform.any_op
     transform.yield %loops : !transform.any_op
   }, {
@@ -538,10 +618,12 @@ transform.sequence failures(suppress) {
 }
 ```
 
-The first alternative tries to select loops. The second alternative falls back
-to the original scope.
+The first region searches for loops. The second region is a fallback
+on a silenceable failure of the first. An empty successful match is
+**not** such a failure. If the fallback depends on cardinality, include
+an explicit check that fails when that condition is not met.
 
-### Using A Linalg Extension Op
+### Using a Linalg Extension Op
 
 ```mlir
 transform.sequence failures(propagate) {
@@ -559,21 +641,20 @@ transform.sequence failures(propagate) {
 This is a typical Transform dialect pattern: match a structured payload op and
 then use an extension op to transform it.
 
-## Mental Model
+## A useful test for selective schedules
 
-Think of Transform IR as a script over handles:
+Add a second function with a duplicate addition. A search for
+`func.func` now associates the handle with both functions.
+Check whether that is what the schedule intended. If only one
+function is a target, narrow the match before applying CSE and
+keep a negative check on the second body.
 
-1. The interpreter binds a handle to the payload root.
-2. Match/navigation ops create more handles.
-3. Transform ops consume handles and mutate payload IR.
-4. Transform ops return new handles for follow-up transformations.
-5. The script either succeeds, produces a recoverable failure that a container
-   may handle, or fails irrecoverably.
+Now change one addition in the target to use a different operand.
+A successful match with no elimination is correct in that case.
+Checking the selected handle and the transformed body separately
+distinguishes this legitimate outcome from the empty-filter mistake.
 
-The payload program does not execute the transform IR. The compiler executes
-the transform IR to rewrite the payload program.
-
-## Gotchas
+## Common mistakes
 
 - A handle may refer to multiple payload objects, so many transform ops execute
   in batches.
@@ -594,28 +675,28 @@ the transform IR to rewrite the payload program.
 - Transform scripts are compiler control IR. They are not part of the final
   executable program.
 
-## Source Map
+## Source references
 
 Important source files in the LLVM tree:
 
-- `mlir/docs/Dialects/Transform.md` is the main conceptual documentation.
-- `mlir/include/mlir/Dialect/Transform/IR/TransformDialect.td` defines the
+- [`mlir/docs/Dialects/Transform.md`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/docs/Dialects/Transform.md) is the main conceptual documentation.
+- [`mlir/include/mlir/Dialect/Transform/IR/TransformDialect.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Transform/IR/TransformDialect.td) defines the
   dialect and key dialect attributes.
-- `mlir/include/mlir/Dialect/Transform/IR/TransformTypes.td` defines transform
+- [`mlir/include/mlir/Dialect/Transform/IR/TransformTypes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Transform/IR/TransformTypes.td) defines transform
   handle, value-handle, and parameter types.
-- `mlir/include/mlir/Dialect/Transform/IR/TransformOps.td` defines the core
+- [`mlir/include/mlir/Dialect/Transform/IR/TransformOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Transform/IR/TransformOps.td) defines the core
   operations.
-- `mlir/include/mlir/Dialect/Transform/Interfaces/TransformInterfaces.td`
+- [`mlir/include/mlir/Dialect/Transform/Interfaces/TransformInterfaces.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Transform/Interfaces/TransformInterfaces.td)
   defines the execution and handle interfaces.
-- `mlir/include/mlir/Dialect/Transform/Transforms/Passes.td` declares the
+- [`mlir/include/mlir/Dialect/Transform/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Transform/Transforms/Passes.td) declares the
   interpreter and analysis passes.
-- `mlir/lib/Dialect/Transform/Transforms/InterpreterPass.cpp` implements the
+- [`mlir/lib/Dialect/Transform/Transforms/InterpreterPass.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Transform/Transforms/InterpreterPass.cpp) implements the
   interpreter pass.
-- `mlir/lib/Dialect/Transform/IR/TransformOps.cpp` implements core operation
+- [`mlir/lib/Dialect/Transform/IR/TransformOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Transform/IR/TransformOps.cpp) implements core operation
   behavior.
 - `mlir/include/mlir/Dialect/*/TransformOps/*.td` defines dialect-specific
   transform extensions.
 - `mlir/include/mlir/Dialect/Transform/*Extension/*Ops.td` defines generic
   Transform dialect extensions.
-- `mlir/test/Dialect/Transform/` contains core interpreter, verification, and
+- [`mlir/test/Dialect/Transform/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Transform) contains core interpreter, verification, and
   extension tests.

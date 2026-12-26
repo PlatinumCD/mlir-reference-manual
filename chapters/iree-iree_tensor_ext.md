@@ -1,30 +1,88 @@
 # IREE `iree_tensor_ext` Dialect
 
-The IREE `iree_tensor_ext` dialect contains tensor operations and types that IREE needs but that do not fit cleanly in the upstream MLIR `tensor` dialect. It is a compiler-internal dialect, not a frontend tensor library. Its operations appear when IREE is forming dispatches, moving tensors across dispatch boundaries, preserving shape information, calculating workgroup counts, or experimenting with sparse and ragged tensor layouts.
+A dispatch can have access to a large input and use only six
+of its elements. If a diagnostic says “load the tensor,” do
+you know which six? The argument type gives the full extent.
+The **offsets, sizes and strides** on the load tell you the
+part that actually crosses into the computation.
 
-For a beginner, the main idea is that TensorExt gives IREE a few precise handles on tensors at points where ordinary tensor IR would be too vague. A dispatch body does not receive ordinary tensors directly. It receives special placeholder values of type `!iree_tensor_ext.dispatch.tensor<...>`, then uses `iree_tensor_ext.dispatch.tensor.load` to get an SSA tensor value and `iree_tensor_ext.dispatch.tensor.store` to write a result. TensorExt also supplies marker operations, workgroup-count helpers, and ragged-shape casts.
+IREE's TensorExt dialect connects a [Flow](iree-flow.md)
+dispatch interface to ordinary tensor operations inside its
+body. A dispatch tensor is a typed placeholder for an input or
+output binding. A load produces a tensor value a computation
+can use. A store describes which part of a binding gets the
+result. Don't read these as one hardware load or store each.
 
-## When TensorExt Is Important
+## Six values out of 48
 
-Use this dialect as a reading tool when inspecting IREE IR around `flow.dispatch.workgroups`, dispatch creation, tensor slicing, unsupported element-type handling, split reductions, and sparse or ragged tensor experiments. If you see `iree_tensor_ext` operations, the compiler is no longer just representing mathematical tensor expressions. It is starting to expose dispatch boundaries and implementation constraints.
+The [source function](../examples/ecosystem/sample.mlir)
+doesn't mention IREE at all:
 
-The dialect is important because IREE needs a transition point between high-level tensor semantics and executable code generation. Upstream MLIR tensor operations are value-semantic: they describe immutable tensor values. IREE dispatches, however, need to describe reads and writes against dispatch arguments, dynamic dimensions, workgroup-count logic, and target-specific element-type support. TensorExt gives those concerns explicit IR.
+```mlir
+func.func @sample(%a: tensor<6x8xf32>) -> tensor<2x3xf32> {
+  %r = tensor.extract_slice %a[1, 2][2, 3][2, 2] :
+      tensor<6x8xf32> to tensor<2x3xf32>
+  return %r : tensor<2x3xf32>
+}
+```
 
-You normally do not write this dialect by hand as an application author. It is mostly introduced by IREE passes such as `iree-dispatch-creation-convert-dispatch-regions-to-workgroups`, `iree-dispatch-creation-materialize-default-workgroup-count-region`, `iree-dispatch-creation-insert-tensor-barriers`, and encoding/materialization paths in Stream and Flow lowering.
+Read each bracket group by axis, not by element. The first
+group chooses the starting row and column. The second gives
+the **number of samples** on each axis. The last gives the
+distance between consecutive samples.
 
-## Why It Is Needed
+For output position `[i,j]`, read source position
+`[1 + 2*i, 2 + 2*j]`. Row coordinates are 1 and 3. Column
+coordinates are 2, 4 and 6. If the input is filled in row-major
+order with 0 through 47, the value at source position `[r,c]`
+is `8*r + c`. You can reconstruct the entire answer:
 
-Without TensorExt, IREE would have to overload ordinary tensor operations with dispatch-specific meaning. For example, a dispatch input is not just a tensor value. It is a placeholder for a buffer-like binding with known access permissions, shape metadata, possible dynamic dimensions, and a region-local load/store protocol. Encoding that as a plain `tensor<?xf32>` would lose information that later passes need.
+| Output row | Source positions | Values |
+|---|---|---|
+| 0 | `[1,2]`, `[1,4]`, `[1,6]` | `10,12,14` |
+| 1 | `[3,2]`, `[3,4]`, `[3,6]` | `26,28,30` |
 
-TensorExt also helps keep transformations controlled. The compute barrier operations are identity operations, but their presence tells reshape propagation and related passes where movement is allowed or blocked. The workgroup-count operations are similarly small, but they let IREE materialize a count region in a structured way and preserve a relationship between captured workload operands and values inside the dispatch body.
+Compile to Flow and find the implementation inside
+`flow.executable`:
 
-The sparse and ragged pieces solve a different problem. A ragged tensor has a logical shape, but one dimension has row-dependent size. That shape cannot be described by a normal dense tensor shape alone. TensorExt uses sparse shape attributes and cast operations to keep that logical shape visible while still lowering through tensor or memref types.
+```bash
+iree-compile examples/ecosystem/sample.mlir \
+  --iree-hal-target-backends=vmvx --compile-to=flow -o slice-flow.mlir
+```
 
-## Type Inventory
+In the reference dump no `tensor.extract_slice` remains in
+the body. Instead the `iree_tensor_ext.dispatch.tensor.load`
+uses offsets `[1,2]`, sizes `[2,3]` and strides `[2,2]`.
+It reads from a `readonly` binding for the full `6x8` tensor.
+The store has sizes `[2,3]` too, but its offsets are `[0,0]`
+and strides `[1,1]`. It fills a **compact** output. Reusing
+the input strides for that store would place samples outside
+the output.
+
+## Check the coordinates by running the function
+
+The following Bash example uses `seq` to produce the 48
+input elements, not 48 separate command-line arguments.
+
+```bash
+iree-compile examples/ecosystem/sample.mlir \
+  --iree-hal-target-backends=vmvx -o sample.vmfb
+iree-run-module --module=sample.vmfb --device=local-task \
+  --function=sample --input="6x8xf32=$(seq -s ' ' 0 47)"
+```
+
+Expect `2x3xf32=[10 12 14][26 28 30]`. If the first row
+matches but the second starts at 18, you advanced one source
+row instead of two. If the first row reads `10,11,12`,
+investigate the column stride. A sequence of distinguishable
+values gives these errors a pattern that a tensor of all ones
+would completely hide.
+
+## Binding types
 
 The main TensorExt type is `!iree_tensor_ext.dispatch.tensor`. It is a placeholder for a dispatch region input or output operand. The type carries an access mode and a bound type:
 
-```mlir
+```text
 !iree_tensor_ext.dispatch.tensor<readonly:tensor<?x?xf32>>
 !iree_tensor_ext.dispatch.tensor<writeonly:tensor<?x?xf32>>
 !iree_tensor_ext.dispatch.tensor<readwrite:tensor<?x?xf32>>
@@ -32,7 +90,7 @@ The main TensorExt type is `!iree_tensor_ext.dispatch.tensor`. It is a placehold
 
 The access mode can be `readonly`, `writeonly`, or `readwrite`. Readable dispatch tensors can be used by `iree_tensor_ext.dispatch.tensor.load`. Writable dispatch tensors can be used by `iree_tensor_ext.dispatch.tensor.store`. The bound type is either a ranked tensor type or a scalar integer/float type. The dispatch tensor type also exposes rank, shape, dynamic dimension count, element type, and whole-slice checks to compiler code.
 
-## Attribute and Interface Inventory
+## Attributes and interfaces
 
 The dialect defines two attributes for sparse or ragged shape work.
 
@@ -41,9 +99,12 @@ The dialect defines two attributes for sparse or ragged shape work.
 
 TensorExt also defines sparse interfaces. `SparseShapeAttrInterface` lets an attribute report which dimensions are sparse. `SparseCastOpInterface` is implemented by operations that cast a dense shaped value into a sparse or ragged shaped value. The interface supplies methods for lowering sparse loop ranges, estimating loop ranges, resolving a sparse slice back to the source tensor, and reporting which sparse dimensions can be distributed across workgroups.
 
-## Operation Inventory
+## Operation reference
 
-The local TensorExt dialect defines ten operations.
+::: {.op-index dialect="iree_tensor_ext"}
+:::
+
+The TensorExt dialect defines ten operations.
 
 ### `iree_tensor_ext.bitcast`
 
@@ -85,7 +146,7 @@ The local TensorExt dialect defines ten operations.
 
 `iree_tensor_ext.linearize_ragged_dims` turns the contiguous sparse dimensions of a ragged tensor or memref into one dense dimension. It removes the ragged encoding or layout and preserves the non-sparse dimensions. This is useful when later lowering wants a linear dense representation of the actual stored elements.
 
-## Transformations and Conversions
+## Transformations and conversions
 
 TensorExt has one pass registered directly under its own transform directory: `iree-tensor-ext-test-sparse-op-interface-methods`. It is a test pass for `SparseCastOpInterface` methods, not a normal production lowering pass.
 
@@ -101,38 +162,44 @@ Most practical TensorExt transformations live in other IREE pipelines. `iree-dis
 
 Stream and encoding passes also depend on TensorExt. `iree-stream-materialize-encodings` emits dispatches that use TensorExt dispatch tensor types, loads, stores, and workload ordinals. `iree-stream-encode-host-tensors` and `iree-stream-encode-device-tensors` update tensor storage and dispatch tensor element types when encoded or packed layouts are materialized.
 
-## What It Implies
+## Static slices inside dynamic syntax
 
-When you see `!iree_tensor_ext.dispatch.tensor`, read it as a dispatch binding placeholder, not as a normal tensor value. A load operation is needed before computation can use the data, and a store operation is needed to publish results. The access mode tells you whether the binding is an input, output, or both.
+[dispatch-tile.mlir](../examples/ecosystem/dispatch-tile.mlir)
+expresses the same access pattern directly at the dispatch
+boundary. This time both sizes are SSA values. They happen to
+be constants, but the intermediate type says `tensor<?x?xf32>`.
 
-When you see compute barriers, do not look for runtime behavior. They are compile-time markers. They imply that the compiler is managing where reshapes and related transformations may move.
-
-When you see `#iree_tensor_ext.ragged_shape`, the shaped value has a logical sparse or ragged structure. Its printed rank is not enough to understand iteration. You also need the ragged row dimension and the `column_lengths` data that describes row sizes.
-
-## How To Read TensorExt IR
-
-Start at dispatch boundaries. If a block argument has type `!iree_tensor_ext.dispatch.tensor<readonly:...>`, find its `iree_tensor_ext.dispatch.tensor.load` operations. If an argument is `writeonly` or `readwrite`, find its `iree_tensor_ext.dispatch.tensor.store` operations. The load and store offsets, sizes, and strides tell you which part of the logical tensor the dispatch touches.
-
-Then inspect workgroup-count logic. `iree_tensor_ext.dispatch.workgroup_count_from_slice` tells you the compiler is deriving the count from workload values. A split-reduction modifier means the dispatch has extra partial-reduction parallelism.
-
-Finally, look for barrier and sparse operations. Barriers explain why reshape movement stops at a certain point. Ragged casts and linearization tell you that the program is modeling irregular rows rather than a fully dense rectangular tensor.
-
-## Minimal Example
-
-This simplified sketch shows how a dispatch body can load from and store to TensorExt dispatch tensor placeholders:
-
-```mlir
-%input = iree_tensor_ext.dispatch.tensor.load %arg0,
-    offsets = [0, 0], sizes = [%m, %n], strides = [1, 1]
-    : !iree_tensor_ext.dispatch.tensor<readonly:tensor<?x?xf32>>{%m, %n}
-      -> tensor<?x?xf32>
-
-%result = "some.compute"(%input) : (tensor<?x?xf32>) -> tensor<?x?xf32>
-
-iree_tensor_ext.dispatch.tensor.store %result, %arg1,
-    offsets = [0, 0], sizes = [%m, %n], strides = [1, 1]
-    : tensor<?x?xf32>
-      -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<?x?xf32>>{%m, %n}
+```bash
+iree-opt examples/ecosystem/dispatch-tile.mlir --canonicalize
 ```
 
-The mental model is direct: TensorExt makes dispatch-local tensor access explicit. Loads bring data from dispatch placeholders into ordinary tensor SSA form. Stores write tensor SSA results back to dispatch placeholders. The rest of the dialect supplies the markers and shape tools IREE needs to make that lowering precise.
+The reference result puts 2 and 3 in the size lists and
+changes the intermediate to `tensor<2x3xf32>`. The offsets
+and strides stay the same. A pass that wants to vectorize
+this computation now sees the static extent directly. It
+still has to account for the stride-two input. Static size
+doesn't imply contiguous access.
+
+Finally change the input column offset from 2 to 4 on paper.
+The last sample would be at `4 + (3 - 1) * 2 = 8`. Column 8
+is outside a width-eight input. This gives a quick bounds
+check for any nonempty, positive-stride axis:
+
+```text
+last = offset + (size - 1) * stride
+require 0 <= offset and last < source_extent
+```
+
+Don't evaluate that formula for a zero-sized slice as though
+it had a last element. And don't use successful parsing as
+your bounds proof. For dynamic sizes the compiler may not have
+the facts needed to establish the inequality. Work back to
+the tile-size calculation or the mask protecting the tail.
+
+## Sources and tests
+
+- [Dialect definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/TensorExt/IR/TensorExtOps.td)
+- [Dispatch load dimensions and type checks](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/TensorExt/IR/TensorExtOps.cpp#L150)
+- [Folding constant slice operands](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/TensorExt/IR/test/dispatch_tensor_folding.mlir)
+- [Conversion of tensor slices at dispatch boundaries](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/DispatchCreation/ConvertTensorToFlow.cpp)
+- [From dispatch tensor accesses to buffer operations](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Common/test/bufferize_dispatch_tensor_load_store.mlir)

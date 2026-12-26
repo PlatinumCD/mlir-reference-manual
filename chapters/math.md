@@ -1,112 +1,110 @@
 # `math` Dialect
 
-## Beginner Summary
+Consider a calibration function that computes `a * x + b`. Is that
+one calculation or two? In real arithmetic the distinction is easy
+to ignore. In floating-point arithmetic, rounding the product before
+the addition can change the last bit. It can even change whether
+the answer is zero.
 
-The `math` dialect contains mathematical operations that are more specialized
-than ordinary arithmetic.
+The `math` dialect lets the compiler express a mathematical operation
+before choosing a particular implementation. That matters for a
+fused multiply-add, a square root, a pair of trigonometric functions
+or a logarithm near zero. Once we replace an operation with a sequence
+of primitive instructions, we inherit all the numerical choices
+made by that sequence.
 
-The `arith` dialect handles basic arithmetic such as add, subtract, multiply,
-divide, compare, and casts. The `math` dialect handles operations such as:
+## Find a rounding difference you can run
 
-- Trigonometric functions like `math.sin`, `math.cos`, and `math.atan2`.
-- Exponentials and logarithms like `math.exp`, `math.log`, and `math.powf`.
-- Rounding operations like `math.ceil`, `math.floor`, and `math.roundeven`.
-- Fused and compound operations like `math.fma`, `math.sincos`, and
-  `math.clampf`.
-- Floating-point classification like `math.isnan` and `math.isfinite`.
-- Integer bit operations like `math.ctlz`, `math.cttz`, and `math.ctpop`.
+Choose `a = 1 + 2^-13`, `x = 1 - 2^-13` and `b = -1`. These inputs
+are exactly representable as 32-bit binary floating-point numbers.
+Multiplying out the two factors gives `1 - 2^-26`. The addition
+would leave just `-2^-26` in exact arithmetic.
 
-Most operations work on scalars, vectors, and tensors. Vector and tensor forms
-are elementwise unless an operation says otherwise.
+What changes in `f32` with round-to-nearest?
 
-Think of `math` as MLIR's portable vocabulary for elementary math functions
-before the compiler has chosen a final implementation strategy.
+- The closest representable value below 1 is `1 - 2^-24`.
+  Our exact product lies closer to 1. A separate multiplication
+  rounds to 1, and subtracting 1 leaves zero.
+- A fused multiply-add evaluates the product and the addition
+  before rounding the final result. The small negative value
+  `-2^-26` is itself exactly representable.
 
-## Why This Dialect Exists
+The [rounding test](../examples/rounding.mlir) compares the two
+answers directly.
 
-Elementary math is deceptively target-dependent.
-
-The expression:
-
-```text
-sin(x)
+```mlir
+func.func @main() -> i32 {
+  %a = arith.constant 1.0001220703125 : f32
+  %x = arith.constant 0.9998779296875 : f32
+  %b = arith.constant -1.0 : f32
+  %p = arith.mulf %a, %x : f32
+  %s = arith.addf %p, %b : f32
+  %f = math.fma %a, %x, %b : f32
+  %negative = arith.cmpf olt, %f, %s : f32
+  %out = arith.extui %negative : i1 to i32
+  return %out : i32
+}
 ```
 
-could lower to:
-
-- An LLVM intrinsic.
-- A `libm` call.
-- A CUDA libdevice call.
-- An AMD OCML or ROCDL call.
-- A SPIR-V GLSL or OpenCL extended instruction.
-- An EmitC `call_opaque`.
-- A compiler-generated software helper function.
-- A polynomial approximation.
-
-Those choices depend on the target, precision requirements, available runtime
-libraries, vector support, fast-math flags, and whether the operation appears
-on scalar, vector, or tensor types.
-
-The `math` dialect keeps the source-level mathematical intent visible while
-the compiler is still making those choices.
-
-It also separates ordinary arithmetic from math-library semantics. For example,
-`arith.mulf` is a multiplication operation. `math.fma` is a fused
-multiply-add. `math.exp` is an exponential function. `math.powf` carries the
-semantics of floating-point exponentiation, not merely a sequence of multiplies.
-
-## When It Matters
-
-The `math` dialect matters when a compiler needs to preserve a mathematical
-operation long enough to choose the right target implementation.
-
-It commonly appears in pipelines for:
-
-- Numerical kernels.
-- ML model lowering.
-- GPU code generation.
-- Vectorized CPU code generation.
-- Scientific and signal-processing code.
-- Low-precision floating-point legalization.
-- Runtime-library lowering.
-- Fast-math optimization.
-
-A typical flow looks like this:
-
-```text
-higher-level tensor/vector/scalar IR
-  -> math.sin, math.exp, math.fma, math.isfinite, ...
-  -> canonicalize and math-specific transforms
-  -> choose target lowering
-  -> LLVM / libm / NVVM / ROCDL / SPIR-V / XeVM / EmitC / helper funcs
+```bash
+mlir-opt examples/rounding.mlir --convert-to-llvm |
+  mlir-runner -e main -entry-point-result=i32
 ```
 
-The key point is that `math` is often a middle-level dialect. It is specific
-enough for optimization, but not yet tied to one runtime library or target ISA.
+The output is 1. The ordered less-than comparison is true: the
+fused result is smaller than the separately rounded one. Extending
+the comparison bit gives an integer the runner can report. Use
+`--canonicalize` on the input to see the separate operations
+simplify to zero on this build.
 
-## When To Use It
+## What permission does a pass need?
 
-Use the `math` dialect when your IR needs a named mathematical operation whose
-semantics should remain visible.
+If a language requires one rounding, express `math.fma` directly.
+If it requires a separately rounded product, preserve that operation
+boundary. A third contract allows either form, which gives the
+compiler room to choose. The following [calibration function](../examples/linear.mlir)
+uses that third contract.
 
-Use it for:
+```mlir
+func.func @linear(%a: f32, %x: f32, %b: f32) -> f32 {
+  %product = arith.mulf %a, %x fastmath<contract> : f32
+  %sum = arith.addf %product, %b fastmath<contract> : f32
+  return %sum : f32
+}
+```
 
-- Elementary floating-point functions.
-- Integer absolute value and bit-counting operations.
-- Floating-point classification predicates.
-- Fused multiply-add.
-- Combined sine/cosine computation.
-- Power operations.
-- Rounding operations that are distinct from casts.
-- Elementwise math on vectors and tensors.
-- Lowering frontends that have source-level math functions.
+```bash
+mlir-opt examples/linear.mlir --math-uplift-to-fma
+mlir-opt examples/linear.mlir --math-uplift-to-fma --convert-math-to-llvm
+```
 
-Do not use `math` for basic arithmetic when `arith` directly expresses the
-operation. Use `arith.addf`, `arith.mulf`, `arith.divf`, `arith.addi`, and
-similar operations for ordinary arithmetic. Use `math` when the operation has a
-library-like, intrinsic-like, or special semantic meaning.
+The first command produces `math.fma` with operands `%a, %x, %b`.
+The second produces `llvm.intr.fma`. Delete `fastmath<contract>`
+from either instruction and try again. The
+[rewrite pattern](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Math/Transforms/UpliftToFMA.cpp)
+requires permission on both operations. It intersects their flags
+so the replacement does not inherit a freedom granted to only one.
 
-## Core Concepts
+An LLVM intrinsic describes the requested computation. It does not
+prove a particular machine has a single instruction for it. The
+backend still needs an implementation that satisfies the semantics.
+
+## Keep a useful function name long enough
+
+The same issue arises in a different form for small arguments.
+For `x = 2^-26` in `f32`, rounding `1 + x` to nearest gives 1.
+Computing `log(1 + x)` by literally rounding that sum first then
+produces zero. The mathematical answer is close to `x`. Keeping
+`math.log1p` tells the backend which function we want, so it can
+choose an implementation that preserves the small difference.
+
+That is a reason to delay expansion until you know the target's
+intrinsics, libraries and accuracy requirements. When evaluating a
+replacement, include inputs near a cancellation point as well as
+ordinary inputs. A benchmark on large positive values will not
+expose the loss demonstrated here.
+
+## Core concepts
 
 ### Elementwise Semantics
 
@@ -128,7 +126,7 @@ otherwise.
 The operation is the same mathematical function. The container type controls
 how many elements are mapped.
 
-### Math Versus Arith
+### Math versus Arith
 
 The `arith` dialect owns primitive arithmetic. The `math` dialect owns
 elementary math functions and related operations.
@@ -189,7 +187,7 @@ as supported.
 `math.fma` is intentionally excluded from this pass because low-precision FMA
 is often directly supported by hardware.
 
-### Approximation And Target Choice
+### Approximation and Target Choice
 
 Some lowering paths preserve precise library semantics. Others intentionally
 choose approximate or native target functions.
@@ -200,6 +198,9 @@ or a target-native instruction. Fast-math flags and pass options are often what
 make that decision legal.
 
 ## Operations
+
+::: {.op-index dialect="math"}
+:::
 
 ### Floating-Point Unary Functions
 
@@ -238,7 +239,7 @@ These operations take one floating-point-like operand and return the same type:
 
 Most of these operations can fold constants and carry fast-math flags.
 
-### Floating-Point Binary And Ternary Functions
+### Floating-Point Binary and Ternary Functions
 
 `math.atan2` computes the two-argument arctangent.
 
@@ -263,7 +264,7 @@ clampf(value, min, max) = maxf(minf(value, max), min)
 
 If `min > max`, the result is poison.
 
-### Combined Sine And Cosine
+### Combined Sine and Cosine
 
 `math.sincos` computes sine and cosine together and returns two results.
 
@@ -305,7 +306,7 @@ For example, a `vector<4xf32>` input produces a `vector<4xi1>` result.
 
 ## Transformations
 
-### Canonicalization And Folding
+### Canonicalization and Folding
 
 Many Math operations fold constants and simplify obvious identities.
 
@@ -349,7 +350,7 @@ This pass does not rewrite `math.fma`.
 `math-expand-ops` expands selected Math operations into more fundamental
 operations.
 
-The local implementation registers expansions for:
+The pass registers expansions for:
 
 - `math.ctlz`
 - `math.sinh`
@@ -390,7 +391,7 @@ arithmetic and `math.fma`. They are useful when a compiler wants an inline
 approximation instead of a library call, but they are a deliberate numerical
 choice and should not be treated as the default lowering for every target.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 ### `convert-math-to-llvm`
 
@@ -444,7 +445,7 @@ the target needs software emulation instead of native hardware or ordinary
 `convert-math-to-funcs` lowers supported Math operations to calls to
 compiler-generated helper functions.
 
-In this checkout, the pass is especially relevant for `math.fpowi` and
+In this revision, the pass is especially relevant for `math.fpowi` and
 optionally `math.ctlz`. It has options controlling:
 
 - The minimum exponent integer width for converting `math.fpowi`.
@@ -453,7 +454,7 @@ optionally `math.ctlz`. It has options controlling:
 The generated functions use ordinary MLIR control flow and arithmetic, with
 LLVM linkage attributes used for generated helper linkage.
 
-### GPU And Accelerator Lowerings
+### GPU and Accelerator Lowerings
 
 `convert-math-to-nvvm` lowers supported Math operations to CUDA libdevice
 calls, and in some cases NVVM-specific behavior. It handles scalarization of
@@ -481,7 +482,7 @@ This is different from `convert-math-to-funcs`: EmitC lowering preserves calls
 that the C or C++ output can print as external library calls, with an option to
 select the language target.
 
-### Choosing A Lowering
+### Choosing a Lowering
 
 There is no single correct Math lowering path.
 
@@ -498,9 +499,9 @@ Use:
 - `convert-math-to-xevm` for XeVM/OpenCL-style native math lowering.
 - `convert-math-to-emitc` for C/C++ emission through EmitC.
 
-## Example IR
+## More examples
 
-### Elementwise Scalar, Vector, And Tensor Math
+### Elementwise Scalar, Vector, and Tensor Math
 
 ```mlir
 func.func @elementwise(%x: f32, %v: vector<4xf32>, %t: tensor<?xf32>)
@@ -515,7 +516,7 @@ func.func @elementwise(%x: f32, %v: vector<4xf32>, %t: tensor<?xf32>)
 The same dialect operation family works on scalar, vector, and tensor shapes.
 The vector and tensor cases are elementwise.
 
-### FMA, Sincos, Fast-Math, And Rounding
+### FMA, Sincos, Fast-Math, and Rounding
 
 ```mlir
 func.func @fused(%a: f32, %b: f32, %c: f32) -> (f32, f32, f32) {
@@ -528,7 +529,7 @@ func.func @fused(%a: f32, %b: f32, %c: f32) -> (f32, f32, f32) {
 This example shows two important target-lowering signals: a fused operation and
 fast-math flags.
 
-### Classification And Integer Bit Counting
+### Classification and Integer Bit Counting
 
 ```mlir
 func.func @classify_and_count(%x: f32, %bits: i32) -> (i1, i1, i32) {
@@ -555,27 +556,22 @@ If the target does not support `exp` directly on `f16`, the
 `math-extend-to-supported-types` pass can rewrite this through a wider
 supported type, commonly `f32`.
 
-## Mental Model
+## Test an implementation choice
 
-The Math dialect says what mathematical function is intended, not exactly how
-the machine will compute it.
+Suppose an approximation is advertised as accurate to a small
+relative error. At an expected result of zero, dividing by the
+expected value is not a useful metric. Compare the absolute error
+near zero, then consider a relative or representable-step tolerance
+away from it. Specify whether infinities, NaNs and the sign of zero
+are observable before deciding that two implementations agree.
 
-For beginners, group it this way:
+If a transformation combines `math.sin` and `math.cos`, check that
+both results use the same input and that consumers still receive
+the correct component. At input zero, sine should be zero and
+cosine one. That small case catches a swapped pair that a check
+of the types would miss.
 
-- `math.sin`, `math.exp`, `math.log`, `math.sqrt`, and similar ops are
-  portable elementary functions.
-- `math.fma`, `math.sincos`, and `math.clampf` expose compound operations that
-  targets often implement specially.
-- `math.isnan`, `math.isfinite`, `math.isinf`, and `math.isnormal` answer
-  questions about floating-point classes.
-- `math.ctlz`, `math.cttz`, `math.ctpop`, `math.absi`, and `math.ipowi` cover
-  integer math that is not ordinary arithmetic.
-- Transform passes decide whether to keep, combine, expand, approximate, or
-  legalize operations.
-- Conversion passes decide which runtime, intrinsic set, or target dialect will
-  implement them.
-
-## Gotchas
+## Common mistakes
 
 Vector and tensor Math operations are elementwise. They do not imply a
 reduction, map loop, or library call by themselves.
@@ -597,55 +593,55 @@ has explicitly chosen that tradeoff.
 improvement pass. It allows lowering through a supported type and then truncates
 back to the original type.
 
-The Math dialect depends on `arith`, but it is not a replacement for `arith`.
-Use each dialect at the right semantic level.
-
-## Source Map
+## Source references
 
 Important local source files:
 
-- `mlir/include/mlir/Dialect/Math/IR/MathBase.td` defines the dialect,
+- [`mlir/include/mlir/Dialect/Math/IR/MathBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Math/IR/MathBase.td) defines the dialect,
   elementwise intent, default rounding note, and `arith` dependency.
-- `mlir/include/mlir/Dialect/Math/IR/MathOps.td` defines the Math operations.
-- `mlir/lib/Dialect/Math/IR/MathOps.cpp` implements parsing, folding,
+- [`mlir/include/mlir/Dialect/Math/IR/MathOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Math/IR/MathOps.td) defines the Math operations.
+- [`mlir/lib/Dialect/Math/IR/MathOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Math/IR/MathOps.cpp) implements parsing, folding,
   canonicalization, and related operation behavior.
-- `mlir/include/mlir/Dialect/Math/Transforms/Passes.td` declares
+- [`mlir/include/mlir/Dialect/Math/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Math/Transforms/Passes.td) declares
   `math-uplift-to-fma`, `math-extend-to-supported-types`, `math-expand-ops`,
   and `math-sincos-fusion`.
-- `mlir/lib/Dialect/Math/Transforms/ExpandOps.cpp` implements Math expansion
+- [`mlir/lib/Dialect/Math/Transforms/ExpandOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Math/Transforms/ExpandOps.cpp) implements Math expansion
   patterns.
-- `mlir/lib/Dialect/Math/Transforms/ExtendToSupportedTypes.cpp` implements
+- [`mlir/lib/Dialect/Math/Transforms/ExtendToSupportedTypes.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Math/Transforms/ExtendToSupportedTypes.cpp) implements
   low-precision extension/truncation legalization.
-- `mlir/lib/Dialect/Math/Transforms/UpliftToFMA.cpp` implements FMA uplift.
-- `mlir/lib/Dialect/Math/Transforms/SincosFusion.cpp` implements sin/cos
+- [`mlir/lib/Dialect/Math/Transforms/UpliftToFMA.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Math/Transforms/UpliftToFMA.cpp) implements FMA uplift.
+- [`mlir/lib/Dialect/Math/Transforms/SincosFusion.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Math/Transforms/SincosFusion.cpp) implements sin/cos
   fusion.
-- `mlir/lib/Dialect/Math/Transforms/PolynomialApproximation.cpp` implements
+- [`mlir/lib/Dialect/Math/Transforms/PolynomialApproximation.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Math/Transforms/PolynomialApproximation.cpp) implements
   polynomial approximation pattern utilities.
-- `mlir/include/mlir/Conversion/Passes.td` declares the Math conversion passes.
-- `mlir/lib/Conversion/MathToLLVM/MathToLLVM.cpp` implements Math-to-LLVM
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td) declares the Math conversion passes.
+- [`mlir/lib/Conversion/MathToLLVM/MathToLLVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/MathToLLVM/MathToLLVM.cpp) implements Math-to-LLVM
   lowering.
-- `mlir/lib/Conversion/MathToLibm/MathToLibm.cpp` implements Math-to-libm
+- [`mlir/lib/Conversion/MathToLibm/MathToLibm.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/MathToLibm/MathToLibm.cpp) implements Math-to-libm
   lowering.
-- `mlir/lib/Conversion/ArithAndMathToAPFloat/MathToAPFloat.cpp` implements
+- [`mlir/lib/Conversion/ArithAndMathToAPFloat/MathToAPFloat.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ArithAndMathToAPFloat/MathToAPFloat.cpp) implements
   Math-to-APFloat runtime lowering.
-- `mlir/lib/Conversion/MathToFuncs/MathToFuncs.cpp` implements lowering to
+- [`mlir/lib/Conversion/MathToFuncs/MathToFuncs.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/MathToFuncs/MathToFuncs.cpp) implements lowering to
   generated helper functions.
-- `mlir/lib/Conversion/MathToNVVM/MathToNVVM.cpp` implements Math-to-CUDA
+- [`mlir/lib/Conversion/MathToNVVM/MathToNVVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/MathToNVVM/MathToNVVM.cpp) implements Math-to-CUDA
   libdevice/NVVM lowering.
-- `mlir/lib/Conversion/MathToROCDL/MathToROCDL.cpp` implements Math-to-ROCDL
+- [`mlir/lib/Conversion/MathToROCDL/MathToROCDL.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/MathToROCDL/MathToROCDL.cpp) implements Math-to-ROCDL
   lowering.
-- `mlir/lib/Conversion/MathToSPIRV/MathToSPIRV.cpp` implements Math-to-SPIR-V
+- [`mlir/lib/Conversion/MathToSPIRV/MathToSPIRV.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/MathToSPIRV/MathToSPIRV.cpp) implements Math-to-SPIR-V
   lowering.
-- `mlir/lib/Conversion/MathToXeVM/MathToXeVM.cpp` implements Math-to-XeVM and
+- [`mlir/lib/Conversion/MathToXeVM/MathToXeVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/MathToXeVM/MathToXeVM.cpp) implements Math-to-XeVM and
   OpenCL-style lowering.
-- `mlir/lib/Conversion/MathToEmitC/MathToEmitC.cpp` implements Math-to-EmitC
+- [`mlir/lib/Conversion/MathToEmitC/MathToEmitC.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/MathToEmitC/MathToEmitC.cpp) implements Math-to-EmitC
   pattern lowering.
-- `mlir/test/Dialect/Math/` contains parser, canonicalization, transform, and
+- [`mlir/test/Dialect/Math/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Math) contains parser, canonicalization, transform, and
   approximation tests.
 - `mlir/test/Conversion/MathTo*/` contains conversion tests for the target
   lowering families.
 
-Generated operation documentation for this checkout lists these 46 operations:
+The 46 operations are grouped below.
+
+<details>
+<summary>Names in this group (46)</summary>
 
 ```text
 math.absf
@@ -695,3 +691,5 @@ math.tan
 math.tanh
 math.trunc
 ```
+
+</details>

@@ -1,45 +1,72 @@
 # CIRCT `dbg` Dialect
 
-The CIRCT `dbg` dialect represents source-language debug information as MLIR operations. It lets CIRCT carry names, scopes, source aggregates, source-language type annotations, and enum interpretations alongside the hardware IR being optimized and lowered.
+A source program has a variable named `request` with fields `valid`
+and `data`. After compilation, a waveform viewer shows two unrelated
+signals, `ok` and `bits`. Both are correct. What was lost is the
+information that tells a person how to read them together.
 
-For a beginner, the useful mental model is this: `dbg` is a map from the user's original design concepts to the lower-level values that remain after compilation. A frontend may split a source struct into scalar wires, inline a module, fold a constant, or lower arrays into separate ports. The debug dialect records enough information for tools to reconstruct the source-facing view later.
+`dbg` describes the source-level view of a circuit. It can group
+signals back into a record, label an integer as an enumeration and
+place variables in scopes that no longer exist as hardware modules.
+This is a different job from storing a file and line number on an
+operation. A location can tell you where an addition came from;
+it cannot generally tell you which two wires form a request.
 
-The local checkout defines 6 `dbg` operations, 5 `dbg` types, no dialect-owned lowering pass, and several adjacent analyses, passes, and translations that create, inspect, strip, or emit debug information.
+## Reassemble a record without adding a port
 
-## When Debug Is Important
+[tap.mlir](../examples/circt/tap.mlir) forwards an input byte to an
+output. The validity flag is deliberately **not** part of the copy
+logic. It is present so a debugger can display the complete record.
 
-`dbg` is important when a hardware compiler flow needs debuggable output. It is used to preserve a human-readable relationship between source constructs and generated hardware. This matters for waveform debugging, debug-info emission, bounded model checking traces, simulator views, and source-level inspection of optimized hardware.
+```mlir
+hw.module @Tap(in %ok: i1, in %bits: i8, out copy: i8) {
+  %record = dbg.struct {"valid": %ok, "data": %bits} : i1, i8
+  dbg.variable "request", %record : !dbg.struct
+  hw.output %bits : i8
+}
+```
 
-Use this dialect when you need to answer questions like:
+There are three layers of names here. `%record` is a local SSA name;
+the printer could change it to `%0`. `"request"` is the source name a
+debugger should offer. `"valid"` and `"data"` are the names of fields
+within it. None of these requires a physical signal named `request`.
 
-- Which source variable does this lowered IR value correspond to?
-- How can a source struct or array be reconstructed from scalar hardware values?
-- Where did the contents of an inlined module go?
-- Which constants and parameters should remain visible to the user?
-- Is a value only present for debug information?
-- Can a debug-info emitter produce HGLDD or a human-readable dump from this IR?
+```bash
+circt-translate examples/circt/tap.mlir --dump-di
+circt-translate examples/circt/tap.mlir --emit-hgldd
+firtool examples/circt/tap.mlir --format=mlir --verilog --strip-debug-info
+```
 
-Debug information in CIRCT is best effort. It is meant to help humans, not to guarantee perfect preservation of every source-language detail through every optimization. It can also affect optimization because debug operations introduce uses of values that might otherwise be removed.
+The first output identifies a variable called `request` in `Tap`
+and points to a `dbg.struct` result. The second emits a debugger
+description. Find the structure `Tap_request` and match its fields
+with the signal names in the expression for `request`. The last
+command emits SystemVerilog. The datapath is just
+`assign copy = bits;`.
 
-## Why It Is Needed
+| Question | Where to look | Answer for this model |
+|:--|:--|:--|
+| What source object exists? | Collected debug information | `Tap.request` |
+| How do I display it? | HGLDD field order and operands | `valid` from `ok`, `data` from `bits` |
+| What does the circuit compute? | SystemVerilog assignment | `copy` follows `bits` even when `ok` is low |
 
-MLIR locations can track source positions, but source-level hardware debugging often needs more than file and line information. A hardware frontend may need to preserve the name of a parameter, the fields of a source bundle, an array shape, a source enum, or an inlined instance scope.
+For `ok = 0` and `bits = 42`, the reconstructed record is
+`{valid: 0, data: 42}`. The data field still has a value. A producer
+might say the byte has no meaning during that cycle. A debug
+description records what was observed; it does not enforce that
+protocol. Use [Verif](circt-verif.md) for a property, or
+[Sim](circt-sim.md) to print only the accepted transfers.
 
-The `dbg` dialect uses operations rather than hidden metadata. This makes debug information first-class IR. Debug operations can refer directly to SSA values, survive ordinary IR rewriting, and make it clear which values are needed only for debug reconstruction.
+## Delete the description, keep the behavior
 
-The tradeoff is that debug operations may influence optimization because they add uses. CIRCT handles this with analysis and debug-aware consumers. For example, `DebugAnalysis` can identify operations and values that are debug-only, and debug-info emission can look through debug operations to find the real emitted values.
+Remove the `dbg.struct` and `dbg.variable` lines in a scratch copy.
+The Verilog still forwards the byte. But `--dump-di` now falls back
+to the ports `ok`, `bits` and `copy` rather than the source-level
+`request`. This is a useful regression test for an optimization:
+a functional simulation alone cannot warn you that the debugging
+experience has deteriorated.
 
 ## Types
-
-The exact `dbg` types in this checkout are:
-
-```text
-!dbg.scope
-!dbg.struct
-!dbg.array
-!dbg.value
-!dbg.enum
-```
 
 `!dbg.scope` is the result of `dbg.scope`. It represents an explicit debug hierarchy level, often an inlined source module or source-language scope.
 
@@ -53,18 +80,10 @@ The exact `dbg` types in this checkout are:
 
 The important design point is that the debug aggregate types are intentionally lightweight. Consumers reconstruct details by walking debug operations, not by relying on rich type parameters.
 
-## Operation Inventory
+## Operation reference
 
-The exact `dbg` operation names in this checkout are:
-
-```text
-dbg.scope
-dbg.variable
-dbg.value
-dbg.enum
-dbg.struct
-dbg.array
-```
+::: {.op-index dialect="dbg"}
+:::
 
 ### Scopes
 
@@ -147,20 +166,9 @@ It has variadic element operands and requires all element operands to have the s
 
 Empty arrays are allowed. Debug-info emitters can still represent them in a fallback form even though there are no element values to inspect.
 
-## Transformations, Analyses, And Emission
+## Transformations, Analyses, and Emission
 
 The `dbg` dialect itself does not define a pass that lowers `dbg` operations to hardware. In normal flows, debug operations are side-channel information. They are produced by frontends or materialization passes, preserved through transformations as far as practical, analyzed, and consumed by debug-info targets.
-
-The named passes and translations most relevant to this dialect are:
-
-```text
-firrtl-materialize-debug-info
-materialize-debug-variables
-strip-debuginfo-with-pred
-dump-di
-emit-hgldd
-emit-split-hgldd
-```
 
 `firrtl-materialize-debug-info` creates debug operations for FIRRTL modules. It materializes `dbg.variable` anchors for FIRRTL ports, nodes, wires, registers, and reset registers. For FIRRTL aggregates, it decomposes bundles and vectors into `dbg.struct` and `dbg.array` values so the original source aggregate can be reconstructed after lowering.
 
@@ -176,55 +184,24 @@ emit-split-hgldd
 
 `emit-hgldd` emits HGLDD debug information. `emit-split-hgldd` emits HGLDD debug information as separate files. These translations register the `dbg`, `hw`, `comb`, `seq`, `sv`, `emit`, and `om` dialects needed for debug-info extraction.
 
-## How To Read Debug IR
+## Choose a stable anchor
 
-Start with `dbg.variable`. It tells you which user-facing name is being tracked and which IR value currently represents it.
+A hardware transformation may split a bundle, inline a module or
+fold an expression. Preserve the link to the *value* and its
+source scope, not a guess about the printed SSA name. If the design
+has two inlined receivers with a variable called `request`, a pair
+of `dbg.scope` operations can keep them distinct. A single flat
+dictionary keyed by `"request"` cannot.
 
-```mlir
-dbg.variable "outB", %sum : i32
-```
+If a testbench needs to **read** an internal value in executable
+IR, move on to [Probe](circt-probe.md). A debug description is for
+a consumer of metadata. It does not provide a new data operand for
+arbitrary hardware computations.
 
-This means the source-visible name `outB` should be reconstructed from `%sum`.
+## Sources and tests
 
-If the value is an aggregate, read the aggregate producer:
-
-```mlir
-%0 = dbg.struct {"result": %r, "done": %d} : i42, i1
-dbg.variable "resp", %0 : !dbg.struct
-```
-
-This says the source variable `resp` has fields `result` and `done`, even if the hardware IR stores them as separate scalar signals.
-
-For arrays, read operand order as source order:
-
-```mlir
-%0 = dbg.array [%resp0, %resp1] : !dbg.struct
-dbg.variable "resps", %0 : !dbg.array
-```
-
-This reconstructs a two-element source array from two debug struct values.
-
-For inlined hierarchy, follow the optional `scope` operand:
-
-```mlir
-%s = dbg.scope "bar", "Bar"
-dbg.variable "x", %a scope %s : i42
-```
-
-This preserves that `x` came from the source instance `bar` of module `Bar`, even though the `hw.instance` may no longer exist.
-
-For source type metadata, look for `dbg.value` and `dbg.enum`. A `dbg.enum` gives the tag map. A `dbg.value` can carry a source type name and parameters without overloading `dbg.variable` itself.
-
-## What It Implies
-
-Seeing `dbg.variable` means the compiler is deliberately keeping a user-facing source name alive.
-
-Seeing `dbg.scope` means some hierarchy or source scope is being represented explicitly, often because inlining or lowering removed the original structural operation.
-
-Seeing `dbg.struct` or `dbg.array` means a source aggregate has been broken into IR pieces but can still be reconstructed.
-
-Seeing `dbg.value` means there is source-language type metadata attached to an underlying value.
-
-Seeing `dbg.enum` means an integer should be interpreted as a named enum variant by debug consumers.
-
-The main beginner lesson is that `dbg` operations are not hardware behavior. They are the compiler's breadcrumb trail from transformed hardware IR back to the concepts a designer wrote and wants to debug.
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/Debug/Debug.td)
+- [Collection and fallback behavior](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Analysis/debug-info.mlir)
+- [Structured debugger output](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Target/DebugInfo/emit-hgldd.mlir)
+- [Invalid enum maps](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Debug/enum-verify-errors.mlir)
+- [Reconstructing FIRRTL source values](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/FIRRTL/materialize-debug-info.mlir)

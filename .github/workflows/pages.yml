@@ -29,6 +29,9 @@ jobs:
       - name: Render book
         run: quarto render
 
+      - name: Check pages, links, examples and operation tables
+        run: python3 reference/check.py
+
       - name: Disable Jekyll
         run: touch _book/.nojekyll
 

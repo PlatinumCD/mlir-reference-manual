@@ -1,77 +1,97 @@
 # `arm_sme` Dialect
 
-## Beginner Summary
+An outer product of two vectors with four entries produces
+sixteen numbers. Double the vector length and you get **sixty-four**,
+not thirty-two. Where should all of those partial sums live while
+the next pair of vectors is loaded?
 
-`arm_sme` is an Arm CPU target dialect for the Arm Scalable Matrix Extension
-and its ZA matrix storage.
+Arm's Scalable Matrix Extension provides matrix storage called
+**ZA**. The `arm_sme` dialect lets a compiler express operations
+on tiles of that storage, while postponing the choice of which
+specific tile holds each intermediate result. This matters for
+matrix kernels that can accumulate many updates before writing a
+tile back to memory. It also gives the compiler a resource problem:
+several independent SSA results can all be live even when they
+cannot all reside in ZA at once.
 
-The dialect is used when a compiler wants to represent operations that fit the
-Arm SME programming model: scalable vectors, scalable matrix tiles, tile slices,
-and matrix outer-product instructions. It is more target-specific than
-`linalg` or `vector`, but more structured than raw LLVM IR intrinsics.
+## Build a matrix one pair of vectors at a time
 
-You normally do not start a program in `arm_sme`. A typical path starts with
-portable IR such as `linalg`, `vector`, `memref`, `scf`, and `arith`, then
-lowers matching vector operations to `arm_sme` once the compiler knows it is
-targeting an Arm CPU with SME support.
+For a small numerical example, ignore all but the top-left two
+rows and columns. Suppose the first column of A is `[2, 3]` and
+the first row of B is `[4, 5]`. Their outer product is the set of
+**all pairs** of products, not a single dot product. The next
+column and row are `[1, -1]` and `[6, 2]`.
 
-The important idea is simple: `arm_sme` is the bridge from portable matrix and
-vector IR to Arm SME hardware tiles and AArch64 SME intrinsics.
+```text
+first contribution     second contribution       accumulated tile
+[  8  10 ]             [  6   2 ]                [ 14  12 ]
+[ 12  15 ]      +      [ -6  -2 ]         =      [  6  13 ]
+```
 
-## Why This Dialect Exists
+For the bottom-right entry this is `3 * 5 + (-1) * 2 = 13`.
+That is exactly the dot product at one position in the matrix
+product. Taking one pair of vectors per reduction step updates
+**all** the entries in the tile. This is the connection between
+`arm_sme.outerproduct` and [matrix multiplication in Linalg](linalg.md).
+Start with zero for a fresh product, or the original tile for an
+update to an existing C. Leaving out the previous accumulator
+keeps only the final contribution.
 
-Generic MLIR dialects intentionally avoid committing to one hardware target.
-That is useful for optimization, but Arm SME has concepts that generic IR
-cannot name precisely:
+## Why a full tile load becomes a loop
 
-- ZA, the architectural matrix tile storage used by SME.
-- Streaming SVE mode, controlled by the processor state bit `PSTATE.SM`.
-- Scalable 2-D tile values such as `vector<[4]x[4]xf32>`.
-- Horizontal and vertical tile slices.
-- Matrix outer-product instructions such as MOPA and MOPS.
-- Tile allocation, where virtual tile SSA values are assigned hardware tile
-  IDs before lowering to intrinsics.
+Inspect [slices-sme.mlir](../examples/slices-sme.mlir), a tile
+copy with no arithmetic to obscure the movement:
 
-The `arm_sme` dialect makes those concepts explicit. That lets MLIR optimize
-and verify SME-shaped code before the final conversion to LLVM-compatible
-intrinsic operations.
+```mlir
+module {
+  func.func @tile_load_store(
+      %src: memref<?x?xf32>, %dst: memref<?x?xf32>,
+      %i: index, %j: index) {
+    %tile = arm_sme.tile_load %src[%i, %j]
+      : memref<?x?xf32>, vector<[4]x[4]xf32>
 
-## When It Matters
+    arm_sme.tile_store %tile, %dst[%i, %j]
+      : memref<?x?xf32>, vector<[4]x[4]xf32>
 
-`arm_sme` matters when a compiler is lowering matrix or vector code for Arm
-SME-capable AArch64 targets.
+    return
+  }
+}
+```
 
-You are likely to see it when:
+```bash
+mlir-opt examples/slices-sme.mlir --convert-arm-sme-to-scf
+```
 
-- lowering `linalg.matmul` or `vector.outerproduct` toward Arm SME outer
-  product instructions;
-- converting `vector.transfer_read`, `vector.transfer_write`, `vector.load`,
-  or `vector.store` on SME-sized scalable tiles;
-- legalizing scalable vectors that are larger than one SME tile;
-- lowering full tile loads and stores into loops over tile slices;
-- attaching function attributes that describe streaming mode and ZA usage;
-- translating to LLVM IR that contains AArch64 SME intrinsics.
+A full tile becomes a loop over horizontal slices. For this
+shape, each dimension is four times the relevant runtime scale.
+In the generated code look for `vector.vscale`, multiplication
+by 4 and two `scf.for` loops.
 
-It is not a general matrix dialect. Use `linalg` for target-independent matrix
-algorithms and `vector` for target-independent vectorization. Use `arm_sme`
-when you have crossed into the Arm SME lowering path.
+| Scale in the streaming context | Rows loaded | Elements per row | Total `f32` elements |
+|---:|---:|---:|---:|
+| 1 | 4 | 4 | 16 |
+| 2 | 8 | 8 | 64 |
+| 4 | 16 | 16 | 256 |
 
-## When To Use It
+Trace the first loop's carried value. It starts with
+`arm_sme.get_tile`, which supplies space, **not initialized
+zeros**. Iteration `k` reads row `i + k` starting at column `j`
+into slice `k` and yields the updated tile. The next iteration
+must keep the rows already written. The second loop can simply
+consume the completed tile and write its slices. It doesn't
+need to return a new tile each time.
 
-Use `arm_sme` when all of these are true:
+The example assumes the entire rectangle fits in both buffers.
+With scale 2 and a ten-row input, starting at row 4 would require
+rows 4 through 11. The all-true predicate on the generated loads
+does not save the last two rows. Handle row and column edges,
+or dispatch this path only for full tiles. Check the **streaming**
+vector length in the intended mode; don't infer it from an
+unrelated non-streaming SVE measurement.
 
-- the target is AArch64 with the required SME feature set;
-- the computation maps naturally to SME tiles, tile slices, or outer products;
-- the IR is late enough in the pipeline for target-specific choices;
-- you want the final lowering to use Arm SME LLVM intrinsic operations.
+## Core concepts
 
-Avoid using it as an early frontend dialect. Early IR should usually preserve
-portable structure in `linalg`, `tensor`, `memref`, `scf`, `arith`, and
-`vector` so generic transformations still apply.
-
-## Core Concepts
-
-### SME Is About Scalable Matrix Tiles
+### SME is About Scalable Matrix Tiles
 
 Arm SME extends the Arm scalable-vector model with matrix-oriented storage and
 instructions. The key storage is ZA, which can be viewed as a collection of
@@ -90,8 +110,8 @@ vector<[4]x[4]xf32>
 vector<[2]x[2]xf64>
 ```
 
-The square brackets mean the dimensions are scalable. The physical number of
-lanes depends on the runtime vector length, not a fixed compile-time width.
+Both bracketed dimensions scale. The total number of elements therefore
+grows with the square of the scale.
 
 ### SVE Vectors Feed SME Tiles
 
@@ -123,7 +143,7 @@ This is why `arm_sme` sits near `vector` and `arm_sve` in lowering pipelines:
 SME tile operations are built out of scalable-vector rows, columns, masks, and
 outer products.
 
-### Virtual Tiles And Tile IDs
+### Virtual Tiles and Tile IDs
 
 Most high-level `arm_sme` tile operations implement `ArmSMETileOpInterface`.
 They operate on virtual tile SSA values first. Later, tile allocation assigns a
@@ -145,16 +165,32 @@ intrinsic ops.
 
 ### Tile Slices
 
-SME tiles can be accessed one scalable vector slice at a time. A slice can be
-horizontal or vertical:
+A horizontal slice runs along a tile row. A vertical slice runs down
+a tile column. Consider loading rows but storing columns. Assume two
+separate buffers, each large enough for the full runtime tile starting
+at the origin.
 
 ```mlir
-layout<horizontal>
-layout<vertical>
+func.func @orient(%src: memref<?x?xf32>, %dst: memref<?x?xf32>) {
+  %zero = arith.constant 0 : index
+  %tile = arm_sme.tile_load %src[%zero, %zero] layout<horizontal>
+      : memref<?x?xf32>, vector<[4]x[4]xf32>
+  arm_sme.tile_store %tile, %dst[%zero, %zero] layout<vertical>
+      : memref<?x?xf32>, vector<[4]x[4]xf32>
+  return
+}
 ```
 
-The default is horizontal. Full tile loads and stores can be lowered into loops
-over slice loads and stores.
+Plain `mlir-opt` omits the horizontal annotation because it is the
+default. It retains the vertical one. With `--convert-arm-sme-to-scf`
+there are two loops. The first loads a source row into each horizontal
+slice. The second stores one **vertical** slice per destination row.
+For example, the element loaded from `src[1, 2]` appears in tile
+column 2 at position 1, so it is written to `dst[2, 1]`. Changing the
+store to horizontal would copy that tile without transposing it.
+
+Both loops run for `4 * vscale` iterations. Do not assume a fixed
+four-by-four footprint when checking buffer bounds.
 
 ### Outer Products
 
@@ -178,7 +214,7 @@ In the names:
 - `usm` means unsigned by signed.
 - `2way` and `4way` describe how many widened outer products are fused.
 
-### Streaming Mode And ZA Mode
+### Streaming Mode and ZA Mode
 
 SME code may require Arm streaming SVE mode. The `enable-arm-streaming` pass
 annotates `func.func` operations with attributes that describe how streaming
@@ -205,6 +241,9 @@ These are ABI-level choices. They affect how callers and callees agree about
 the target lowering path.
 
 ## Operations
+
+::: {.op-index dialect="arm_sme"}
+:::
 
 The `arm_sme` dialect defines 25 regular operations and 43 intrinsic wrapper
 operations.
@@ -494,7 +533,7 @@ patterns.
 Canonicalization is useful before tile allocation because it can shorten live
 ranges and remove unnecessary tile operations.
 
-## Conversions / Lowering Paths
+## Conversions and lowering
 
 ### `convert-arith-to-arm-sme`
 
@@ -597,9 +636,9 @@ target-specific steps. The important conceptual order is: keep IR portable
 early, introduce SME tile operations when the shapes match, lower structured
 tile operations to slice operations, then allocate tiles and emit intrinsics.
 
-## Example IR
+## More examples
 
-### Zero A Tile
+### Zero a Tile
 
 ```mlir
 module {
@@ -614,28 +653,7 @@ This creates a virtual `f32` tile with zero contents. Before LLVM conversion,
 it is still an SSA value. During `convert-arm-sme-to-llvm`, tile allocation
 chooses a ZA tile ID and the operation lowers to `arm_sme.intr.zero`.
 
-### Load And Store A Tile
-
-```mlir
-module {
-  func.func @tile_load_store(
-      %src: memref<?x?xf32>, %dst: memref<?x?xf32>,
-      %i: index, %j: index) {
-    %tile = arm_sme.tile_load %src[%i, %j]
-      : memref<?x?xf32>, vector<[4]x[4]xf32>
-
-    arm_sme.tile_store %tile, %dst[%i, %j]
-      : memref<?x?xf32>, vector<[4]x[4]xf32>
-
-    return
-  }
-}
-```
-
-This is the structured form of a full tile memory transfer. A later
-`convert-arm-sme-to-scf` pass can turn it into a loop over tile slices.
-
-### Compute An Outer Product
+### Compute an Outer Product
 
 ```mlir
 module {
@@ -653,7 +671,7 @@ This is the direct SME-shaped representation of an outer product. If an
 accumulator is supplied, the result represents an accumulated update to that
 tile.
 
-### Use A Fused Widening Outer Product
+### Use a Fused Widening Outer Product
 
 ```mlir
 module {
@@ -685,27 +703,39 @@ module {
 This returns the number of bytes, halfwords, words, or doublewords in the
 streaming vector length depending on the `TypeSize` attribute.
 
-## Mental Model
+## Follow one virtual tile into ZA
 
-Think of `arm_sme` as the point where vectorized matrix code becomes "real Arm
-SME code."
+A build with the upstream test pipeline can follow the same
+example further:
 
-Before `arm_sme`, the compiler mostly describes mathematical structure:
-matrix multiplication, vector transfer, vector outer products, loops, and
-memory.
+```bash
+mlir-opt examples/slices-sme.mlir --test-lower-to-arm-sme \
+  --convert-to-llvm --reconcile-unrealized-casts | mlir-translate --mlir-to-llvmir
+```
 
-Inside `arm_sme`, the compiler describes SME hardware structure:
-virtual ZA tiles, scalable tile slices, streaming vector length, predicates,
-and outer-product instructions.
+In this build the load and store become
+`llvm.aarch64.sme.ld1w.horiz` and `llvm.aarch64.sme.st1w.horiz`.
+Both use tile ID zero and a varying **slice index**. The tile ID
+identifies storage. The slice index selects a part of it. Neither
+is the source buffer's row number when the starting offset is
+nonzero.
 
-After `arm_sme`, the compiler describes LLVM-compatible intrinsic operations
-and eventually machine instructions.
+Compare two schedules for a pair of outputs. In the first you
+finish and store one before starting the next. The same tile can
+be reused once its last consumer is done. In the second you
+interleave updates to both accumulators. Now the first must
+survive each update of the second. That may hide latency, but
+it increases the live storage requirement. More unrolling can
+introduce spill traffic rather than improve throughput.
 
-The dialect is therefore not just a bag of intrinsics. Its higher-level ops are
-there so MLIR can still reason about tile dataflow before final instruction
-selection.
+This command is a translation experiment, not a complete calling
+convention for a deployable SME kernel. Check streaming mode, ZA
+ownership, preservation across calls and the target's supported
+features before attempting execution. A caller and callee that
+disagree about live ZA state can corrupt a result even when the
+inner loop is perfect.
 
-## Gotchas
+## Common mistakes
 
 - `arm_sme` is target-specific. Do not introduce it before generic
   transformations have had a chance to run.
@@ -730,40 +760,38 @@ selection.
 - Some lowering patterns only handle exact tile shapes, exact multiples of tile
   shapes, or specific indexing maps.
 
-## Source Map
+## Source references
 
-Primary source files:
-
-- `mlir/include/mlir/Dialect/ArmSME/IR/ArmSME.td`
-- `mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEOps.td`
-- `mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEIntrinsicOps.td`
-- `mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEOpInterfaces.h`
-- `mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEEnums.h`
-- `mlir/lib/Dialect/ArmSME/IR/ArmSME.cpp`
-- `mlir/lib/Dialect/ArmSME/Utils/Utils.cpp`
+- [`mlir/include/mlir/Dialect/ArmSME/IR/ArmSME.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/ArmSME/IR/ArmSME.td)
+- [`mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEOps.td)
+- [`mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEIntrinsicOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEIntrinsicOps.td)
+- [`mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEOpInterfaces.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEOpInterfaces.h)
+- [`mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEEnums.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEEnums.h)
+- [`mlir/lib/Dialect/ArmSME/IR/ArmSME.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/ArmSME/IR/ArmSME.cpp)
+- [`mlir/include/mlir/Dialect/ArmSME/Utils/Utils.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/ArmSME/Utils/Utils.h)
 
 Transform source files:
 
-- `mlir/include/mlir/Dialect/ArmSME/Transforms/Passes.td`
-- `mlir/lib/Dialect/ArmSME/Transforms/EnableArmStreaming.cpp`
-- `mlir/lib/Dialect/ArmSME/Transforms/OuterProductFusion.cpp`
-- `mlir/lib/Dialect/ArmSME/Transforms/TileAllocation.cpp`
-- `mlir/lib/Dialect/ArmSME/Transforms/VectorLegalization.cpp`
+- [`mlir/include/mlir/Dialect/ArmSME/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/ArmSME/Transforms/Passes.td)
+- [`mlir/lib/Dialect/ArmSME/Transforms/EnableArmStreaming.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/ArmSME/Transforms/EnableArmStreaming.cpp)
+- [`mlir/lib/Dialect/ArmSME/Transforms/OuterProductFusion.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/ArmSME/Transforms/OuterProductFusion.cpp)
+- [`mlir/lib/Dialect/ArmSME/Transforms/TileAllocation.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/ArmSME/Transforms/TileAllocation.cpp)
+- [`mlir/lib/Dialect/ArmSME/Transforms/VectorLegalization.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/ArmSME/Transforms/VectorLegalization.cpp)
 
 Conversion source files:
 
-- `mlir/lib/Conversion/ArithToArmSME/ArithToArmSME.cpp`
-- `mlir/lib/Conversion/VectorToArmSME/VectorToArmSME.cpp`
-- `mlir/lib/Conversion/ArmSMEToSCF/ArmSMEToSCF.cpp`
-- `mlir/lib/Conversion/ArmSMEToLLVM/ArmSMEToLLVM.cpp`
-- `mlir/include/mlir/Conversion/Passes.td`
+- [`mlir/lib/Conversion/ArithToArmSME/ArithToArmSME.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ArithToArmSME/ArithToArmSME.cpp)
+- [`mlir/lib/Conversion/VectorToArmSME/VectorToArmSME.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/VectorToArmSME/VectorToArmSME.cpp)
+- [`mlir/lib/Conversion/ArmSMEToSCF/ArmSMEToSCF.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ArmSMEToSCF/ArmSMEToSCF.cpp)
+- [`mlir/lib/Conversion/ArmSMEToLLVM/ArmSMEToLLVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ArmSMEToLLVM/ArmSMEToLLVM.cpp)
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td)
 
 Tests:
 
-- `mlir/test/Dialect/ArmSME`
-- `mlir/test/Conversion/ArithToArmSME`
-- `mlir/test/Conversion/VectorToArmSME`
-- `mlir/test/Conversion/ArmSMEToSCF`
-- `mlir/test/Conversion/ArmSMEToLLVM`
-- `mlir/test/Integration/Dialect/Linalg/CPU/ArmSME`
-- `mlir/test/Integration/Dialect/Vector/CPU/ArmSME`
+- [`mlir/test/Dialect/ArmSME`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/ArmSME)
+- [`mlir/test/Conversion/ArithToArmSME`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/ArithToArmSME)
+- [`mlir/test/Conversion/VectorToArmSME`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/VectorToArmSME)
+- [`mlir/test/Conversion/ArmSMEToSCF`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/ArmSMEToSCF)
+- [`mlir/test/Conversion/ArmSMEToLLVM`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/ArmSMEToLLVM)
+- [`mlir/test/Integration/Dialect/Linalg/CPU/ArmSME`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Integration/Dialect/Linalg/CPU/ArmSME)
+- [`mlir/test/Integration/Dialect/Vector/CPU/ArmSME`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Integration/Dialect/Vector/CPU/ArmSME)

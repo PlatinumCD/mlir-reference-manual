@@ -1,76 +1,97 @@
 # `tosa` Dialect
 
-## Beginner Summary
+A model processes two samples with three features each. We want
+to add one learned bias to each feature, using the same three
+biases for every sample. Does the compiler have to build a second
+row of biases? And how do we tell whether it repeated the right
+axis?
 
-The `tosa` dialect implements the Tensor Operator Set Architecture in MLIR.
+The **Tensor Operator Set Architecture** (TOSA) describes a model
+using operations with specified tensor semantics. That gives a
+frontend and a backend a common place to agree on shapes, data
+types and numerical behavior before choosing a schedule. A TOSA
+addition can specify what to broadcast without allocating the
+broadcasted tensor or describing the loops that visit it.
 
-TOSA is a portable operator set for machine-learning graphs. It represents
-whole-tensor operations such as elementwise arithmetic, convolutions, pooling,
-matmul, reshapes, reductions, control flow, variables, and quantization-related
-scaling.
+## Make the singleton axis visible
 
-For beginners, `tosa` is a model-level dialect. It is usually higher level than
-`linalg`, `tensor`, `scf`, `arith`, and `memref`. A compiler can import a neural
-network into TOSA, validate it against a target profile, run shape and
-decomposition passes, and then lower it into implementation dialects.
+Here is [bias.mlir](../examples/bias.mlir).
 
-## Why This Dialect Exists
-
-Machine-learning frameworks all have their own graph formats and operator
-sets. Backends also differ: CPUs, GPUs, NPUs, DSPs, and embedded accelerators
-support different subsets and data types.
-
-TOSA gives MLIR a standardized middle layer:
-
-```text
-framework graph
-  -> TOSA operators with defined semantics
-  -> validation, shape inference, decomposition, quantization preparation
-  -> linalg/tensor/arith/scf or SPIR-V Graph/TOSA
+```mlir
+func.func @bias(%batch: tensor<2x3xf32>, %offset: tensor<1x3xf32>)
+    -> tensor<2x3xf32> {
+  %out = tosa.add %batch, %offset
+      : (tensor<2x3xf32>, tensor<1x3xf32>) -> tensor<2x3xf32>
+  return %out : tensor<2x3xf32>
+}
 ```
 
-The key goal is portability. TOSA defines what an operation means before the
-compiler chooses a target-specific implementation.
+The first operand's shape is `[2, 3]`. The second's is `[1, 3]`.
+The equal ranks are intentional. The unit extent along the first
+axis says there is one bias row to reuse. At result coordinate
+`(r, c)` use `batch[r, c] + offset[0, c]`.
 
-## When It Matters
+```text
+batch                 offset               output
+[ 1  2  3 ]        +  [ 10  20  30 ]  ->   [ 11  22  33 ]
+[ 4  5  6 ]                                [ 14  25  36 ]
+```
 
-The `tosa` dialect matters when MLIR is compiling a neural-network style graph.
+Check the last entry by hand: 6 + 30 = 36. A compiler that reused
+a single scalar for the entire row could get the first entry right
+and still miss this one. Using different bias values and unequal
+axis lengths makes a transposition or broadcast bug visible.
 
-It appears when:
+A frontend may accept a vector with shape `[3]` and infer the
+leading dimension from context. In this build, changing both
+spellings of the bias type to `tensor<3xf32>` makes the TOSA
+operation fail verification with a rank mismatch. Put the reshape
+at the import boundary. A normalization pass cannot always repair
+text that the driver rejects before it starts a pipeline.
 
-- Importing models from ML frameworks.
-- Representing portable whole-tensor ML operations.
-- Preserving quantization information.
-- Validating that a model fits a TOSA profile, level, or extension set.
-- Inferring and cleaning up tensor shapes.
-- Decomposing high-level TOSA ops into simpler TOSA ops before lowering.
-- Lowering to `linalg`, `tensor`, `arith`, `scf`, `ml_program`, or
-  SPIR-V Graph/TOSA.
+## Locate the broadcast after lowering
 
-It usually disappears before final code generation. Backends typically do not
-execute generic TOSA directly; they lower it to dialects closer to loops,
-buffers, target graphs, or hardware instructions.
+```bash
+mlir-opt examples/bias.mlir \
+  --pass-pipeline='builtin.module(tosa-validate,func.func(tosa-to-linalg))'
+```
 
-## When To Use It
+The validation pass runs on the module. The conversion runs inside
+each function. On the reference build the result contains
+`linalg.generic` with two parallel iterators and three maps.
 
-Use `tosa` when the IR should describe an ML graph in portable operator terms.
+| Map | Coordinates | Meaning |
+|---|---|---|
+| Batch | `(d0, d1) -> (d0, d1)` | Read this sample's feature. |
+| Bias | `(d0, d1) -> (0, d1)` | Always read the first row for this feature. |
+| Output | `(d0, d1) -> (d0, d1)` | Write this sample's corrected feature. |
 
-Good uses include:
+The scalar body contains `arith.addf`. The repeated row lives in
+the **constant zero of the bias map**. No operation had to copy
+the biases. The output destination is `tensor.empty`, which is
+safe because the scalar body writes every result without reading
+the initial output element. Compare that with the accumulating
+[matrix product](linalg.md).
 
-- Frontend import for neural-network models.
-- Graph-level validation against TOSA profiles and extensions.
-- Keeping convolution, pooling, matmul, reshape, and quantization semantics
-  explicit before lowering.
-- Expressing persistent model variables before conversion to `ml_program`.
-- Preserving shape operations in `!tosa.shape` form.
-- Lowering a graph to SPIR-V Graph/TOSA instead of immediately lowering to
-  loops.
+## Decide where to validate
 
-Avoid using TOSA for arbitrary numerical programs that are not naturally
-operator-graph programs. If the program is already loop-level or buffer-level,
-`linalg`, `scf`, `vector`, and `memref` are usually better fits.
+A shape-compatible graph still might use a type or extension the
+intended device does not accept. Inspect the environment with
+`mlir-opt examples/bias.mlir --tosa-attach-target` and look for
+`tosa.target_env`. For deployment, supply the actual target's
+profile, level and extensions to the relevant tools. Accepting
+this small example with defaults does not establish conformance to
+every accelerator's supported subset.
 
-## Core Concepts
+Do graph-level validation and layout cleanup while the TOSA
+operations still identify the model structure. Convert to
+structured computation when the next questions concern indexing,
+tiling or vectorization. For integer models, also trace where
+scales, zero points, accumulator widths and rescaling are applied.
+Changing a floating add to a byte add is not a complete
+[quantization strategy](quant.md).
+
+## Core concepts
 
 ### Whole-Tensor Operations
 
@@ -87,7 +108,7 @@ This is different from `arith`, which is scalar or elementwise at a lower level,
 and different from `linalg`, which describes computation with indexing maps and
 iteration spaces.
 
-### Shapes Are First-Class
+### Shapes are First-Class
 
 TOSA has a shape type, `!tosa.shape<N>`, and a family of shape operations.
 
@@ -101,7 +122,7 @@ Examples include:
 
 These are used by shape inference and dynamic-shape lowering.
 
-### Quantization Is Explicit
+### Quantization is Explicit
 
 TOSA models quantized computation with explicit scaling and zero-point-related
 attributes or helper ops.
@@ -116,7 +137,7 @@ Important examples:
 This is one reason TOSA is useful for ML compilers: numerical behavior is part
 of the IR, not just a backend accident.
 
-### Profiles, Levels, And Extensions
+### Profiles, Levels, and Extensions
 
 TOSA validation is target-aware. A module can carry a TOSA target environment
 describing:
@@ -131,9 +152,12 @@ pass checks operations against it.
 
 ## Operations
 
-The current TOSA dialect in this LLVM checkout defines 102 generated operations.
+::: {.op-index dialect="tosa"}
+:::
 
-### Constants, Identity, Casting, And Custom Hooks
+The TOSA dialect defines 105 operations.
+
+### Constants, Identity, Casting, and Custom Hooks
 
 These ops create constants, preserve values, convert element types, or represent
 backend-specific hooks:
@@ -148,6 +172,9 @@ Block-scaled casting forms:
 
 - `tosa.cast_to_block_scaled`
 - `tosa.cast_from_block_scaled`
+- `tosa.compose_block_scaled` and `tosa.decompose_block_scaled`
+  join or separate the data and scale tensors. Distinguish
+  rearranging those components from converting the numbers.
 
 ### Elementwise Numeric Operations
 
@@ -179,7 +206,7 @@ Quantized scaling:
 - `tosa.apply_scale`
 - `tosa.rescale`
 
-### Bitwise, Logical, Comparison, And Select
+### Bitwise, Logical, Comparison, and Select
 
 Integer and boolean-style operations include:
 
@@ -201,7 +228,7 @@ Integer and boolean-style operations include:
 - `tosa.minimum`
 - `tosa.select`
 
-### Tensor Data Movement And Shape-Changing Ops
+### Tensor Data Movement and Shape-Changing Ops
 
 These ops rearrange or select tensor data:
 
@@ -226,7 +253,7 @@ Shape query:
 
 - `tosa.dim`
 
-### Reductions And Argmax
+### Reductions and Argmax
 
 Reduction operations collapse one tensor dimension while preserving rank in the
 TOSA style:
@@ -237,7 +264,8 @@ TOSA style:
 - `tosa.reduce_min`
 - `tosa.reduce_product`
 - `tosa.reduce_sum`
-- `tosa.argmax`
+- `tosa.argmax` and `tosa.argmin` return positions along an axis.
+  On `[6, 2, 9]` the minimum is 2 but its index is 1.
 
 ### Neural-Network Layer Operations
 
@@ -286,7 +314,7 @@ TOSA shape operations work on `!tosa.shape` values:
 
 These are important for dynamic-shape models and shape inference.
 
-### Variables And Control Flow
+### Variables and Control Flow
 
 TOSA includes graph-level mutable state and structured control flow:
 
@@ -371,7 +399,7 @@ tosa-reduce-transposes
 The exact order depends on the frontend and backend. The important idea is that
 TOSA is usually cleaned up and validated before it is converted away.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 ### To Arith
 
@@ -466,7 +494,7 @@ That pass marks large `tosa.const` and `tosa.const_shape` operations so the
 SPIR-V Graph/TOSA conversion lowers them as graph constants instead of inlining
 them as ordinary SPIR-V constants.
 
-## Example IR
+## More examples
 
 ### Elementwise Tensor Operation
 
@@ -480,9 +508,10 @@ func.func @elementwise(
 }
 ```
 
-This is whole-tensor addition. It does not say how to loop over the elements.
+The operands have equal shapes here, so both use the identity map.
+Compare the singleton row in `@bias` to see what broadcasting changes.
 
-### Constant Shape And Reshape
+### Constant Shape and Reshape
 
 ```mlir
 func.func @const_and_reshape() -> tensor<2x2xf32> {
@@ -504,32 +533,29 @@ TOSA reshape takes an explicit shape value.
 
 ```mlir
 func.func @reduce(%x: tensor<2x4xf32>) -> tensor<2x1xf32> {
-  %r = tosa.reduce_sum %x {axis = 1 : i32}
+  %r = tosa.reduce_sum %x axis(1)
       : (tensor<2x4xf32>) -> tensor<2x1xf32>
   func.return %r : tensor<2x1xf32>
 }
 ```
 
-TOSA reductions keep the result ranked.
+The extent along the reduced axis becomes one. Reducing `[2, 4]` on
+axis 1 therefore produces `[2, 1]` rather than `[2]`. A later broadcast
+can reuse that singleton dimension.
 
-## Mental Model
+## Change the task without changing the scalar body
 
-Think of TOSA as "portable ML graph IR."
+What if each **sample** has one calibration value? Give the bias
+shape `[2, 1]` and values `[[10], [20]]`. The output should be
+`[[11, 12, 13], [24, 25, 26]]`. Run the same pipeline with that
+type in both places. The bias map becomes `(d0, d1) -> (d0, 0)`.
+The scalar addition is unchanged.
 
-It is not a loop dialect. It is not a buffer dialect. It is not a hardware
-instruction dialect.
+This is a useful review method for a graph rewrite: compare how
+each original coordinate reaches the new operands. The same
+arithmetic with a different map can implement a different model.
 
-It says:
-
-```text
-this model performs these tensor operations
-with these shapes, data types, and quantization semantics
-under these profile and target constraints
-```
-
-Lowering decides how to implement those operations.
-
-## Gotchas
+## Common mistakes
 
 TOSA ops are whole-tensor ops.
 
@@ -556,33 +582,33 @@ and `tosa-validate` when target conformance matters.
 Some ops carry quantization-specific operands or attributes.
 
 Do not assume that an op's apparent mathematical name fully explains its
-operands. In this checkout, several operations carry explicit quantization or
+operands. In this revision, several operations carry explicit quantization or
 scale-related information.
 
-## Source Map
+## Source references
 
-Primary source files:
+- [`mlir/include/mlir/Dialect/Tosa/IR/TosaOpBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Tosa/IR/TosaOpBase.td)
+- [`mlir/include/mlir/Dialect/Tosa/IR/TosaOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Tosa/IR/TosaOps.td)
+- [`mlir/include/mlir/Dialect/Tosa/IR/TosaShapeOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Tosa/IR/TosaShapeOps.td)
+- [`mlir/include/mlir/Dialect/Tosa/IR/TosaUtilOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Tosa/IR/TosaUtilOps.td)
+- [`mlir/include/mlir/Dialect/Tosa/IR/TosaInterfaces.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Tosa/IR/TosaInterfaces.td)
+- [`mlir/lib/Dialect/Tosa/IR/TosaOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Tosa/IR/TosaOps.cpp)
+- [`mlir/lib/Dialect/Tosa/IR/TosaCanonicalizations.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Tosa/IR/TosaCanonicalizations.cpp)
+- [`mlir/include/mlir/Dialect/Tosa/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Tosa/Transforms/Passes.td)
+- [`mlir/lib/Dialect/Tosa/Transforms/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Tosa/Transforms)
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td)
+- [`mlir/lib/Conversion/TosaToArith/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/TosaToArith)
+- [`mlir/lib/Conversion/TosaToLinalg/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/TosaToLinalg)
+- [`mlir/lib/Conversion/TosaToMLProgram/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/TosaToMLProgram)
+- [`mlir/lib/Conversion/TosaToSCF/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/TosaToSCF)
+- [`mlir/lib/Conversion/TosaToSPIRVTosa/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/TosaToSPIRVTosa)
+- [`mlir/lib/Conversion/TosaToTensor/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/TosaToTensor)
 
-- `mlir/include/mlir/Dialect/Tosa/IR/TosaOpBase.td`
-- `mlir/include/mlir/Dialect/Tosa/IR/TosaOps.td`
-- `mlir/include/mlir/Dialect/Tosa/IR/TosaShapeOps.td`
-- `mlir/include/mlir/Dialect/Tosa/IR/TosaUtilOps.td`
-- `mlir/include/mlir/Dialect/Tosa/IR/TosaInterfaces.td`
-- `mlir/lib/Dialect/Tosa/IR/TosaOps.cpp`
-- `mlir/lib/Dialect/Tosa/IR/TosaCanonicalizations.cpp`
-- `mlir/include/mlir/Dialect/Tosa/Transforms/Passes.td`
-- `mlir/lib/Dialect/Tosa/Transforms/`
-- `mlir/include/mlir/Conversion/Passes.td`
-- `mlir/lib/Conversion/TosaToArith/`
-- `mlir/lib/Conversion/TosaToLinalg/`
-- `mlir/lib/Conversion/TosaToMLProgram/`
-- `mlir/lib/Conversion/TosaToSCF/`
-- `mlir/lib/Conversion/TosaToSPIRVTosa/`
-- `mlir/lib/Conversion/TosaToTensor/`
+To generate the operation reference from an LLVM source tree, set
+`LLVM_BUILD` to its build directory and run this at the source root.
 
-Generated op documentation source:
-
-```text
-mlir-tblgen --gen-op-doc -dialect=tosa \
+```bash
+mlir-tblgen --gen-op-doc -dialect=tosa -I mlir/include \
+  -I "$LLVM_BUILD/tools/mlir/include" \
   mlir/include/mlir/Dialect/Tosa/IR/TosaOps.td
 ```

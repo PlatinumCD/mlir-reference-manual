@@ -1,88 +1,120 @@
 # `async` Dialect
 
-## Beginner Summary
+The price of two items is computed by one task. A second task
+adds a fee. The caller can submit both before it knows the
+subtotal. What prevents the second task from adding the fee to
+a value that has not arrived yet?
 
-The `async` dialect is MLIR's representation for asynchronous execution.
+The `async` dialect represents a result that **will become
+available** separately from the data inside it. That lets the
+compiler describe a dependency without forcing the caller to
+wait immediately. A scheduler can run ready work while another
+task waits. It cannot change which values a dependent task must
+receive.
 
-It gives the compiler IR-level concepts for work that may complete later:
+## Separate submission from availability
 
-- `!async.token` says that an asynchronous action has finished.
-- `!async.value<T>` says that a value of type `T` will be available later.
-- `async.execute` describes a region of work that can run independently after
-  its dependencies are ready.
-- `async.await` waits for a token or unwraps an async value.
-- `async.group` collects multiple async tokens or values so they can be waited
-  on together.
+The [quote example](../examples/quote.mlir) uses tiny operations so
+the dependencies are easy to see. Actually creating two tasks for
+two integer operations would usually cost more than the work.
 
-Think of `async` as MLIR's "future and task" dialect. It does not by itself
-guarantee parallel execution. It makes possible concurrency explicit so later
-passes can lower it to runtime calls, coroutines, threads, or a target-specific
-execution system.
-
-## Why This Dialect Exists
-
-Many compiler pipelines need to represent latency and concurrency before they
-know the final runtime.
-
-Examples include:
-
-- Launching independent compute tasks.
-- Splitting an `scf.parallel` loop into pieces that can run on worker threads.
-- Starting work while the caller continues with other work.
-- Waiting for several pieces of work to complete.
-- Returning a value from a computation that may finish later.
-
-Without the `async` dialect, each producer would need to invent its own token
-type, future type, wait operation, and lowering path. The `async` dialect gives
-MLIR a common representation for these ideas.
-
-The important beginner point is that `async` describes dependencies, not a
-specific scheduler. A legal lowering may run tasks concurrently, but a fully
-sequential lowering is also semantically valid. If one async task needs another
-task's result or side effect, that dependency must be explicit in the IR.
-
-## When It Matters
-
-The `async` dialect matters when an MLIR pipeline wants to expose independent
-work before lowering to an executable runtime.
-
-It commonly appears in pipelines shaped like this:
-
-```text
-scf.parallel / higher-level parallel work
-  -> async-parallel-for
-  -> async.execute, async.await, async.group
-  -> async-to-async-runtime / async-func-to-async-runtime
-  -> async.runtime.* and async.coro.*
-  -> async-runtime-ref-counting
-  -> async-runtime-ref-counting-opt
-  -> convert-async-to-llvm
-  -> LLVM dialect plus Async Runtime API calls
+```mlir
+func.func @quote(%price: i32, %fee: i32) -> i32 {
+  %done, %subtotal = async.execute -> !async.value<i32> {
+    %two = arith.constant 2 : i32
+    %cost = arith.muli %price, %two : i32
+    async.yield %cost : i32
+  }
+  %finished, %total = async.execute (%subtotal as %base: !async.value<i32>)
+      -> !async.value<i32> {
+    %sum = arith.addi %base, %fee : i32
+    async.yield %sum : i32
+  }
+  %answer = async.await %total : !async.value<i32>
+  return %answer : i32
+}
 ```
 
-It is also useful when a frontend already has futures, tasks, promises, or
-non-blocking function calls and wants to keep that structure visible in MLIR.
+Use a unit price of 18 and a fee of 6. Trace the names in the order
+they become useful, which may differ from the order in which the
+surrounding function submits work.
 
-## When To Use It
+| Name | Type | Meaning |
+|---|---|---|
+| `%done` | `!async.token` | Completion of the first task. |
+| `%subtotal` | `!async.value<i32>` | A handle for the promised price of two items. |
+| `%base` | `i32` | The actual subtotal, 36, available inside the dependent task. |
+| `%total` | `!async.value<i32>` | A handle for the final price. |
+| `%answer` | `i32` | The value 42 after a successful wait. |
 
-Use `async` when your IR needs to represent work that can complete later.
+The second `async.execute` takes `%subtotal` as an explicit async
+operand. The syntax `as %base` names the unwrapped payload in the
+body. The fee is already an ordinary argument and can be captured.
+Adding `%subtotal` directly to `%fee` would confuse a handle for an
+integer.
 
-Use it for:
+Why don't we await `%done` first? The second task needs the data,
+and the value dependency already expresses that. A token is useful
+when the first task has an effect such as writing a buffer and the
+second task must wait for that effect even if no scalar flows
+between them. An explicit dependency list in square brackets
+expresses that order.
 
-- Task-like regions with explicit dependencies.
-- Future-like values that are produced asynchronously.
-- Waiting for individual async values or completion tokens.
-- Waiting for a fixed-size group of async work items.
-- Async functions that can suspend instead of blocking a worker thread.
-- Lowering structured CPU parallelism to a task runtime.
+## Read the lower-level scheduling code
 
-Do not use it merely because an operation is expensive. If the computation is
-ordinary sequential work and no concurrency or delayed availability needs to be
-represented, keep it in the source dialect. Also do not use `async` as a GPU
-launch model; GPU host/device execution is represented by the `gpu` dialect,
-though GPU host ops have their own `!gpu.async.token`.
+```bash
+mlir-opt examples/quote.mlir --async-to-async-runtime
+```
 
-## Core Concepts
+The result is much longer. Start in `@quote` and find two calls to
+outlined functions. Follow the first call's value result into the
+second call. The task body that used to add the fee now has a
+suspension point and an `async.runtime.await_and_resume`. It can
+resume when the subtotal is available. The successful path loads
+the payload, adds the fee, stores the result and marks it available.
+There is also a path for an input in an error state.
+
+In the caller, `async.await` becomes a runtime wait, an error check
+and a payload load. These extra steps explain the cost of exposing
+tiny tasks. They also explain why an ordinary memory load is not a
+substitute for waiting on a result.
+
+## Run the task graph
+
+The input includes a zero-argument `@main`. On a Linux LLVM build
+that provides the MLIR async runtime, set `LLVM_BUILD` to the build
+directory containing `lib/libmlir_async_runtime.so`.
+
+```bash
+mlir-opt examples/quote.mlir --async-to-async-runtime \
+  --async-runtime-ref-counting --async-runtime-ref-counting-opt \
+  --convert-async-to-llvm --convert-to-llvm --reconcile-unrealized-casts |
+  mlir-runner -e main -entry-point-result=i32 -O0 \
+    -shared-libs="$LLVM_BUILD/lib/libmlir_async_runtime.so"
+```
+
+The reference run returns 42. The reference-counting passes manage
+the runtime objects that can outlive the point of submission.
+They do not automatically extend the lifetime of every user buffer
+captured by a task. When passing a memref, the owner must keep its
+storage valid until the last relevant use completes.
+
+## Predict the available parallelism
+
+These tasks form a chain. The addition cannot start until the
+multiplication finishes, even on a machine with many workers.
+A real price service might fetch delivery cost independently of
+the subtotal. Those two requests could start together, with a
+third task consuming both. Waiting on the first request before
+submitting the second would serialize work that could overlap.
+
+Draw an arrow for each data dependency and each required effect
+ordering. Look for independent branches before estimating a speedup.
+An async annotation gives a scheduler permission to overlap ready
+work. It cannot manufacture independence or guarantee a particular
+thread count.
+
+## Core concepts
 
 ### Tokens
 
@@ -92,12 +124,25 @@ It does not carry a payload value. It says only: the asynchronous operation that
 created this token is complete. Other async work can depend on the token, and
 `async.await` can wait for it.
 
-Example shape:
+This task publishes a value through memory. The caller needs to
+know when it can reuse or free that buffer.
 
 ```mlir
-%token = ... : !async.token
-async.await %token : !async.token
+func.func @publish(%dst: memref<1xi32>, %v: i32) {
+  %token = async.execute {
+    %i = arith.constant 0 : index
+    memref.store %v, %dst[%i] : memref<1xi32>
+    async.yield
+  }
+  async.await %token : !async.token
+  return
+}
 ```
+
+The store has no SSA result. Waiting for `%token` orders the
+return after the store. Without the wait, the caller could read
+the previous value or end the buffer's lifetime too early. This
+example assumes that no other task is writing the same location.
 
 ### Async Values
 
@@ -106,11 +151,21 @@ async.await %token : !async.token
 Awaiting an async value unwraps the payload:
 
 ```mlir
-%future = ... : !async.value<f32>
-%x = async.await %future : !async.value<f32>
+func.func @twice(%in: f32) -> f32 {
+  %token, %future = async.execute -> !async.value<f32> {
+    %y = arith.addf %in, %in : f32
+    async.yield %y : f32
+  }
+  %x = async.await %future : !async.value<f32>
+  return %x : f32
+}
 ```
 
-The result `%x` has type `f32`, not `!async.value<f32>`.
+For input `1.5` the yielded value is `3.0`. The caller gets a
+handle named `%future` before it necessarily has that number.
+`async.await` returns `%x` of type `f32`. Waiting for the token
+alone would tell you the addition finished, but would not produce
+the value needed by `return`. Here the payload wait suffices.
 
 ### Execute Regions
 
@@ -186,7 +241,7 @@ the async values represent delayed payload results.
 In custom assembly, `async.return` is printed as `return` inside an
 `async.func`, because `async.func` uses `async` as its default dialect.
 
-### Runtime And Coroutine Forms
+### Runtime and Coroutine Forms
 
 The dialect also contains lower-level operations:
 
@@ -212,6 +267,9 @@ The first three types are the ones users normally see in high-level async IR.
 The coroutine types appear during lowering.
 
 ## Operations
+
+::: {.op-index dialect="async"}
+:::
 
 The dialect has 29 operations.
 
@@ -408,7 +466,7 @@ If those assumptions are violated, policy-based reference counting can produce
 incorrect lifetime behavior. Use the automatic pass unless the pipeline can
 prove the policy holds.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 The main conversion is:
 
@@ -447,7 +505,7 @@ linked with the program. The `async` dialect itself describes the dependency
 structure and the lowering interface; the runtime decides how worker threads,
 queues, and resumption actually run.
 
-## Example IR
+## More examples
 
 ### One Async Task
 
@@ -465,7 +523,7 @@ func.func @run(%input: !async.value<f32>, %dep: !async.token) -> f32 {
 }
 ```
 
-### Waiting For A Group
+### Waiting for a Group
 
 ```mlir
 func.func @wait_for_many(%a: !async.token, %b: !async.value<i32>) {
@@ -478,7 +536,7 @@ func.func @wait_for_many(%a: !async.token, %b: !async.value<i32>) {
 }
 ```
 
-### Async Function And Call
+### Async Function and Call
 
 ```mlir
 async.func @produce() -> !async.value<i32> {
@@ -493,21 +551,21 @@ func.func @caller() -> i32 {
 }
 ```
 
-## Mental Model
+## A lifetime test for a task group
 
-The simplest mental model is a dependency graph.
+Suppose four tasks write four nonoverlapping rows of a shared
+output. A caller that waits only on the fourth task has no evidence
+that the first three have finished. Submission order is not
+completion order. Add all four completion tokens to a group with
+the matching expected size and wait for the group before consuming
+or freeing the whole output.
 
-- `async.execute` creates a task node.
-- `!async.token` is an edge for completion.
-- `!async.value<T>` is an edge carrying a future payload.
-- `async.await` joins the async graph back into ordinary sequential IR.
-- `async.group` is a bundle of dependency edges.
+The group establishes completion, not nonoverlap. If two tasks
+write the same row, waiting for both after the writes does not
+resolve the race. Review the [memory effects](terminology/memory-effects.md)
+as well as the dependency graph.
 
-The dialect is not a promise that every task runs on a separate thread. It is a
-promise that the dependencies are explicit enough for a later lowering to make
-that choice.
-
-## Gotchas
+## Common mistakes
 
 ### Async Does Not Imply Parallel Execution
 
@@ -529,11 +587,11 @@ blocks a thread or suspends a coroutine. The dialect has an
 runtime awaits are allowed. Without that permission, asyncification may convert
 a function to a coroutine.
 
-### Runtime Ops Are Not The Friendly Surface
+### Separate runtime IR from task construction
 
 `async.runtime.*` and `async.coro.*` operations are important for lowering, but
-they are not the usual authoring surface. If you are writing examples for
-beginners, start with `async.execute`, `async.await`, and groups.
+they are not the usual authoring surface. Start with `async.execute`, `async.await` and groups when the
+dependency graph is the important part of the program.
 
 ### Groups Have Fixed Size
 
@@ -541,24 +599,24 @@ The size passed to `async.create_group` matters. `async.await_all` first waits
 for the expected number of elements to be added, then waits for those elements
 to become ready.
 
-### Lifetime Is Explicit After Runtime Lowering
+### Lifetime is Explicit After Runtime Lowering
 
 At the runtime level, async tokens, values, and groups are reference counted.
 Dropping or retaining references incorrectly can cause leaks or invalid runtime
 behavior. That is why the reference counting passes are part of the normal
 lowering story.
 
-## Source Map
+## Source references
 
 Use these source files when you want to inspect or update the dialect:
 
 | Area | File |
 | --- | --- |
-| Dialect definition | `mlir/include/mlir/Dialect/Async/IR/AsyncDialect.td` |
-| Types | `mlir/include/mlir/Dialect/Async/IR/AsyncTypes.td` |
-| Operations | `mlir/include/mlir/Dialect/Async/IR/AsyncOps.td` |
-| Async passes | `mlir/include/mlir/Dialect/Async/Passes.td` |
-| Async transformations | `mlir/lib/Dialect/Async/Transforms/` |
-| Async-to-LLVM conversion | `mlir/lib/Conversion/AsyncToLLVM/AsyncToLLVM.cpp` |
-| Dialect tests | `mlir/test/Dialect/Async/` |
-| Conversion tests | `mlir/test/Conversion/AsyncToLLVM/` |
+| Dialect definition | [`mlir/include/mlir/Dialect/Async/IR/AsyncDialect.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Async/IR/AsyncDialect.td) |
+| Types | [`mlir/include/mlir/Dialect/Async/IR/AsyncTypes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Async/IR/AsyncTypes.td) |
+| Operations | [`mlir/include/mlir/Dialect/Async/IR/AsyncOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Async/IR/AsyncOps.td) |
+| Async passes | [`mlir/include/mlir/Dialect/Async/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Async/Passes.td) |
+| Async transformations | [`mlir/lib/Dialect/Async/Transforms/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Async/Transforms) |
+| Async-to-LLVM conversion | [`mlir/lib/Conversion/AsyncToLLVM/AsyncToLLVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/AsyncToLLVM/AsyncToLLVM.cpp) |
+| Dialect tests | [`mlir/test/Dialect/Async/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Async) |
+| Conversion tests | [`mlir/test/Conversion/AsyncToLLVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/AsyncToLLVM) |

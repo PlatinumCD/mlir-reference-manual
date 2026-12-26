@@ -1,35 +1,87 @@
 # IREE `iree_encoding` Dialect
 
-The IREE `iree_encoding` dialect represents tensor layout intent. It is small in operation count but important in meaning: it lets IREE say that a tensor should be interpreted, tiled, padded, packed, or specialized in a particular way without changing the tensor's logical rank or shape.
+A matrix has 128 rows and 64 columns. After a compiler pass its
+type is still `tensor<128x64xf32>`, except for a long attribute
+after the element type. Has the compiler already copied the
+matrix? Are the rows still contiguous?
 
-For a beginner, the key idea is that an encoding is not the tensor data itself. It is metadata attached to a ranked tensor type, usually through an attribute such as `#iree_encoding.encoding` or `#iree_encoding.layout`. The compiler then uses that metadata to decide how to move from logical tensors to target-specific physical storage and dispatch code.
+The logical shape tells you which coordinates exist. An IREE
+**encoding** records information a later pass can use to choose
+how those coordinates map to storage. Until that decision is
+materialized, counting encoding operations is not a way to count
+copies. We'll take one encoded program and make it produce
+two different implementations.
 
-This dialect is central to IREE's data-tiling path. The compiler can insert `iree_encoding.set_encoding` before a compute operation, run the operation on encoded tensors, and then insert `iree_encoding.unset_encoding` to return to the default logical layout.
+## See what the encoding knows
 
-## When Encoding Is Important
+[encode-product.mlir](../examples/ecosystem/encode-product.mlir)
+is the [CPU chapter's product](iree-iree_cpu.md) with a small
+test target attached to the function. It names an AArch64
+resolver so `iree-opt` can exercise the layout code without
+compiling a whole application. The target format `example` is a
+fixture, not an executable format to deploy.
 
-Use `iree_encoding` when you need to understand why IREE changed tensor layouts around matmuls, scaled matmuls, convolutions, packed sub-byte data, padding, or target-specific dispatch layouts. If a tensor type looks like `tensor<?x?xf32, #iree_encoding.encoding<...>>`, the type is telling you that the tensor has the same logical shape but a non-default layout contract.
+```bash
+iree-opt examples/ecosystem/encode-product.mlir \
+  --pass-pipeline='builtin.module(func.func(iree-dispatch-creation-annotate-data-tiling-hints,iree-dispatch-creation-set-encoding))' \
+  -o encoded.mlir
+```
 
-The dialect is important for performance. A matrix multiplication may run much better if its operands are tiled or packed in a way that matches the target backend. Rather than immediately materializing copies, IREE first expresses that layout choice as an encoding. Later passes decide how to specialize, materialize, or erase the encoding depending on the target and the surrounding dispatches.
+Find the three `#iree_encoding.encoding` attributes at the top.
+All three describe `iteration_sizes = [128,96,64]`. Why would
+a **two-dimensional** matrix need three numbers? They describe
+the computation that consumes the matrix. Think of the loops
+as `m,n,k`. Each operand uses a different projection:
 
-You normally do not write this dialect as an application author. It is mostly produced by IREE compiler passes such as `iree-dispatch-creation-set-encoding`. Compiler developers use it when implementing layout selection, data tiling, operand packing, or lowering from logical tensor computation to physical memory forms.
+| Operand index | Role | Access at `m,n,k` | Shape |
+|---:|---|---|---|
+| 0 | Left input | `A[m,k]` | `128x64` |
+| 1 | Right input | `B[k,n]` | `64x96` |
+| 2 | Accumulator and result | `C[m,n]` | `128x96` |
 
-## Why It Is Needed
+Follow `operand_index` to the corresponding indexing map.
+A resolver can now distinguish the left and right roles even
+if the matrices happen to be square. In this output there are
+two `set_encoding` operations, not three: the empty destination
+and its zero fill are already created with the result encoding.
+There is no old result to repack.
 
-Without a dialect like `iree_encoding`, a layout change would need to be represented too early as physical operations such as pack, unpack, pad, copy, or bitcast. That would make fusion harder and would force layout decisions before the compiler knows enough about the target device.
+## Resolve the same request twice
 
-Encoding gives IREE a staged representation:
+```bash
+iree-opt encoded.mlir \
+  --pass-pipeline='builtin.module(func.func(iree-codegen-materialize-encoding-into-nop))' \
+  -o plain.mlir
+iree-opt encoded.mlir \
+  --pass-pipeline='builtin.module(func.func(iree-codegen-materialize-device-encoding))' \
+  -o packed.mlir
+```
 
-1. A verbose encoding records why the tensor needs a layout, such as `matmul` operand 0 with a certain indexing map.
-2. A resolver specializes that encoding using backend and affinity information.
-3. A serialized layout carries enough information to compute storage sizes and update stream/dispatch signatures.
-4. Later lowering materializes physical operations and types.
+Start with `plain.mlir`. The no-op materialization leaves an
+ordinary `linalg.matmul`. Now find the two `linalg.pack`
+operations in `packed.mlir`. The checked resolver gives the
+following shapes:
 
-This staged form lets IREE keep logical tensor semantics while still making layout decisions visible and optimizable.
+- `128x64` becomes `16x64x8x1`. Left position `[17,5]`
+  maps to `[2,5,1,0]`: row group 2, column 5, row 1 inside
+  that group, and the only position in a tile of width 1.
+- `64x96` becomes `12x64x8x1`. The second pack permutes
+  the outer dimensions. Right position `[5,17]` therefore
+  also maps to `[2,5,1,0]`, in a **different** packed tensor.
+- The result of `linalg.mmt4d` has shape `12x16x8x8`.
+  Its outer axes enumerate column groups and row groups in
+  that order. `linalg.unpack` restores `128x96`.
 
-## Operation Inventory
+If the operands appear reversed at the multiply, check the
+permutations on both packs and the unpack before reporting a
+transposition bug. The compiler can form the transposed product
+in an internal layout and restore the logical orientation at
+the end. An external user still indexes the answer as `C[m,n]`.
 
-The local IREE Encoding dialect defines two operations.
+## Operation reference
+
+::: {.op-index dialect="iree_encoding"}
+:::
 
 ### `iree_encoding.set_encoding`
 
@@ -37,25 +89,13 @@ The local IREE Encoding dialect defines two operations.
 
 The optional `encoding_dims` operands carry dynamic values needed by the encoding. For matmul-style encodings, those dimensions may be the problem dimensions such as M, N, and K. These values allow runtime-sensitive layout selection while still keeping the IR statically structured.
 
-Example shape:
-
-```mlir
-#enc = #iree_encoding.encoding<
-  operand_index = 0 : i64,
-  op_type = matmul,
-  element_types = [f32, f32, f32]>
-
-%encoded = iree_encoding.set_encoding %arg0
-    : tensor<?x?xf32> -> tensor<?x?xf32, #enc>
-```
-
 ### `iree_encoding.unset_encoding`
 
 `iree_encoding.unset_encoding` removes an encoding attribute and returns a default-layout tensor. In IREE's current model, the default layout is row-major. Like `set_encoding`, it preserves logical rank and shape. Dynamic result dimensions are passed explicitly when needed.
 
 This operation usually appears after an encoded compute operation. For example, IREE may encode the lhs, rhs, and output tensors for a `linalg.matmul`, run the matmul with encoded tensor types, and then unset the result encoding so later IR sees an ordinary logical tensor.
 
-## Attribute Inventory
+## Layout attributes
 
 Most of the dialect's meaning is in attributes, not ops.
 
@@ -73,7 +113,7 @@ Most of the dialect's meaning is in attributes, not ops.
 
 The `#iree_encoding.encoding` operation type enum currently includes `matmul`, `scaled_matmul`, and `conv`. These tags tell the compiler what kind of operation the encoding came from, which is necessary because the same tensor shape can need different layouts depending on the consuming computation.
 
-## Resolver and Interface Ideas
+## What a resolver decides
 
 Encoding attributes fall into two broad roles.
 
@@ -89,7 +129,7 @@ Encoding resolver attributes know how to turn abstract layout intent into someth
 
 The beginner takeaway is that the dialect separates "what layout do we want" from "how does this exact backend implement it." This is why the same `#iree_encoding.encoding` can later resolve differently depending on affinity, target, or executable specialization.
 
-## Transformations and Conversions
+## Transformations and conversions
 
 The first relevant pass is `iree-dispatch-creation-annotate-data-tiling-hints`. It adds hints to eligible linalg operations. By default, the pass targets matmul and scaled matmul families, and it can be configured for convolution as well.
 
@@ -109,54 +149,49 @@ The pass `iree-stream-specialize-encodings` resolves serializable encodings base
 
 The pass `iree-stream-materialize-encodings` materializes `stream.tensor.encode` operations as dispatches to generated executables. The passes `iree-stream-encode-host-tensors` and `iree-stream-encode-device-tensors` lower tensor-like objects into storage/binary forms and resolve encoding-dependent storage details such as sub-byte packing.
 
-## What It Implies
+## Test a tile that doesn't fit
 
-An encoded tensor type implies that the tensor's logical shape has not changed, but its layout contract has. The verifier enforces this for `iree_encoding.set_encoding` and `iree_encoding.unset_encoding`: they cannot change rank or logical shape. If the IR changes rank or shape at the same time, it is not a valid encoding boundary.
+Replace every `128x` in the source fixture by `130x` and run
+the first and third commands again. Sixteen groups of eight
+rows now leave two rows uncovered. Look for a padding value
+and a seventeenth group in the left pack. Its type is
+`17x64x8x1`, providing space for 136 rows. The six extra
+rows correspond to 384 floats, or 1,536 additional bytes
+of logical packed payload if fully materialized. That is
+not a measurement of extra memory traffic.
 
-Encodings also imply that later passes must understand storage size. A padded tensor may need more memory than its logical element count suggests. A packed sub-byte tensor may need fewer bytes than a normal element-width calculation. This is why `SerializableAttr` and Stream specialization matter.
+The intermediate result has shape `12x17x8x8`. The unpack
+must stop at 130 rows. A result of 136 rows would leak a
+physical layout decision into the public interface.
 
-Finally, encodings imply target dependence. The same logical matmul encoding may resolve differently for different devices. That is a feature, not a bug. IREE keeps the encoding abstract until it has enough target and affinity information to make a backend-specific choice.
+For a numerical cross-check on the **original** 128-row
+example, compile the materialized files and use the same
+nonuniform test data for both:
 
-## How To Read Encoding IR
-
-Start with `iree_encoding.set_encoding` and `iree_encoding.unset_encoding`. These mark where the compiler enters and exits an encoded layout.
-
-Then inspect the tensor type after `set_encoding`. If it has `#iree_encoding.encoding`, look at `operand_index`, `op_type`, `element_types`, `user_indexing_maps`, and `iteration_sizes`. Those fields tell you which operation and operand the layout was chosen for.
-
-If you see `#iree_encoding.layout`, the encoding is already more specialized. Look inside the layout list for attributes such as `#iree_encoding.padding` or `#iree_encoding.packed_storage`. Those are closer to physical storage decisions.
-
-If you see testing attributes such as `#iree_encoding.testing`, `#iree_encoding.specialization_resolver`, or `#iree_encoding.specialized`, remember that they are mainly used to exercise the dialect and transformation machinery without depending on a real backend layout resolver.
-
-## Minimal Example
-
-This simplified example shows the core pattern:
-
-```mlir
-#lhs = #iree_encoding.encoding<
-  operand_index = 0 : i64,
-  op_type = matmul,
-  element_types = [f32, f32, f32]>
-#rhs = #iree_encoding.encoding<
-  operand_index = 1 : i64,
-  op_type = matmul,
-  element_types = [f32, f32, f32]>
-#out = #iree_encoding.encoding<
-  operand_index = 2 : i64,
-  op_type = matmul,
-  element_types = [f32, f32, f32]>
-
-%a_enc = iree_encoding.set_encoding %a
-    : tensor<?x?xf32> -> tensor<?x?xf32, #lhs>
-%b_enc = iree_encoding.set_encoding %b
-    : tensor<?x?xf32> -> tensor<?x?xf32, #rhs>
-%c_enc = iree_encoding.set_encoding %c
-    : tensor<?x?xf32> -> tensor<?x?xf32, #out>
-%r_enc = linalg.matmul
-    ins(%a_enc, %b_enc : tensor<?x?xf32, #lhs>, tensor<?x?xf32, #rhs>)
-    outs(%c_enc : tensor<?x?xf32, #out>)
-    -> tensor<?x?xf32, #out>
-%r = iree_encoding.unset_encoding %r_enc
-    : tensor<?x?xf32, #out> -> tensor<?x?xf32>{%m, %n}
+```bash
+scratch=$(mktemp -d)
+script="$PWD/examples/ecosystem/matrix-inputs.py"
+(cd "$scratch" && python3 "$script")
+for variant in plain packed; do
+  iree-compile "$variant.mlir" --iree-hal-target-backends=vmvx \
+    -o "$variant.vmfb"
+  iree-run-module --module="$variant.vmfb" --device=local-task \
+    --function=product --input=@"$scratch/a.npy" --input=@"$scratch/b.npy" \
+    --expected_output=@"$scratch/answer.npy"
+done
 ```
 
-The logical operation is still matrix multiplication. The encoding dialect adds a layout conversation around it so later passes can pick and materialize a better physical representation.
+This uses [NumPy inputs](../examples/ecosystem/matrix-inputs.py)
+to check the two Linalg representations on the same runtime.
+It tests indexing, not whether packing was profitable on the
+CPU the resolver describes. Packing a constant weight once
+and reusing it for many invocations can make sense even when
+packing an input that changes every time would be too costly.
+
+## Sources and tests
+
+- [Dialect definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/Encoding/IR/EncodingOps.td)
+- [Which computations receive encodings](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/DispatchCreation/test/set_encoding.mlir)
+- [Identity layout resolution](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Common/test/materialize_encoding_into_nop.mlir)
+- [AArch64 operand packing and permutations](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Common/test/materialize_encoding_aarch64.mlir)
+- [Rejected encoding boundaries](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/Encoding/IR/test/invalid.mlir)

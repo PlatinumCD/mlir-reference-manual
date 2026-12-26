@@ -1,77 +1,100 @@
 # IREE `io_parameters` Dialect
 
-The `io_parameters` dialect is an IREE module dialect for external parameter
-resource management. It represents runtime reads and writes of parameter data,
-such as model weights or other large constants, through device-aware
-asynchronous I/O operations.
+Imagine deploying the same computation with a different set of learned
+weights for each customer. If the weights live inside the compiled code,
+every change can require producing another binary. Separating the program
+from the data lets you keep the compiled operations and supply different
+parameter bytes when you load the module.
 
-For a beginner, the main idea is that not every constant in a compiled program
-has to be embedded directly in the executable. Large model parameters can live
-outside the program in a parameter archive, memory-mapped file, cache, shared
-storage object, or other provider. The compiled program then needs IR that says
-"load this parameter by name" or "gather these parameter slices into this
-buffer." The `io_parameters` dialect is where IREE represents those operations
-after stream-level parameter commands have been lowered to HAL buffers and
-fences, but before final VM calls are emitted.
+IREE gives a parameter a **scope** and a **key**. The program asks for a
+range of bytes under that name. A runtime provider supplies them, perhaps
+from an IREE parameter archive (`.irpa`). The `io_parameters` operations
+make those transfers explicit, including which device will use the data
+and how the program knows a transfer has completed. A named parameter
+in the source and a runtime load are different stages of that process.
 
-## Why This Dialect Exists
+## Build once, change the data twice
 
-IREE targets environments where model data may be large, shared, cached,
-memory-mapped, sharded, or loaded directly by device-aware runtime APIs. Keeping
-all of that data inline in the compiled module can make binaries large and can
-prevent the runtime from using efficient storage and transfer strategies.
+Use three offsets instead of a large model. In
+[offsets.mlir](../examples/ecosystem/offsets.mlir) the initial values
+are ordinary constants, so the program is still self-contained.
 
-The `io_parameters` dialect exists to give the compiler an explicit IR layer for
-parameter I/O. It can name parameters by scope and key, issue asynchronous loads
-on a device timeline, batch many reads into one gather operation, and batch many
-writes into one scatter operation. That gives backends and runtime providers a
-chance to handle parameter access efficiently.
+```mlir
+util.global private @offsets = dense<[10.0, 20.0, 30.0]> : tensor<3xf32>
 
-The dialect also separates two related concerns. Archive passes can export and
-import parameter contents at compile time. Runtime operations can load, gather,
-and scatter parameter contents at execution time. Both are part of the same
-external-parameter story, but they happen at different points in the pipeline.
+func.func @adjust(%x: tensor<3xf32>) -> tensor<3xf32> {
+  %b = util.global.load @offsets : tensor<3xf32>
+  %r = arith.addf %x, %b : tensor<3xf32>
+  return %r : tensor<3xf32>
+}
+```
 
-## When It Is Important
+From the manual root, run the export pass. The explicit minimum size
+makes even this tiny constant eligible.
 
-You will usually encounter `io_parameters` when working with IREE models that
-externalize constants or weights. It is important when:
+```bash
+iree-opt examples/ecosystem/offsets.mlir \
+  --pass-pipeline='builtin.module(iree-io-export-parameters{path=model=weights.irpa minimum-size=0})' \
+  -o external.mlir
+iree-dump-parameters --parameters=model=weights.irpa
+```
 
-- large constants are stored in `.irpa` parameter archives instead of embedded
-  directly in the compiled module,
-- a program needs to read parameter data asynchronously on a HAL device queue,
-- many parameter slices should be batched into one runtime call,
-- parameter data should be loaded into buffers with specific memory types and
-  usage flags,
-- Stream dialect parameter commands are being lowered to HAL and VM level IR,
-- the final IREE VM program needs imports for runtime parameter provider calls.
+There are now **two** artifacts. In `external.mlir` the initializer is
+`#flow.parameter.named<"model"::"offsets">`. In the archive listing,
+`offsets` has length 12 because each of the three `f32` values occupies
+four bytes. The archive file itself is larger; it includes an index and
+layout information. Do not use total file size to infer the tensor shape.
 
-You generally do not write this dialect by hand. It is a compiler-internal
-lowering dialect. You read it when debugging IREE parameter loading, archive
-import/export behavior, or the lowering path from Stream to VM.
+Compile the named version and run it with the exported parameters:
 
-## Core Model
+```bash
+iree-compile external.mlir --iree-hal-target-backends=vmvx -o weights.vmfb
+iree-run-module --device=local-task --module=weights.vmfb --function=adjust \
+  --parameters=model=weights.irpa --input='3xf32=1 2 3' \
+  --expected_output='3xf32=11 22 33'
+```
 
-A parameter is identified by a key and, optionally, a scope. The key names the
-specific parameter. The scope distinguishes groups of parameters, which matters
-when multiple model parts or parameter sets are compiled together. The dialect
-allows unscoped parameters, but the source description strongly recommends
-scopes to avoid collisions.
+Now produce a **splat**, an entry that describes one repeated value.
+Keep the key, scope and logical length. Do not run the compiler again.
 
-The runtime operations are asynchronous and device-aware. Each operation carries
-a HAL device, queue affinity, wait fence, and signal fence. The wait fence says
-what work must complete before the parameter operation starts. The signal fence
-says what later work can wait on after the parameter operation is queued or
-completed according to runtime semantics.
+```bash
+iree-create-parameters --splat=offsets=3xf32=5 --output=flat.irpa
+iree-run-module --device=local-task --module=weights.vmfb --function=adjust \
+  --parameters=model=flat.irpa --input='3xf32=1 2 3' \
+  --expected_output='3xf32=6 7 8'
+```
 
-The data itself is expressed in terms of HAL buffers and byte-like spans.
-`io_parameters.load` creates result buffers. `io_parameters.gather` copies
-parameter spans into an existing target buffer. `io_parameters.scatter` copies
-spans from an existing source buffer into parameters.
+Both runs check their answers. The second adds 5 to each component.
+A splat is useful for testing the wiring without shipping full weights.
+It is a poor test for permutations: swapping two identical entries
+changes nothing. The first archive is the better test of element order.
 
-## Operation Inventory
+## Find the load and the wait
 
-The current `io_parameters` dialect defines three operations.
+```bash
+iree-compile external.mlir --iree-hal-target-backends=vmvx \
+  --compile-to=hal | grep -A3 'io_parameters.load'
+```
+
+In this build the initializer requests a 12-byte buffer and supplies
+a signal fence. The next `hal.fence.await` waits for completion.
+Obtaining a buffer handle and being able to read the bytes are distinct
+events. An asynchronous load and a synchronous initialization policy
+are therefore compatible: the caller waits at a chosen boundary.
+
+Use `load` when the provider should return the storage. Use `gather`
+when several named ranges must be placed into an existing buffer. Use
+`scatter` for the reverse direction, with a provider and entries that
+support writes. For instance, reading two 12-byte bias vectors into
+one 24-byte staging buffer calls for destination offsets 0 and 12, not
+0 and 3. These are byte ranges, not `f32` indices.
+
+## Operation reference
+
+::: {.op-index dialect="io_parameters"}
+:::
+
+Pick the operation by direction of transfer and ownership of the destination.
 
 | Operation | Role |
 | --- | --- |
@@ -204,53 +227,32 @@ offsets, buffer offsets, and lengths.
 This conversion also handles the optional scope. A missing scope becomes a zero
 VM buffer reference. A present scope is passed through as the scope buffer.
 
-## How To Read This Dialect In IR
+## Diagnose a missing provider
 
-Start by identifying the operation shape. If it returns buffers, it is
-`io_parameters.load`. If it writes into an existing target buffer, it is
-`io_parameters.gather`. If it reads from an existing source buffer and writes to
-parameters, it is `io_parameters.scatter`.
+Change only `--parameters=model=flat.irpa` to `--parameters=flat.irpa`.
+The runner now registers the archive in the global scope. It reports
+`NOT_FOUND` for scope `model` during context creation, before the first
+addition. An archive can contain the correct key and enough bytes yet
+still be invisible to the program. Check the named initializer, the
+runtime scope argument and the archive listing in that order.
 
-Then read the synchronization operands. The device and queue affinity say where
-the operation is queued. The wait fence tells you what the operation depends on.
-The signal fence is the value later operations should wait on.
+If you want to put these small constants back inside the IR, run:
 
-Next, read the parameter references. A reference may look like a scope and key
-pair, or just a key. The bracketed value after the key is the offset into the
-parameter. For gather and scatter, the other side of the arrow gives the buffer
-offset and length.
+```bash
+iree-opt external.mlir \
+  --pass-pipeline='builtin.module(iree-io-import-parameters{paths=model=weights.irpa})'
+```
 
-Finally, look at surrounding dialects. If the IR still contains Stream
-operations, parameter access has not yet been lowered to `io_parameters`. If the
-IR is mostly VM operations and calls to `io_parameters.load`,
-`io_parameters.gather`, or `io_parameters.scatter`, the dialect operations have
-already been lowered to runtime imports.
+The printed initializer is dense again, with values 10, 20 and 30.
+This changes the compiler input; it does not modify `weights.vmfb`.
+Embedding can enable constant folding, but a binary that bakes in those
+values no longer consults an archive for them at run time.
 
-## What It Implies
+## Sources and tests
 
-Seeing `io_parameters` in IR implies that parameter storage is externalized or
-at least represented as externalizable runtime I/O. It also implies that the
-compiler is preserving asynchronous device execution semantics. These
-operations are not simple host-side file reads. They are queued with HAL devices
-and fences so they can compose with dispatches and other device work.
-
-The dialect also implies that batching may matter. `io_parameters.gather` and
-`io_parameters.scatter` are not just convenience operations. They make many
-logical parameter reads or writes visible as one operation, which can reduce
-runtime call overhead and enable providers to optimize storage access.
-
-A common pitfall is confusing compile-time archive manipulation with runtime
-parameter I/O. The archive passes rewrite globals and files. The dialect ops
-represent runtime actions. Another pitfall is treating scope as unimportant.
-Unscoped parameters are legal, but scoped parameters are safer when multiple
-parameter sets could otherwise reuse the same key names.
-
-## Summary
-
-The `io_parameters` dialect is IREE's compact IR layer for external parameter
-I/O. It has three operations: `io_parameters.load` for producing buffers from
-parameters, `io_parameters.gather` for reading parameter spans into a target
-buffer, and `io_parameters.scatter` for writing source buffer spans back to
-parameters. Its archive passes manage `.irpa` files and named parameter
-attributes, while its conversion interfaces lower Stream parameter commands into
-device-aware parameter ops and then lower those ops into VM runtime imports.
+- [Dialect definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Modules/IO/Parameters/IR/IOParametersOps.td)
+- [Data and splat entries in an exported archive](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Modules/IO/Parameters/Transforms/test/export_parameters.mlir)
+- [Which constants can be reimported](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Modules/IO/Parameters/Transforms/test/import_parameters.mlir)
+- [Lowering Stream reads and writes](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Modules/IO/Parameters/Conversion/StreamToParams/test/parameter_ops.mlir)
+- [Calling the runtime provider](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Modules/IO/Parameters/Conversion/ParamsToVM/test/parameter_ops.mlir)
+- [Scope resolution and runtime transfers](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/runtime/src/iree/modules/io/parameters/module.c)

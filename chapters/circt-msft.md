@@ -1,39 +1,115 @@
 # CIRCT `msft` Dialect
 
-The CIRCT `msft` dialect is a Microsoft support dialect inside CIRCT. It is an umbrella for hardware constructs and physical-design annotations that are useful to Microsoft flows but have not necessarily been generalized into a public, stable CIRCT dialect.
+A tile contains two copies of the same memory. The implementation
+team asks you to place a bank of the **second** copy at a particular
+FPGA site. Where do you put that information? An attribute on the
+memory definition would apply to both copies. A string containing a
+guessed Verilog name may stop matching after the exporter renames an
+instance.
 
-For a beginner, the most useful mental model is this: `msft` is a staging and annotation dialect around hardware IR. It does not replace `hw`, `comb`, `seq`, or `sv`. Instead, it adds a few high-level hardware constructs, dynamic instance references, FPGA placement metadata, and Tcl export support. Most `msft` operations are meant to disappear after lowering, either into normal `hw` operations or into generated Tcl/verbatim emission.
+`msft` lets you attach a physical constraint to an occurrence in a
+hardware hierarchy and keep the target symbolic until export. It
+also provides constructs for generating repeated hardware. These two
+uses meet in a large array: a short description can generate many
+copies of a processing element, and only some of those copies may
+need special placement.
 
-The local checkout defines 12 `msft` operations, three custom attributes, one primitive-type enum attribute, two dynamic-instance interfaces, and three MSFT-owned passes.
+## Constrain one occurrence
 
-## When MSFT Is Important
+[tile.mlir](../examples/circt/tile.mlir) contains a declaration of
+`@Ram` and two instances named `a` and `b`. The memories are empty
+at this level so we can focus on their identities. Think of
+`memBank2` as a vendor-specific name inside an external component.
 
-The `msft` dialect is important when a CIRCT hardware design needs extra placement or hierarchy information that is not naturally part of ordinary RTL semantics.
+```mlir
+hw.module.extern @Ram()
+hw.module @Tile() {
+  hw.instance "a" sym @a @Ram() -> ()
+  hw.instance "b" sym @b @Ram() -> ()
+}
+msft.instance.hierarchy @Tile {
+  msft.instance.dynamic @Tile::@b {
+    msft.pd.location M20K x: 8 y: 19 n: 1 path: "|memBank2"
+  }
+}
+```
 
-You will see it in flows that need to answer questions like:
+There are three different names in the annotation:
 
-- Which dynamic instance path should a placement annotation apply to?
-- Where should an FPGA primitive, register bit, or instance be placed?
-- Which instances should be constrained to a named physical region?
-- Which register-to-register path should receive a multicycle timing constraint?
-- Can a high-level systolic-array construct be expanded into ordinary hardware instances?
-- Should CIRCT emit Quartus-style Tcl alongside Verilog?
+- `@Tile` is the hardware module at which the path begins.
+- `@Tile::@b` names an inner symbol in that module, not the global
+  definition `@Ram`.
+- `|memBank2` is a suffix below the boundary of what the IR knows.
+  The downstream tool must recognize it. CIRCT cannot validate the
+  internals of an opaque memory from this declaration.
 
-This dialect is not the first place to learn general hardware modeling in CIRCT. For that, start with `hw`, `comb`, `seq`, and `sv`. Use `msft` when the IR contains Microsoft-specific support constructs or physical design annotations.
+```bash
+circt-opt examples/circt/tile.mlir --msft-lower-instances -o paths.mlir
+circt-opt paths.mlir --msft-export-tcl='tops=Tile tcl-file=locations.tcl' \
+  --export-verilog -o /dev/null
+```
 
-## Why It Is Needed
+First find `hw.hierpath @instref [@Tile::@b]` in `paths.mlir`.
+The location now refers to that symbol rather than living in a
+nested dynamic instance. In the second command `-o /dev/null`
+discards the final MLIR dump. The exporter prints a combined stream;
+look for the section marked `locations.tcl`. It contains:
 
-Hardware IR often needs information that is not part of the logical circuit itself. Placement constraints, region constraints, instance-assignment attributes, and Tcl directives affect downstream FPGA tools, but they are not wires, registers, or modules.
+```tcl
+proc Tile_config { parent } {
+  set_location_assignment M20K_X8_Y19_N1 -to $parent|b|memBank2
+}
+```
 
-The `msft` dialect gives those facts a structured representation in MLIR. Instead of storing everything as comments or backend-specific strings, CIRCT can represent physical design intent as operations and attributes. Passes can then check symbols, build `hw.hierpath` references, group annotations by top module, and emit tool-specific Tcl.
+The output still declares **both** memories in Verilog. Only `b`
+appears in the placement command. Replace `@Tile::@b` by
+`@Tile::@a` and repeat. The target path changes while the circuit
+does not. Neither run proves that this device has an M20K at those
+coordinates, that the bank exists, or that the placement meets
+timing. Those checks belong to the physical design tools.
 
-The dialect also contains a small number of high-level hardware constructs. `msft.systolic.array` preserves the idea of a row/column broadcast processing-element array until the lowering pass expands it into ordinary `hw` array operations and cloned processing-element logic.
+## How much hardware does a short loop describe?
 
-The implication is that `msft` is useful at the boundary between hardware structure and tool integration. It is not generally intended to survive to final emitted RTL.
+[pair-sums.mlir](../examples/circt/pair-sums.mlir) illustrates the
+other reason to encounter `msft`. Give two row values and three
+column values to one processing-element description:
 
-## Types, Attributes, And Interfaces
+```mlir
+hw.module @PairSums(in %rows: !hw.array<2xi8>,
+                    in %cols: !hw.array<3xi8>,
+                    out sums: !hw.array<2xarray<3xi8>>) {
+  %all = msft.systolic.array [%rows : 2 x i8] [%cols : 3 x i8]
+      pe (%r, %c) -> (i8) {
+    %v = comb.add %r, %c : i8
+    msft.pe.output %v : i8
+  }
+  hw.output %all : !hw.array<2xarray<3xi8>>
+}
+```
 
-The `msft` dialect does not define custom types in this checkout. Its operations use existing CIRCT and MLIR types, especially `hw` arrays, integer types, and `!seq.clock`.
+At row indices 0 and 1 let the values be 2 and 5. At column indices
+0, 1 and 2 let them be 10, 20 and 30. The six sums, indexed by row
+and column, are:
+
+| | Column 0 | Column 1 | Column 2 |
+|:--|--:|--:|--:|
+| Row 0 | 12 | 22 | 32 |
+| Row 1 | 15 | 25 | 35 |
+
+```bash
+circt-opt examples/circt/pair-sums.mlir --msft-lower-constructs
+```
+
+Count the `comb.add` operations before further optimization. There
+are six. The operation replicates a region across a grid; it does
+not schedule one adder for six successive cycles. Nor does the word
+“systolic” insert registers into this particular body. If the
+processing element must take a clock cycle, model its state
+explicitly. This is a resource decision, not just compact syntax.
+
+## Types, Attributes, and Interfaces
+
+The `msft` dialect does not define custom types in this revision. Its operations use existing CIRCT and MLIR types, especially `hw` arrays, integer types, and `!seq.clock`.
 
 It defines physical-design attributes:
 
@@ -49,9 +125,10 @@ The dialect also defines two operation interfaces.
 
 `UnaryDynInstDataOpInterface` is for annotations that refer to one `hw.hierpath`. It verifies that an operation either lives inside a `msft.instance.dynamic` before lowering or has a global `hw.hierpath` reference after lowering, but not both.
 
-## Operation Inventory
+## Operation reference
 
-The local `msft` dialect defines 12 operations.
+::: {.op-index dialect="msft"}
+:::
 
 ### High-Level Hardware Constructs
 
@@ -87,61 +164,32 @@ These operations are useful because placement annotations often need to refer to
 
 `msft.pd.multicycle` records a multicycle timing constraint from one register path to another. The source and destination are `hw.hierpath` symbols, and the cycle count must be at least one. The operation checks that the source and destination paths belong to the same top module.
 
-## Transformations And Conversions
+## Transformations and conversions
 
 The dialect has three MSFT-owned passes.
 
-`msft-lower-constructs` lowers high-level MSFT constructs. In this checkout, it marks `msft.systolic.array` illegal and rewrites it. The pass extracts each row input with `hw.array_get`, extracts each column input with `hw.array_get`, clones the processing-element region for every row/column pair, collects each `msft.pe.output` value, and builds the resulting matrix with `hw.array_create`. It also preserves useful name hints by suffixing cloned operation names with row and column indices.
+`msft-lower-constructs` lowers high-level MSFT constructs. In this revision, it marks `msft.systolic.array` illegal and rewrites it. The pass extracts each row input with `hw.array_get`, extracts each column input with `hw.array_get`, clones the processing-element region for every row/column pair, collects each `msft.pe.output` value, and builds the resulting matrix with `hw.array_create`. It also preserves useful name hints by suffixing cloned operation names with row and column indices.
 
 `msft-lower-instances` lowers dynamic instance hierarchy structure into `hw.hierpath` symbols. It walks `msft.instance.hierarchy` regions in post-order so nested `msft.instance.dynamic` ops are processed before their parents. If a dynamic instance contains operations using `DynInstDataOpInterface`, the pass creates a unique `hw.hierpath` such as `@instref`, moves the annotation operations to the hierarchy root, sets their path reference, and erases the dynamic instance.
 
 `msft-export-tcl` emits Tcl from MSFT physical-design annotations. It groups dynamic-instance data by top module and optional instance name, writes Tcl into `emit.file` and `sv.verbatim` operations, then removes MSFT physical-design operations. It handles `msft.pd.location`, `msft.pd.reg_location`, `msft.pd.physregion`, `msft.pd.multicycle`, `msft.instance.verb_attr`, `msft.instance.hierarchy`, and `msft.physical_region`. The pass depends on `emit`, `hw`, and `sv`.
 
-There is no separate general CIRCT conversion pass for the MSFT dialect in this checkout. The conversion story is internal to those MSFT passes: high-level constructs lower to `hw`, dynamic instances lower to `hw.hierpath`, and physical-design annotations lower to Tcl emission plus removal.
+There is no separate general CIRCT conversion pass for the MSFT dialect in this revision. The conversion story is internal to those MSFT passes: high-level constructs lower to `hw`, dynamic instances lower to `hw.hierpath`, and physical-design annotations lower to Tcl emission plus removal.
 
-## What It Implies
+## Inspect constraints after a structural change
 
-Seeing `msft.systolic.array` means the design still contains a high-level matrix of processing elements. Look at the row input array, column input array, PE region, and `msft.pe.output` to understand the repeated computation. After `msft-lower-constructs`, this becomes ordinary `hw.array_get`, cloned PE logic, and `hw.array_create`.
+When a design is replicated, first decide whether the constraint
+belongs to the **definition**, to **each** generated copy, or to
+**one** occurrence. When a hierarchy is flattened, inspect the
+resolved path before exporting Tcl. A stale inner symbol can be
+diagnosed in IR, while a misspelled opaque suffix may survive until
+the vendor flow. Keep those checks separate from functional tests:
+all six sums could be correct even if the wrong block was constrained.
 
-Seeing `msft.hlc.linear` means a feed-forward datapath has been grouped as something schedulable or pipelineable. Its clock is explicit, and its body should only use combinational or MSFT-supported operations.
+## Sources and tests
 
-Seeing `msft.instance.hierarchy` or `msft.instance.dynamic` means the IR is still representing instance paths abstractly. After `msft-lower-instances`, those paths should become `hw.hierpath` symbols.
-
-Seeing `msft.pd.location`, `msft.pd.reg_location`, `msft.pd.physregion`, or `msft.pd.multicycle` means the IR carries physical design intent. These are not logical RTL operations. They are constraints for downstream tools.
-
-Seeing `msft.instance.verb_attr` means a backend-specific instance assignment is being carried through CIRCT as structured IR until Tcl export.
-
-## How To Read MSFT IR
-
-Start by separating logical constructs from annotations. `msft.systolic.array` and `msft.hlc.linear` are high-level hardware constructs. The `msft.pd.*` operations are physical-design constraints. The `msft.instance.*` operations connect constraints to instance paths.
-
-Next, find the path reference. Before `msft-lower-instances`, a physical-design operation may be inside a `msft.instance.dynamic` body. After lowering, it should carry a reference to an `hw.hierpath`.
-
-Then read the target of the annotation. A location assignment gives an FPGA primitive coordinate. A register-location assignment maps individual bits. A physical-region assignment references a named region. A multicycle assignment links source and destination register paths.
-
-Finally, check whether Tcl export has happened. Before export, `msft` operations are still present. After `msft-export-tcl`, Tcl should appear in `emit.file` and `sv.verbatim`, and MSFT physical-design operations should be gone.
-
-## Minimal Examples
-
-This simplified placement annotation targets a memory block under a dynamic instance path:
-
-```mlir
-msft.instance.hierarchy @top {
-  msft.instance.dynamic @top::@u_child {
-    msft.pd.location M20K x: 15 y: 9 n: 3 path: "|memBank2"
-  }
-}
-```
-
-After `msft-lower-instances`, the dynamic path is represented by an `hw.hierpath`, and the placement operation refers to that path.
-
-This simplified physical region declares a named region:
-
-```mlir
-msft.physical_region @region1, [
-  #msft.physical_bounds<x: [0, 10], y: [0, 10]>,
-  #msft.physical_bounds<x: [20, 30], y: [20, 30]>]
-```
-
-Read it as "declare a placement region named `region1` made of two rectangles." A later `msft.pd.physregion` can assign an instance to that region, and `msft-export-tcl` can turn the assignment into Quartus-style Tcl.
-
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/MSFT/MSFT.td)
+- [Nested instance references and Tcl output](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/MSFT/dynamic_instance.mlir)
+- [Expanding a two-by-three array](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/MSFT/constructs.mlir)
+- [How paths are constructed](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/lib/Dialect/MSFT/Transforms/MSFTLowerInstances.cpp)
+- [Rendering physical constraints](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/lib/Dialect/MSFT/ExportQuartusTcl.cpp)

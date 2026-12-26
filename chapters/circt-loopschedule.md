@@ -1,54 +1,84 @@
 # CIRCT `loopschedule` Dialect
 
-The `loopschedule` dialect is a CIRCT dialect for representing loops after a
-scheduler has assigned operations to cycles. It sits between software-like loop
-IR, such as MLIR's `affine` dialect, and hardware-oriented IR, especially the
-Calyx dialect. Its job is to preserve the structure of a loop while also making
-the schedule visible.
+A four-element dot product performs four multiplications and four
+accumulations. Each addition needs the result of the previous one.
+Does that mean the circuit must finish the first addition before
+even loading the second pair of numbers?
 
-For a beginner, the key idea is this: ordinary loop IR says what repeats, but
-scheduled loop IR also says when each piece of the loop happens. In hardware
-compilation, that timing matters. A loop may be pipelined so that several
-iterations are active at the same time. One iteration might be in an early
-stage, the previous iteration might be in a later stage, and another iteration
-might be starting. The `loopschedule` dialect gives CIRCT a way to represent
-that shape before lowering it into explicit hardware control.
+No. The **sum** depends on an earlier iteration; the next pair of
+**inputs** does not. `loopschedule` lets the compiler record when
+each part starts, which values cross stage boundaries and which
+results feed the next iteration. Unlike [SSP](circt-ssp.md), this
+representation still contains the operations that compute the answer.
 
-## Why This Dialect Exists
+## Start with an ordinary loop
 
-Hardware synthesis needs more information than a normal software loop provides.
-Consider a simple loop with a load, an arithmetic operation, and a store. In
-software IR, these operations are mostly ordered by the loop body. In hardware
-IR, the compiler needs to decide which cycle each operation starts in, how long
-values must be held, which values move through registers, and how quickly new
-loop iterations can start.
+[dot-loop.mlir](../examples/circt/dot-loop.mlir) has an induction
+variable `%i` and a running sum `%sum`. For `a = [1, 2, 3, 4]`
+and `b = [5, 6, 7, 8]`, the products are 5, 12, 21 and 32.
+The successive sums must be 5, 17, 38 and 70.
 
-The `loopschedule` dialect exists to capture those scheduling decisions without
-immediately flattening the loop into low-level hardware. It keeps the loop
-recognizable. A `loopschedule.pipeline` still looks like a structured loop. Its
-stages still contain the operations for that loop. Its terminator still says
-which values become next-iteration loop-carried values and which values are
-returned by the whole pipeline.
+```mlir
+func.func @dot(%a: memref<4xi32>, %b: memref<4xi32>) -> i32 {
+  %zero = arith.constant 0 : i32
+  %result = affine.for %i = 0 to 4 iter_args(%sum = %zero) -> (i32) {
+    %x = affine.load %a[%i] : memref<4xi32>
+    %y = affine.load %b[%i] : memref<4xi32>
+    %p = arith.muli %x, %y : i32
+    %next = arith.addi %sum, %p : i32
+    affine.yield %next : i32
+  }
+  return %result : i32
+}
+```
 
-This is useful because many hardware compilers need an intermediate point
-between "unscheduled program" and "fully expanded control circuit." At that
-point, it is helpful to inspect, verify, and lower a schedule as a schedule.
+```bash
+circt-opt examples/circt/dot-loop.mlir --convert-affine-to-loopschedule \
+  -o scheduled.mlir
+```
 
-## When It Is Important
+Find `II = 1`, `trip_count = 4` and the three
+`loopschedule.pipeline.stage` operations. Do **not** number their
+start times by their order in the file. The printed offsets in
+this build are 0, 1 and 4.
 
-The dialect is important when CIRCT is doing high-level synthesis style lowering
-from loop programs into hardware. It is especially relevant when:
+| Offset | Work started | Values that leave the stage |
+|--:|:--|:--|
+| 0 | Load both elements and increment the index. | Two integers and the next index. |
+| 1 | Multiply the loaded pair. | One product. |
+| 4 | Add the product to the running sum. | The next sum. |
 
-- an `affine.for` loop has been analyzed and scheduled,
-- a loop is going to become a pipelined hardware structure,
-- multiple loop iterations may be in flight at the same time,
-- loop-carried values must be routed through stage registers,
-- the next target is Calyx rather than direct Verilog-like IR.
+The conversion's scheduling model gives integer multiplication a
+latency of three. A multiply started at offset 1 supplies the
+consumer at offset 4. There are no separate stage bodies just to
+fill offsets 2 and 3. Those numbers are assumptions in the scheduler,
+not measurements from a particular chip.
 
-You should not think of `loopschedule` as a frontend authoring dialect for
-general MLIR users. It is mainly a compiler-internal representation. You will
-see it when debugging CIRCT scheduling and Calyx lowering, or when studying how
-CIRCT represents pipelined loops before it builds hardware control.
+## Overlay four iterations
+
+For a stage with offset `s` in iteration `i`, its scheduled start
+is `i * II + s` relative to the first launch. Use that formula on
+the output, without assuming that every stage takes one cycle.
+
+| Iteration | Loads start | Multiply starts | Add starts | Sum computed by that add |
+|--:|--:|--:|--:|--:|
+| 0 | 0 | 1 | 4 | 5 |
+| 1 | 1 | 2 | 5 | 17 |
+| 2 | 2 | 3 | 6 | 38 |
+| 3 | 3 | 4 | 7 | 70 |
+
+At time 4 the multiply for iteration 3 starts alongside the
+accumulation for iteration 0. They operate on **different inputs**.
+The additions still occur in order. An initiation interval of one
+says how frequently the loop can launch work, not that the entire
+dot product finishes in one cycle.
+
+Read `loopschedule.terminator` last. The next index comes from
+result 2 of the first stage, not from the final adder. The next
+sum comes from the last stage. That same sum also appears in the
+`results` list because the caller wants the final value. Losing
+either feedback edge changes the loop, even if every stage's
+arithmetic is still correct.
 
 ## Core Model
 
@@ -74,20 +104,10 @@ This gives the dialect a two-level structure:
 - the pipeline describes the loop-level schedule,
 - each stage describes the operations assigned to one start time.
 
-## Operation Inventory
+## Operation reference
 
-The current `loopschedule` dialect defines four operations.
-
-| Operation | Role |
-| --- | --- |
-| `loopschedule.pipeline` | Top-level scheduled loop operation with an initiation interval, optional trip count, condition region, stages region, optional iteration arguments, and optional results. |
-| `loopschedule.pipeline.stage` | A scheduled stage inside a pipeline, marked with a non-negative `start` cycle and an optional `when` predicate. |
-| `loopschedule.register` | Terminator for the pipeline condition region or for a pipeline stage; registers values so they become stage results or the pipeline condition value. |
-| `loopschedule.terminator` | Terminator for the pipeline stages region; supplies next-iteration `iter_args` and final pipeline results. |
-
-These four operations are enough to describe the scheduled loop skeleton. The
-actual computation inside a stage usually comes from other dialects, such as
-`arith` and `memref`.
+::: {.op-index dialect="loopschedule"}
+:::
 
 ## `loopschedule.pipeline`
 
@@ -173,10 +193,9 @@ of the stages region, the values it names may need to be available earlier than
 the final stage in the next iteration. Lowering passes must preserve those
 scheduled relationships.
 
-## Transformations And Conversions
+## Transformations and conversions
 
-There is no separate dialect-local pass file for `loopschedule` in this tree.
-The relevant passes are CIRCT conversion passes.
+Both named passes are conversions.
 
 | Pass | Direction | What it does |
 | --- | --- | --- |
@@ -202,56 +221,32 @@ memory accesses, removes converted functions, and cleans up Calyx control
 groups. In other words, it turns the scheduled loop structure into Calyx's
 hardware-oriented component and control representation.
 
-## How To Read LoopSchedule IR
+## From a schedule to a component
 
-When reading `loopschedule` IR, start with the pipeline header. The `II` tells
-you how frequently new iterations can start. A `trip_count`, when present,
-gives a constant loop trip count that lowering can use. The `iter_args` tell you
-which values are carried from one iteration to another.
+```bash
+circt-opt scheduled.mlir --lower-loopschedule-to-calyx -o dot-calyx.mlir
+```
 
-Next, read the condition region. It should compute a single boolean. In a loop
-converted from `affine`, this is often an induction-variable comparison against
-an upper bound.
+The resulting [Calyx](circt-calyx.md) component has two external
+memory interfaces, a `calyx.std_mult_pipe`, an adder, registers
+and control groups. Look for `calyx.par` around work from different
+stages and `calyx.while` in the control. At this point you are
+reading a hardware implementation strategy, not another list of
+start times. The table above does not predict absolute interface
+latency including control, start-up and memory handshakes.
 
-Then read the stages in order. Each `loopschedule.pipeline.stage` has a `start`
-time. Values registered by a stage appear as that stage's results. Later stages
-use those results rather than directly reaching back into earlier stage bodies.
-This is the visible data path of the schedule.
+Try replacing `arith.muli` with `arith.addi` and generating a fresh
+schedule. In this build the final two arithmetic operations can
+share the stage at offset 1. The answer also changes: the loop
+now sums the two vectors' elements and yields 36. The shorter
+schedule concerns a different computation. To compare optimizations
+fairly, hold the computation fixed and vary the resource or timing
+model instead.
 
-Finally, read `loopschedule.terminator`. It tells you which stage results feed
-back into the next iteration and which are returned by the pipeline. If you are
-debugging incorrect hardware behavior, this terminator is often one of the most
-important places to inspect because it records the loop-carried and output
-edges.
+## Sources and tests
 
-## What It Implies
-
-The presence of `loopschedule` implies that CIRCT has already made scheduling
-decisions. The IR is no longer just describing a loop algorithm. It is
-describing an algorithm plus a timing plan.
-
-It also implies that many ordinary loop rewrites are no longer safe. The
-operation definition explicitly notes that a pipeline captures the result of
-scheduling and is not generally safe to transform except for lowering to
-hardware dialects. Moving operations between stages, changing stage order, or
-rewiring registered values would change the schedule and may change the
-hardware.
-
-Another implication is that operation latency matters, even if it is not always
-explicitly represented in the IR. The conversion from Affine to LoopSchedule
-uses an operator library and scheduling problem to decide where operations
-belong. The rationale document notes that the pipeline representation is still
-tightly coupled to lowering assumptions about operator latency. That is a useful
-warning for readers: a start time is meaningful only in the context of the
-latency model used by the scheduler and lowering pipeline.
-
-## Summary
-
-The `loopschedule` dialect is CIRCT's structured representation for scheduled
-loops, especially pipelined loops. It uses `loopschedule.pipeline` to hold the
-loop, `loopschedule.pipeline.stage` to group operations by cycle,
-`loopschedule.register` to carry values across scheduled boundaries, and
-`loopschedule.terminator` to describe feedback and results. Its main conversion
-path is from Affine into `loopschedule`, then from `loopschedule` into Calyx.
-For beginners, it is best understood as the point where a loop stops being only
-a repeated program and starts being a hardware pipeline schedule.
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/LoopSchedule/LoopSchedule.td)
+- [Scheduled affine loops and dot products](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/AffineToLoopSchedule/loops.mlir)
+- [Operator latencies and construction of stages](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/lib/Conversion/AffineToLoopSchedule/AffineToLoopSchedule.cpp)
+- [Invalid stage and result relationships](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/LoopSchedule/errors.mlir)
+- [Component and control generation](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/LoopScheduleToCalyx/convert_pipeline.mlir)

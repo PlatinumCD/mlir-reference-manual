@@ -1,69 +1,91 @@
 # IREE `stream` Dialect
 
-## Beginner Summary
+An asynchronous device can hand you a reference to an output
+before it has finished writing the first byte. Which value
+should a later operation depend on: the reference or the
+completion of the write?
 
-The IREE `stream` dialect is the compiler stage where tensor programs become
-explicitly scheduled asynchronous programs. It sits between IREE `flow` and the
-lower-level hardware abstraction layer, usually called HAL:
+It needs both. In IREE's Stream dialect a **resource** names
+storage and a **timepoint** describes progress. Knowing which
+bytes to read doesn't tell you when they will be ready. Keeping
+these two facts separate lets the compiler place independent
+work between starting a computation and waiting for its result.
 
-```text
-flow.* -> stream.* -> hal.*
+## Account for the bytes
+
+Compile the [same bias function](../examples/ecosystem/channel-bias.mlir)
+we examined in [Flow](iree-flow.md). Find `util.func public @bias`
+in the result:
+
+```bash
+iree-compile examples/ecosystem/channel-bias.mlir \
+  --iree-hal-target-backends=vmvx --compile-to=stream -o stream.mlir
 ```
 
-For a beginner, the central idea is that `stream` explains how tensor values
-turn into byte-addressed resources, how those resources move between host and
-device memory, how work is dispatched, and how asynchronous dependencies are
-tracked. Earlier dialects can pretend that tensors are immutable SSA values.
-The Stream dialect makes the hard execution questions explicit: where data
-lives, how large it is, what lifetime it has, what device or affinity should
-own it, what operations may run concurrently, and what timepoint says a result
-is ready.
+Near `stream.cmd.dispatch` you should find three resource
+bindings. Match each to a tensor **by its uses**, not just
+its size. The numbers below assume the dense, unpacked `f32`
+representation of this example.
 
-## Why This Dialect Exists
+| Role | Shape | Byte range | Access |
+|---|---|---|---|
+| Matrix | `2x3` | `[0,24)` | read |
+| Bias | `3` | `[0,12)` | read |
+| Result | `2x3` | `[0,24)` | write |
 
-IREE compiles machine-learning programs to many runtime targets. A tensor
-program may start as a clean mathematical dataflow graph, but a runtime cannot
-execute abstract tensors directly. It needs buffers, command streams, device
-queues, dispatches, synchronization objects, parameter loads, file reads, and
-memory transfers.
+The two ranges starting at zero with length 24 refer to
+different resources in this dump. Equal offsets are not
+evidence of aliasing. Look through `stream.cmd.execute`'s
+`with` list to match each block argument to its outer value.
+The matrix comes from `stream.tensor.import`. The result
+comes from `stream.resource.alloca`. The bias occupies 12
+bytes even though its three values contribute to six additions.
 
-The `stream` dialect exists to bridge that gap without immediately committing to
-one device API. It is lower level than tensor IR, but still higher level than a
-particular HAL backend. It gives IREE a place to decide scheduling and resource
-management before the program is converted to HAL Inline or HAL Loader forms.
+Does this prove that the kernel transfers exactly 60 bytes?
+No. These are **accessible ranges**. A cache might satisfy
+multiple reads of the bias. A backend might require padded
+allocations. An allocator might reuse a larger block. The
+binding sizes alone aren't a performance counter.
 
-## When This Dialect Matters
+## Follow two completion events
 
-Stream matters when you are reading the middle and late IREE compiler pipeline.
-If you see `stream.tensor.*`, the compiler is still carrying logical tensor
-information while preparing resource lowering. If you see `stream.async.*`, the
-program has mostly moved to asynchronous resource operations. If you see
-`stream.cmd.*`, the compiler is issuing more explicit command-style operations
-that are close to HAL lowering.
+Read the synchronous entry point in order:
 
-This dialect is important for understanding memory use, transfer behavior,
-dispatch boundaries, asynchronous ordering, concurrency, and target-specific
-layout/encoding decisions. Many performance questions in IREE eventually pass
-through Stream: unnecessary copies, poor resource lifetimes, over-serialization,
-too many dispatch bindings, or tensors encoded in layouts that do not match the
-target.
+1. `stream.resource.alloca` returns a reference **and** a
+   timepoint for the allocation. That timepoint cannot certify
+   the contents: the allocation is explicitly uninitialized.
+2. `stream.cmd.execute` awaits the allocation timepoint, binds
+   the three resources and contains the dispatch. It produces
+   a second timepoint representing completion of the commands.
+3. `stream.timepoint.await` uses the second timepoint before
+   `stream.tensor.export` exposes the result to the synchronous
+   caller. Waiting on the first event instead could expose an
+   allocated buffer containing no answer.
 
-## When To Use It
+This relates two views of one program. The SSA use of a result
+tensor in Flow implied that its value was available. Stream
+reconstructs that guarantee with references, byte ranges and
+dependencies. [HAL](iree-hal.md) can then represent those
+dependencies using the device queue and fences.
 
-Most users do not write Stream IR by hand. You use it when inspecting compiler
-output, debugging IREE lowering, authoring IREE compiler passes, or adding a
-new backend path.
+## Make the size a runtime calculation
 
-Use Stream concepts when you need to answer questions such as:
+```bash
+iree-compile examples/ecosystem/dynamic-add.mlir \
+  --iree-hal-target-backends=vmvx --compile-to=stream -o dynamic-stream.mlir
+```
 
-- Has this tensor become a `!stream.resource` yet?
-- Is this operation still in the tensor phase, async phase, or command phase?
-- What timepoint protects this resource?
-- Is the resource external, transient, variable, constant, staging, or unknown?
-- Which dispatch executable receives this binding?
-- Which pass is responsible for removing a copy or assigning a lifetime?
+In [dynamic-add.mlir](../examples/ecosystem/dynamic-add.mlir)
+the length isn't a constant. Follow `hal.buffer_view.dim`
+to an `arith.muli` by 4, then find the product in the braces
+after `!stream.resource<external>`. For length 7, the tensor
+dimension is 7 but the resource size is 28. For length zero,
+the required range is empty. Neither case changes the rank.
+Mistaking these quantities can produce a program that passes
+every length test with byte elements and fails as soon as the
+element type becomes `f32`.
 
-## Core Types
+## Resource and timeline types
 
 `!stream.timepoint` represents a point in the execution timeline. If a resource
 is produced with a timepoint, it is not safe to use the resource until that
@@ -89,7 +111,7 @@ resources. `!stream.binding` represents a resource binding visible inside an
 executable dispatch function. `!stream.test.fence` is test-only infrastructure
 for Stream timeline tests.
 
-## Core Attributes
+## Attributes
 
 Important attributes include `#stream.collective`, which describes collective
 operations such as all-gather, all-reduce, broadcast, send, and receive;
@@ -102,9 +124,7 @@ limits, index bit width, aliasing policy, and memory model; and
 These attributes are not decorative. They guide how Stream chooses memory
 layouts, dispatch boundaries, transfer behavior, and target-specific lowering.
 
-## The Phase Model
-
-The easiest way to understand Stream is as a sequence of lowering phases.
+## Three phases of Stream
 
 `stream.tensor.*` operations still talk about tensors, shapes, encodings, and
 tensor imports/exports. This phase preserves high-level information needed to
@@ -122,7 +142,12 @@ parameter I/O.
 Timepoint operations cut across the phases. They let Stream represent when work
 is complete without forcing every operation to become a blocking host wait.
 
-## Operation Inventory: Resources, Files, And Tensors
+## Operation reference
+
+::: {.op-index dialect="stream"}
+:::
+
+### Resources, files and tensors
 
 | Operation | Meaning |
 | --- | --- |
@@ -162,7 +187,7 @@ is complete without forcing every operation to become a blocking host wait.
 | `stream.tensor.parameter.load` | Loads tensor data from a parameter scope. |
 | `stream.tensor.parameter.write` | Writes tensor data to a parameter scope. |
 
-## Operation Inventory: Async Operations
+### Async Operations
 
 | Operation | Meaning |
 | --- | --- |
@@ -191,7 +216,7 @@ is complete without forcing every operation to become a blocking host wait.
 | `stream.async.parameter.gather` | Gathers multiple parameter resources. |
 | `stream.async.parameter.scatter` | Scatters multiple resources to parameters. |
 
-## Operation Inventory: Command Operations
+### Command Operations
 
 | Operation | Meaning |
 | --- | --- |
@@ -213,7 +238,7 @@ is complete without forcing every operation to become a blocking host wait.
 | `stream.cmd.parameter.gather` | Gathers parameter resources. |
 | `stream.cmd.parameter.scatter` | Scatters resources to parameters. |
 
-## Operation Inventory: Synchronization, Dispatch, And Utilities
+### Synchronization, Dispatch, and Utilities
 
 | Operation | Meaning |
 | --- | --- |
@@ -240,7 +265,7 @@ is complete without forcing every operation to become a blocking host wait.
 | `stream.test.timeline_op` | Test-only timeline interface operation. |
 | `stream.test.timeline_aware` | Test-only timeline-aware operation. |
 
-## Transformation Inventory
+## Transformations
 
 | Pass | Role |
 | --- | --- |
@@ -286,7 +311,7 @@ is complete without forcing every operation to become a blocking host wait.
 | `iree-stream-verify-async-access-ranges` | Checks async resource ranges are in bounds where possible. |
 | `iree-stream-verify-lowering-to-cmd` | Checks that async ops/types have lowered to command-phase ops. |
 
-## Conversion Paths
+## Conversions
 
 The entry conversion is `iree-stream-conversion`. It uses conversion patterns
 from Flow-to-Stream, Util-to-Stream, Standard-to-Stream, and HAL-to-Stream
@@ -301,79 +326,53 @@ HAL Inline or simpler surrounding IR. The `iree-hal-loader-conversion` pass
 combines Stream-to-HAL-Inline patterns with Stream-to-HAL-Loader patterns,
 especially for executable loading and dispatch through the loader module.
 
-In other words, Stream is the middle layer: it receives high-level tensor work,
-turns it into scheduled resource work, and then hands that work to HAL lowering.
+The normal queue-based path uses `iree-hal-conversion` to map resource operations to HAL buffers, command buffers, queues and fences. See [HAL Inline](iree-hal_inline.md) and [HAL Loader](iree-hal_loader.md) for the specialized alternatives.
 
-## How To Read Stream IR
+## When is a join redundant?
 
-A typical Stream resource type includes both lifetime and size information:
-
-```mlir
-%r = stream.async.constant ... : !stream.resource<constant>{%size}
-```
-
-Read this as: `%r` is immutable storage with a known or symbolic byte size.
-
-A timepoint-producing operation means the resource is not immediately safe to
-use:
+[timepoints.mlir](../examples/ecosystem/timepoints.mlir)
+uses IREE's timeline test operation so the dependencies are
+visible without a device. It is a pass test, not a production
+executable.
 
 ```mlir
-%r, %t = stream.resource.alloca uninitialized : !stream.resource<transient>{%n}
-       => !stream.timepoint
+util.func public @latest() -> !stream.timepoint {
+  %a = stream.test.timeline_op with() : () -> () => !stream.timepoint
+  %b = stream.test.timeline_op await(%a) => with() : () -> () => !stream.timepoint
+  %done = stream.timepoint.join max(%a, %b) => !stream.timepoint
+  util.return %done : !stream.timepoint
+}
 ```
 
-Read this as: the allocation has been scheduled, and `%t` tells later work when
-the resource is available.
-
-A dispatch connects host-side resource state to executable code:
-
-```mlir
-%r2 = stream.async.dispatch @executable::@entry(%r[%c0 to %n for %n])
-    : (!stream.resource<*>{%n}) -> %r{%n}
+```bash
+iree-opt examples/ecosystem/timepoints.mlir \
+  --iree-stream-elide-timepoints --canonicalize
 ```
 
-Read this as: Stream is scheduling executable work over a resource slice and
-tracking the resulting resource.
+The join asks for **both** events. It disappears because B
+already waits for A. Completion of B implies completion of A.
+The optimizer can return B's timepoint directly without
+removing either operation.
 
-Inside executable code, bindings are made visible through
-`stream.binding.subspan`, and workgroup metadata comes from
-`stream.dispatch.workgroup.id`, `stream.dispatch.workgroup.count`, and
-`stream.dispatch.workgroup.size`.
+Now delete just `await(%a) =>` from the definition of `%b`.
+The same command keeps the join. Even though B appears later
+in the file, the two operations are independent and either
+could finish first. This is the difference between textual
+order and a proven dependency.
 
-## What It Implies
+Apply that distinction to memory reuse. Imagine an allocation
+used by two independent readers A and B. Reusing its bytes
+after A completes can corrupt B's read. A join covering both
+readers, or some other proof that both have completed, must
+protect the next write. A copy that gives one reader its own
+storage may therefore buy concurrency. Before removing a
+copy, identify which earlier contents have to stay live and
+which event proves their last use is over.
 
-Seeing Stream IR means the compiler is no longer only reasoning about tensor
-values. It is reasoning about execution. A `stream.tensor.clone` may still look
-tensor-like, but it is on a path toward resource copies. A `stream.async.copy`
-has concurrency and lifetime implications. A `stream.timepoint.await` may force
-a wait unless later propagation or elision can move it. A
-`stream.resource<*>` means lifetime inference is still pending, while
-`stream.resource<transient>` or `stream.resource<constant>` means the compiler
-has made a resource classification decision.
+## Sources and tests
 
-The dialect also implies that target details are beginning to matter. Affinity,
-resource constraints, encodings, memory model, and dispatch binding layout all
-influence the final runtime behavior.
-
-## Common Pitfalls
-
-Do not treat `stream.tensor.*`, `stream.async.*`, and `stream.cmd.*` as
-interchangeable spellings. They are different lowering phases.
-
-Do not ignore timepoints. Using a resource before its timepoint is reached is
-undefined in the Stream model.
-
-Do not assume `!stream.resource<*>` is final. It means the lifetime is unknown
-and a later pass such as `iree-stream-refine-usage` must resolve it.
-
-Do not assume every copy is waste. Some copies are needed for correctness,
-lifetime isolation, memory compatibility, or concurrency. The purpose of passes
-such as `iree-stream-materialize-copy-on-write` and
-`iree-stream-elide-async-copies` is to make required copies explicit and remove
-the redundant ones.
-
-Do not debug backend performance without checking Stream. Many performance
-problems are visible here before HAL lowering: excessive timepoint waits,
-unfused dispatch bindings, poor resource reuse, unnecessary transfers, or
-encoding choices that force extra dispatches.
-
+- [Dialect definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/Stream/IR/StreamOps.td)
+- [From dispatch tensors to resources](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/Stream/Conversion/FlowToStream/test/dispatch_ops.mlir)
+- [Replacing async operations with commands](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/Stream/Transforms/test/schedule_allocation.mlir)
+- [Tests for dependency coverage](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/Stream/Transforms/test/elide_timepoints_coverage.mlir)
+- [Storage reuse examples](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/Stream/Transforms/test/reuse_allocations.mlir)

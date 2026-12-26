@@ -1,114 +1,77 @@
 # `amdgpu` Dialect
 
-## Beginner Summary
+A table has 64 entries. A thread asks for entry 3. In MLIR the
+index is 3, yet the device intrinsic receives 12. Another argument
+that looked like 64 has become 256. Both changes can be correct.
 
-The `amdgpu` dialect is MLIR's higher-level AMD GPU helper dialect. It is used
-when a compiler already knows it is targeting AMD hardware, but still wants
-operations that are more pleasant than raw LLVM AMDGPU intrinsics.
+The `amdgpu` dialect represents AMD-specific choices while
+important parts of the calculation are still visible as MLIR
+types. A buffer can still be a memref, a matrix instruction still
+has a shape, and a packed floating-point format can still appear
+by name. Instead of constructing a hardware resource descriptor
+in every frontend, a lowering can use this information to build
+one for the selected target. By the time you read [ROCDL](rocdl.md),
+many of the quantities are byte counts and bit fields.
 
-Think of it as the layer between portable GPU/vector/memref IR and final
-`rocdl` intrinsic IR:
+## One table, two units of measure
 
-```text
-linalg/vector/gpu/memref/arith
-  -> AMD-specific choices appear
-amdgpu
-  -> final AMDGPU LLVM intrinsic form
-rocdl/llvm
+Read [raw.mlir](../examples/raw.mlir) as a test of one memory
+operation. There is no host, launch or allocation in this file.
+The caller supplies a suitable buffer. Try to identify every
+quantity measured in elements before converting it.
+
+```mlir
+func.func @raw_buffer_load(%buf: memref<64xi32>, %idx: i32) -> i32 {
+  %0 = amdgpu.raw_buffer_load boundsCheck(true) %buf[%idx]
+      : memref<64xi32>, i32 -> i32
+  func.return %0 : i32
+}
 ```
 
-Most beginners should not start a program in `amdgpu`. You usually begin with
-portable dialects such as `linalg`, `vector`, `memref`, `scf`, and `gpu`.
-The `amdgpu` dialect becomes important when the program needs a concrete AMD
-GPU feature: MFMA or WMMA matrix instructions, raw buffer memory operations,
-LDS movement, wave-lane movement, AMD-specific low-precision float conversion,
-or hardware synchronization behavior.
+```bash
+mlir-opt examples/raw.mlir --convert-amdgpu-to-rocdl=chipset=gfx90a --canonicalize
+```
 
-`amdgpu` is not the same as `rocdl`. `rocdl` is close to LLVM intrinsics.
-`amdgpu` exists when a direct intrinsic wrapper would be too low level, too
-chipset-specific, or awkward to express with MLIR types.
+The source uses a contiguous, zero-offset memref. Each `i32`
+occupies four bytes. The conversion constructs a buffer resource
+and translates the logical index into an offset within that
+resource. The numbers to look for are:
 
-## Why This Dialect Exists
+| Source fact | Derived quantity | Where to find it |
+|---|---|---|
+| 64 elements | 256 bytes | Size operand of `rocdl.make.buffer.rsrc` |
+| One element step | 4 bytes | Multiplier on the dynamic index |
+| Index 3 | Byte offset 12 | Computed offset at runtime |
+| Index 63 | Bytes 252 through 255 | Last complete scalar access |
 
-AMD GPUs have many target-specific operations. Some are naturally represented
-by portable MLIR dialects. Others are naturally represented by final LLVM
-intrinsics in `rocdl`. A third group needs a better MLIR-level abstraction:
-the operation is AMD-specific, but the compiler still benefits from `memref`,
-`vector`, MLIR small-float types, attributes, and verification.
+The buffer resource is not a second copy of the table. It carries
+information that a plain address doesn't, including the extent
+used by the access. The low-level load uses that resource and
+offsets. The original `%idx` is dynamic, so you should find a
+multiply by four, not a literal 12. Knowing which numbers are
+compile-time facts saves a great deal of searching in a dump.
 
-The `amdgpu` dialect exists for that third group.
+### Why choose a raw buffer operation?
 
-It is needed because:
+A generic `memref.load` assumes an in-bounds access. Here the AMD
+operation can request hardware bounds behavior. Under the checked
+raw-load semantics, a wholly out-of-range scalar load returns zero.
+That can matter when handling the last part of a tile, but it is
+not a portable way to turn arbitrary invalid accesses into valid
+ones. Keep the distinction between a descriptor's byte extent and
+the logical shape you intended to guard.
 
-- AMD matrix instructions have many variants and depend on the target `gfx`
-  architecture.
-- Some AMD intrinsics use packed integer operands even when the programmer is
-  really thinking about vectors of small float values.
-- Raw buffer operations need MLIR-friendly memref forms.
-- Some hardware controls are clearer as enums or named attributes than as
-  immediate "magic constants".
-- Chipset-specific behavior can be abstracted behind one operation until the
-  `convert-amdgpu-to-rocdl` lowering chooses the final intrinsic.
-- A pass pipeline sometimes needs AMD-specific operations before final LLVM
-  lowering, especially for fp8/fp6/fp4 conversion and AMD GPU matrix code.
+For example, a four-element vector starting at 62 would straddle
+the end of this table. Returning a zero vector and returning two
+real values followed by two zeros are quite different for a sum.
+The [operation definition](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/AMDGPU/IR/AMDGPUOps.td)
+explicitly makes partial behavior chipset-dependent. If your
+algorithm requires a particular per-element result, express the
+mask or a separate tail path until you can establish the target
+behavior you need. The same caution applies to extra offsets:
+not every offset participates in bounds checks in the same way.
 
-The dialect documentation gives a useful rule of thumb: if lowering an
-operation to `rocdl` would only replace it with a single intrinsic wrapper, it
-probably belongs in `rocdl`, not `amdgpu`. An `amdgpu` operation should buy the
-compiler something: better types, better verification, better syntax, hardware
-generation abstraction, or integration with existing MLIR abstractions.
-
-## When It Matters
-
-The `amdgpu` dialect matters when a pipeline targets AMD GPUs and portable IR
-is no longer enough.
-
-You care about it when:
-
-- You are lowering GPU kernels for AMD targets such as `gfx908`, `gfx90a`,
-  `gfx942`, `gfx950`, `gfx1100`, `gfx1200`, or `gfx1250`.
-- You need CDNA or RDNA matrix instructions such as MFMA, WMMA, sparse MFMA, or
-  sparse WMMA.
-- You need AMD raw buffer loads, stores, atomics, prefetches, or fat raw buffer
-  memrefs.
-- You are optimizing movement between global memory and LDS, also called
-  workgroup memory.
-- You need AMD wave-lane movement operations such as DPP, swizzle, or permlane.
-- You are converting `arith` fp8/fp6/fp4 style operations to AMD-specific
-  packed forms before lowering to `rocdl`.
-- You are debugging why an AMD GPU lowering pipeline selected or rejected a
-  specific intrinsic for a specific chipset.
-
-It usually does not matter for CPU-only code, portable GPU frontend IR, or
-target-independent optimization. In those layers, keep the program in dialects
-such as `linalg`, `vector`, `gpu`, `memref`, `arith`, and `scf`.
-
-## When To Use It
-
-Use `amdgpu` when the IR is intentionally AMD-specific but should still look
-like MLIR instead of raw LLVM intrinsics.
-
-Good uses:
-
-- Representing AMD matrix instructions before final lowering to `rocdl`.
-- Using raw-buffer memory features while still working with memrefs.
-- Describing low-precision float packing or extension with MLIR float and
-  vector types.
-- Inserting lane movement operations that are specific to AMD wave execution.
-- Writing AMDGPU lowering tests.
-- Building an AMD GPU backend pass that runs before LLVM dialect lowering.
-
-Avoid it when:
-
-- A portable `gpu`, `vector`, `memref`, `arith`, or `math` operation expresses
-  the same thing.
-- You need target-independent IR.
-- You only need a direct LLVM AMDGPU intrinsic wrapper. That usually belongs in
-  `rocdl`.
-- You are describing host-side ROCm APIs. `amdgpu` is an MLIR device-code IR
-  dialect, not a HIP runtime abstraction.
-
-## Core Concepts
+## Core concepts
 
 ### AMDGPU Sits Above ROCDL
 
@@ -123,7 +86,7 @@ before lowering.
 This makes `amdgpu` useful in the middle of a lowering pipeline. It has already
 given up portability, but it has not given up MLIR structure.
 
-### GFX Names Are Architecture Names
+### GFX Names are Architecture Names
 
 This dialect uses LLVM's AMDGPU processor names, such as `gfx90a` or
 `gfx1100`, rather than product names. Many operations are only legal on some
@@ -143,7 +106,7 @@ as `#gpu.address_space<workgroup>`.
 Several `amdgpu` operations move data between global memory and LDS or
 synchronize work around LDS operations.
 
-### Raw Buffers Are AMD-Specific Memory Views
+### Raw Buffers are AMD-Specific Memory Views
 
 AMD raw buffer instructions can do things that ordinary pointer operations do
 not expose directly, such as hardware bounds behavior and buffer descriptor
@@ -157,7 +120,7 @@ fat raw buffer address space:
 A memref in this address space behaves like a memref in MLIR, but lowers
 toward AMD raw buffer machinery.
 
-### Small Floats Are First-Class MLIR Types
+### Small Floats are First-Class MLIR Types
 
 The AMDGPU hardware and intrinsics support packed low-precision formats such as
 fp8, bf8, fp6, bf6, and fp4. LLVM-level intrinsics may expose these as packed
@@ -177,7 +140,7 @@ f4E2M1FN
 That is one of the major reasons this dialect is useful for machine learning
 and GPU matrix kernels.
 
-### Matrix Ops Are Hardware Instructions
+### Matrix Ops are Hardware Instructions
 
 Operations such as `amdgpu.mfma`, `amdgpu.wmma`, `amdgpu.sparse_mfma`, and
 `amdgpu.sparse_wmma` are not generic matrix multiply operations like
@@ -238,7 +201,7 @@ row_bcast_15
 row_bcast_31
 ```
 
-### Cache And Temporal Hints
+### Cache and Temporal Hints
 
 `amdgpu.global_prefetch` uses temporal and cache-scope attributes.
 
@@ -267,10 +230,13 @@ These names are target concepts. They are not portable GPU cache abstractions.
 
 ## Operations
 
-The current local LLVM checkout defines 47 `amdgpu` operations. They are best
+::: {.op-index dialect="amdgpu"}
+:::
+
+This revision defines 47 `amdgpu` operations. They are best
 learned by purpose rather than alphabetically.
 
-### Low-Precision Packing And Extension
+### Low-Precision Packing and Extension
 
 These operations convert between packed low-precision AMD GPU forms and wider
 floating-point values.
@@ -288,7 +254,7 @@ These operations commonly appear after `convert-arith-to-amdgpu`. They are
 useful because the source IR may express extension or truncation as normal
 `arith` operations, while AMD hardware wants packed target-specific operations.
 
-### Raw Buffer And Addressing Operations
+### Raw Buffer and Addressing Operations
 
 These operations expose AMD raw-buffer behavior while preserving MLIR memref
 structure where possible.
@@ -310,7 +276,7 @@ converts them to the byte-oriented form expected by the underlying hardware
 intrinsics. Bounds behavior is hardware-specific and may depend on whether the
 target is CDNA or RDNA.
 
-### Lane And Wave Data Movement
+### Lane and Wave Data Movement
 
 These operations move data between lanes in AMD wave execution.
 
@@ -325,7 +291,7 @@ These are not ordinary vector shuffles. They model hardware wave-lane
 communication. They matter in hand-tuned GPU kernels and in lowerings that
 select wave-level data movement.
 
-### Barriers, Counters, And Scheduling
+### Barriers, Counters, and Scheduling
 
 These operations coordinate memory effects, backend scheduling, or in-LDS
 barrier state.
@@ -347,7 +313,7 @@ barrier state.
 The `ds_barrier_*` operations are tied to hardware support introduced for
 newer AMD GPUs. They are much more specific than `gpu.barrier`.
 
-### Matrix, Dot, And Sparse Matrix Operations
+### Matrix, Dot, and Sparse Matrix Operations
 
 These operations represent AMD hardware matrix and dot-product instruction
 families.
@@ -366,7 +332,7 @@ Use these only after the compiler has committed to AMD hardware. They encode
 tile sizes, source and accumulator types, sparsity behavior, or instruction
 shape details that are not portable.
 
-### Global, LDS, And Tensor Data Movement
+### Global, LDS, and Tensor Data Movement
 
 These operations move data between global memory and LDS, or build descriptors
 for tensor data movement.
@@ -390,7 +356,7 @@ so a matrix or tiled computation can reuse it efficiently.
 
 ## Transformations
 
-The AMDGPU dialect owns three public transformation passes in this checkout.
+The AMDGPU dialect owns three public transformation passes in this revision.
 
 ### `amdgpu-emulate-atomics`
 
@@ -421,14 +387,14 @@ It is meant to be used near strided metadata expansion. The pass description in
 the source notes that it may need to run alongside `expand-strided-metadata`,
 and simple pipelines may need another strided metadata expansion after it.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 ### `convert-arith-to-amdgpu`
 
 This conversion pass rewrites selected `arith` operations to AMDGPU-specific
 implementations.
 
-In this checkout it focuses on extension and truncation involving 8-bit float
+In this revision it focuses on extension and truncation involving 8-bit float
 types, producing `amdgpu` operations rather than lowering directly from
 `arith` to `rocdl`. This keeps the lowering split into understandable stages:
 
@@ -480,7 +446,7 @@ The exact pipeline is project-specific, but the conceptual order is stable:
 portable computation first, AMD-specific choices in the middle, ROCDL/LLVM near
 the end.
 
-## Example IR
+## More examples
 
 ### Packed fp8 Extension
 
@@ -494,24 +460,9 @@ func.func @ext_packed_fp8_s(%v: vector<4xf8E4M3FNUZ>) -> f32 {
 }
 ```
 
-The important idea is that the IR says "packed fp8 vector" directly. It does
-not force the frontend to describe the value as a generic packed integer.
-
-### Raw Buffer Load
-
-This example uses a raw buffer load from a memref. The index is an `i32`,
-matching the raw buffer operation's indexing form.
-
-```mlir
-func.func @raw_buffer_load(%buf: memref<64xi32>, %idx: i32) -> i32 {
-  %0 = amdgpu.raw_buffer_load {boundsCheck = true} %buf[%idx]
-      : memref<64xi32>, i32 -> i32
-  func.return %0 : i32
-}
-```
-
-At this level the operation still carries a memref type. Later lowering builds
-the AMD buffer resource details.
+The position is a slot in a packed vector. The input type also names the
+FP8 encoding; the same eight bits in a different format need not represent
+the same number.
 
 ### Fat Raw Buffer Cast
 
@@ -546,7 +497,7 @@ func.func @dot_i8(%a: vector<4xi8>, %b: vector<4xi8>, %c: i32) -> i32 {
 This is not a generic linear algebra operation. It is already a hardware-aware
 selection.
 
-### Asynchronous Global-To-LDS Load
+### Asynchronous Global-to-LDS Load
 
 This example loads one `f32` from global memory to LDS with an optional mask.
 
@@ -573,7 +524,7 @@ This example shifts a value across lanes using a DPP row shift.
 ```mlir
 func.func @dpp_shift(%a: i32, %old: i32) -> i32 {
   %0 = amdgpu.dpp %a %old row_shl ( 0x1 : i32 )
-      { row_mask = 0xf : i32, bank_mask = 0xf : i32, bound_ctrl = true } : i32
+      row_mask(15) bank_mask(15) bound_ctrl(true) : i32
   func.return %0 : i32
 }
 ```
@@ -581,7 +532,7 @@ func.func @dpp_shift(%a: i32, %old: i32) -> i32 {
 This is hardware lane movement. It should not be confused with a normal vector
 shuffle in portable IR.
 
-## How To Read AMDGPU IR
+## How to Read AMDGPU IR
 
 When you see an `amdgpu` operation, ask four questions:
 
@@ -601,11 +552,38 @@ For example:
 | `amdgpu.global_load_async_to_lds` | Data is being staged from global memory into LDS using AMD async hardware support. |
 | `amdgpu.ext_packed_fp8` | Packed fp8 data is being unpacked through AMD-specific lowering. |
 
-This reading style keeps the dialect from feeling like a random bag of
-intrinsics. Each operation is a sign that the pipeline has crossed into an AMD
-GPU-specific decision.
+## Change one dimension of the experiment
 
-## Gotchas
+Make two independent edits in scratch copies of `raw.mlir`. Predict
+the constants **before** looking at the converted IR.
+
+| Edit | Buffer size in bytes | Multiplier on `%idx` |
+|---|---:|---:|
+| Original `64xi32` | 256 | 4 |
+| Shorten both memref spellings to `16xi32` | 64 | 4 |
+| Use `64xf16` and an `f16` result, keeping the index `i32` | 128 | 2 |
+
+A shorter table changes the range, not the spacing. A narrower
+element changes both. If an implementation happens to work with
+bytes but fails with floats, this is a way to isolate double
+scaling or missing scaling.
+
+To follow the original case one step further:
+
+```bash
+mlir-opt examples/raw.mlir --convert-amdgpu-to-rocdl=chipset=gfx90a \
+  --convert-to-llvm --reconcile-unrealized-casts | mlir-translate --mlir-to-llvmir
+```
+
+The calls include `llvm.amdgcn.make.buffer.rsrc` and
+`llvm.amdgcn.raw.ptr.buffer.load.i32`. This is a translation
+check. Running it on a CPU as though this were an ordinary
+pointer load would not test the AMD device behavior. If conversion
+instead reports that the operation requires a newer architecture,
+check the **pass's** chipset option. Successfully parsing an
+operation does not select a device.
+
+## Common mistakes
 
 - `amdgpu` is target-specific. Once you introduce it, the IR is no longer
   portable to NVIDIA, CPU, or SPIR-V backends without a separate rewrite.
@@ -626,7 +604,7 @@ GPU-specific decision.
 - The dialect is not a frontend modeling language. It is most useful in backend
   and late-middle-end GPU lowering.
 
-## What It Implies In A Compiler Pipeline
+## Pipeline decisions
 
 Introducing `amdgpu` implies that the compiler has made a target decision:
 this code is for AMD GPU hardware.
@@ -646,21 +624,19 @@ For a beginner, the important conceptual shift is this: before `amdgpu`, the IR
 can still describe a mostly portable GPU program. After `amdgpu`, the IR is
 describing how AMD hardware should execute important pieces of that program.
 
-## Source Map
-
-Primary source files in the local LLVM checkout:
+## Source references
 
 | File | What to look for |
 | --- | --- |
-| `mlir/include/mlir/Dialect/AMDGPU/IR/AMDGPUBase.td` | Dialect purpose, design rules, dependent dialects. |
-| `mlir/include/mlir/Dialect/AMDGPU/IR/AMDGPUOps.td` | Operation definitions, syntax, summaries, and examples. |
-| `mlir/include/mlir/Dialect/AMDGPU/IR/AMDGPUTypes.td` | AMDGPU-specific type definitions. |
-| `mlir/include/mlir/Dialect/AMDGPU/IR/AMDGPUAttrs.td` | AMDGPU-specific attributes. |
-| `mlir/include/mlir/Dialect/AMDGPU/IR/AMDGPUEnums.td` | Enums used by operations and attributes. |
-| `mlir/include/mlir/Dialect/AMDGPU/Transforms/Passes.td` | AMDGPU dialect pass declarations. |
-| `mlir/lib/Dialect/AMDGPU/IR/AMDGPU.cpp` | Dialect implementation, verification, parsing, printing, canonicalization. |
-| `mlir/lib/Dialect/AMDGPU/Transforms/` | AMDGPU transformation pass implementations. |
-| `mlir/lib/Conversion/AMDGPUToROCDL/AMDGPUToROCDL.cpp` | Lowering from `amdgpu` to `rocdl`. |
-| `mlir/lib/Conversion/ArithToAMDGPU/ArithToAMDGPU.cpp` | Lowering from selected `arith` operations to `amdgpu`. |
-| `mlir/test/Dialect/AMDGPU/` | Parser, verifier, canonicalization, and transform tests. |
-| `mlir/test/Conversion/AMDGPUToROCDL/` | Examples of final AMDGPU lowering behavior. |
+| [`mlir/include/mlir/Dialect/AMDGPU/IR/AMDGPUBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/AMDGPU/IR/AMDGPUBase.td) | Dialect purpose, design rules, dependent dialects. |
+| [`mlir/include/mlir/Dialect/AMDGPU/IR/AMDGPUOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/AMDGPU/IR/AMDGPUOps.td) | Operation definitions, syntax, summaries, and examples. |
+| [`mlir/include/mlir/Dialect/AMDGPU/IR/AMDGPUTypes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/AMDGPU/IR/AMDGPUTypes.td) | AMDGPU-specific type definitions. |
+| [`mlir/include/mlir/Dialect/AMDGPU/IR/AMDGPUAttrs.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/AMDGPU/IR/AMDGPUAttrs.td) | AMDGPU-specific attributes. |
+| [`mlir/include/mlir/Dialect/AMDGPU/IR/AMDGPUEnums.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/AMDGPU/IR/AMDGPUEnums.td) | Enums used by operations and attributes. |
+| [`mlir/include/mlir/Dialect/AMDGPU/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/AMDGPU/Transforms/Passes.td) | AMDGPU dialect pass declarations. |
+| [`mlir/lib/Dialect/AMDGPU/IR/AMDGPUOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/AMDGPU/IR/AMDGPUOps.cpp) | Dialect implementation, verification, parsing, printing, canonicalization. |
+| [`mlir/lib/Dialect/AMDGPU/Transforms/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/AMDGPU/Transforms) | AMDGPU transformation pass implementations. |
+| [`mlir/lib/Conversion/AMDGPUToROCDL/AMDGPUToROCDL.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/AMDGPUToROCDL/AMDGPUToROCDL.cpp) | Lowering from `amdgpu` to `rocdl`. |
+| [`mlir/lib/Conversion/ArithToAMDGPU/ArithToAMDGPU.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ArithToAMDGPU/ArithToAMDGPU.cpp) | Lowering from selected `arith` operations to `amdgpu`. |
+| [`mlir/test/Dialect/AMDGPU/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/AMDGPU) | Parser, verifier, canonicalization, and transform tests. |
+| [`mlir/test/Conversion/AMDGPUToROCDL/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/AMDGPUToROCDL) | Examples of final AMDGPU lowering behavior. |

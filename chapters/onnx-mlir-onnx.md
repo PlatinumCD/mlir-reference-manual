@@ -1,122 +1,89 @@
 # ONNX-MLIR `onnx` Dialect
 
-## Beginner Summary
+A model adds a three-element bias to a two-by-three input.
+There is no loop and no operation that copies the bias. Yet
+each of its three numbers is used twice. If the compiled model
+gets the second row wrong, where should you start looking?
 
-The ONNX-MLIR `onnx` dialect is the compiler's MLIR representation of an ONNX
-model.
+Start **before** the loops exist. ONNX is a model interchange
+format. The `onnx` dialect is ONNX-MLIR's way to represent the
+imported operations and their rules inside MLIR. At this point
+you can still ask whether the importer chose the correct operator
+version, preserved an omitted input or inferred the right output
+shape. Once an addition has become loads and stores it is much
+harder to recover which broadcasting rule the model was using.
 
-ONNX is a model interchange format. It describes neural-network and machine
-learning computations with operators such as `Conv`, `MatMul`, `Relu`,
-`Softmax`, `Gather`, `Reshape`, `Loop`, and `If`. ONNX-MLIR imports that model
-format into MLIR as operations prefixed with `onnx.`.
+## Find the missing axis
 
-For a beginner, the most important idea is that the ONNX dialect is a frontend
-dialect. It preserves the model-level meaning of the original ONNX graph before
-the compiler lowers it to loop nests, accelerator operations, StableHLO, TOSA,
-Linalg, LLVM, or runtime calls.
+[onnx-bias.mlir](../examples/ecosystem/onnx-bias.mlir) is a
+small input for `onnx-mlir-opt`. It is MLIR, not an ONNX protocol
+buffer. The result starts with an unknown **rank**, written
+`*`. The operand types already tell us enough to do better.
 
-An ONNX model node like `Conv` becomes an MLIR operation such as `onnx.Conv`.
-The operation still means convolution in the ONNX sense: it has ONNX attributes,
-ONNX tensor semantics, ONNX broadcasting rules, and ONNX shape rules. Later
-passes progressively rewrite or lower that high-level meaning into executable
-code.
-
-## Why This Dialect Exists
-
-ONNX is broad. It includes tensor math, neural-network layers, control flow,
-sequences, optionals, quantization, recurrent networks, classical machine
-learning operators, and many versioned compatibility forms. Lowering all of
-that directly to LLVM would make the compiler hard to understand and hard to
-debug.
-
-The `onnx` dialect exists so ONNX-MLIR can preserve the source model's intent
-while still using MLIR infrastructure.
-
-It gives the compiler a place to:
-
-- represent imported ONNX graphs faithfully;
-- run ONNX-aware shape inference;
-- fold constant ONNX subgraphs;
-- decompose complex ONNX ops into simpler ONNX ops;
-- recompose beneficial patterns such as larger matrix or convolution forms;
-- preserve node names and model signatures for debugging;
-- choose CPU, StableHLO, TOSA, Linalg, or accelerator lowering paths;
-- keep optional inputs and ONNX-specific sequence types visible until lowering.
-
-This dialect is needed because ONNX operators are not just generic tensor
-operations. For example, `onnx.Resize`, `onnx.Pad`, `onnx.Conv`,
-`onnx.BatchNormalization`, and `onnx.LSTM` all carry ONNX-specific attributes
-and edge cases. The ONNX dialect is where those details remain explicit.
-
-## When It Matters
-
-You see the ONNX dialect near the beginning of an ONNX-MLIR compilation.
-
-A typical CPU-oriented flow is:
-
-```text
-.onnx model
-  -> onnx dialect
-  -> ONNX-to-ONNX transforms
-  -> shape inference and constant propagation
-  -> convert-onnx-to-krnl
-  -> krnl / affine / scf / vector / memref
-  -> llvm
+```mlir
+func.func @bias(%x: tensor<2x3xf32>, %b: tensor<3xf32>) -> tensor<*xf32> {
+  %sum = "onnx.Add"(%x, %b) :
+      (tensor<2x3xf32>, tensor<3xf32>) -> tensor<*xf32>
+  return %sum : tensor<*xf32>
+}
 ```
 
-Alternative flows can lower selected ONNX operations to StableHLO, TOSA,
-Linalg, or NNPA accelerator dialects:
+For this version of `Add`, align the input dimensions from the
+right. Where an operand has fewer axes, imagine leading ones.
+Along each axis equal sizes agree and a size of one can expand
+to match the other size.
 
 ```text
-onnx
-  -> convert-onnx-to-stablehlo
-  -> stablehlo
-
-onnx
-  -> convert-onnx-to-tosa
-  -> tosa
-
-onnx
-  -> convert-onnx-to-linalg
-  -> linalg
-
-onnx
-  -> rewrite-onnx-for-zhigh
-  -> convert-onnx-to-zhigh
-  -> zhigh / zlow
+x       2   3        [ 1  2  3 ]      [ 11  22  33 ]
+                     [ 4  5  6 ]  ->  [ 14  25  36 ]
+b      (1)  3        [10 20 30 ]
+result  2   3
 ```
 
-It matters most when you are debugging model import, shape inference, operator
-coverage, constant propagation, ONNX canonicalization, or the boundary between
-frontend model semantics and lower-level code generation.
+Take entry `[1, 2]`. Its inputs are `x[1, 2] = 6` and
+`b[2] = 30`. There is no second row in `b`. The logical rule
+says to use the same bias element for both rows. It says
+nothing about replicating the bias in memory.
 
-## When To Use It
+A length-two bias is **not** a row bias here. Its trailing
+dimension would meet 3 and fail. A per-row bias needs shape
+`2 x 1` so the *column* dimension can expand. For values
+`[[10], [20]]` the answer would be `[[11, 12, 13], [24, 25, 26]]`.
+These two examples distinguish a wrong axis from a wrong
+addition. A square input with a constant bias cannot do that.
 
-Use the `onnx` dialect when you want to inspect or transform a model at ONNX
-semantic level.
+## Ask for just the information you need
 
-Use it for:
+```bash
+onnx-mlir-opt examples/ecosystem/onnx-bias.mlir --shape-inference
+```
 
-- imported `.onnx` or `.onnxtext` models;
-- model-level graph rewriting;
-- shape inference and dimension analysis;
-- optional-input handling;
-- decomposition of complex ops into simpler ONNX ops;
-- preserving ONNX node names for diagnostics;
-- selecting which ops go to CPU or accelerator paths;
-- tests that compare against ONNX operator semantics.
+Inspect the result type of `onnx.Add` and the function's return
+together. Expect `tensor<2x3xf32>`. No element values were
+needed. The shape pass can establish the loop bounds without
+knowing a single model weight. That is different from constant
+propagation, which needs actual values to evaluate an addition.
 
-Do not use it as a general tensor compiler IR after model semantics are no
-longer needed. Once the compiler has enough shape and type information, it
-usually lowers to `krnl`, `stablehlo`, `tosa`, `linalg`, or accelerator dialects.
+Change the first dimension of `%x` to `?` in both places that
+mention its type. The output can still have rank two and a known
+last extent of three. A dynamic dimension is a runtime quantity,
+not a compiler failure. Compare [shape inference](terminology/shape-inference.md)
+with [shape computation](shape.md) when deciding what to do
+with it.
 
-Do not expect every `onnx.*` op to lower through every backend path. The normal
-CPU path has broad ONNX coverage through `convert-onnx-to-krnl`; StableHLO,
-TOSA, Linalg, and NNPA conversion paths intentionally cover selected subsets.
+### Two legitimate next steps
 
-## Core Concepts
+The [Krnl route](onnx-mlir-krnl.md) can implement the reuse by
+indexing the bias with only the inner loop's induction variable.
+A tensor-oriented target can instead make the axis correspondence
+explicit, as in the [StableHLO version](stablehlo-stablehlo.md).
+The representations look different. The check at output `[1, 2]`
+ought to give 36 on either path. The ONNX reference evaluator
+for `Add` at opset 14 gives the two rows shown above.
 
-### ONNX Semantics In MLIR
+## Core concepts
+
+### ONNX Semantics in MLIR
 
 Most generated operations are direct MLIR representations of ONNX operators.
 The operation name keeps the ONNX spelling, such as `onnx.Add`,
@@ -166,7 +133,7 @@ ONNX operator semantics have changed across opsets.
 Versioned operations let the compiler preserve the behavior of an older ONNX
 model without pretending it means exactly the same thing as the newest schema.
 
-## Types And Attributes
+## Types and attributes
 
 The ONNX dialect primarily uses MLIR tensor types. It also defines ONNX-specific
 types and attributes:
@@ -183,265 +150,21 @@ The tensor encoding attribute is used when ONNX-MLIR represents custom data
 layouts, especially for convolution-oriented transformations. `onnx.LayoutTransform`
 can move tensors between layouts.
 
-## Operation Inventory
+## Operation reference
 
-This checkout defines 259 `onnx.*` operations: 243 generated from ONNX operator
-definitions and 16 ONNX-MLIR helper operations.
+::: {.op-index dialect="onnx"}
+:::
 
-### Generated ONNX Ops
+This revision defines 261 `onnx.*` operations: 244 generated from ONNX operator
+definitions and 17 ONNX-MLIR helper operations.
 
-These are the generated ONNX-schema operations in
-`src/Dialect/ONNX/ONNXOps.td.inc`.
-
-```text
-onnx.Abs
-onnx.Acos
-onnx.Acosh
-onnx.Adagrad
-onnx.Adam
-onnx.Add
-onnx.And
-onnx.ArgMax
-onnx.ArgMin
-onnx.ArrayFeatureExtractor
-onnx.Asin
-onnx.Asinh
-onnx.Atan
-onnx.Atanh
-onnx.Attention
-onnx.AveragePool
-onnx.BatchNormalization
-onnx.Bernoulli
-onnx.Binarizer
-onnx.BitShift
-onnx.BitwiseAnd
-onnx.BitwiseNot
-onnx.BitwiseOr
-onnx.BitwiseXor
-onnx.BlackmanWindow
-onnx.Cast
-onnx.CastLike
-onnx.CastMap
-onnx.CategoryMapper
-onnx.Ceil
-onnx.Celu
-onnx.CenterCropPad
-onnx.Clip
-onnx.ClipV11
-onnx.ClipV12
-onnx.ClipV6
-onnx.Col2Im
-onnx.Compress
-onnx.Concat
-onnx.ConcatFromSequence
-onnx.Constant
-onnx.ConstantOfShape
-onnx.Conv
-onnx.ConvInteger
-onnx.ConvTranspose
-onnx.Cos
-onnx.Cosh
-onnx.CumSum
-onnx.DFT
-onnx.DFTV17
-onnx.DeformConv
-onnx.DepthToSpace
-onnx.DequantizeLinear
-onnx.Det
-onnx.DictVectorizer
-onnx.Div
-onnx.Dropout
-onnx.DynamicQuantizeLinear
-onnx.Einsum
-onnx.Elu
-onnx.Equal
-onnx.Erf
-onnx.Exp
-onnx.Expand
-onnx.EyeLike
-onnx.FeatureVectorizer
-onnx.Flatten
-onnx.Floor
-onnx.GRU
-onnx.Gather
-onnx.GatherElements
-onnx.GatherND
-onnx.Gelu
-onnx.Gemm
-onnx.GlobalAveragePool
-onnx.GlobalLpPool
-onnx.GlobalMaxPool
-onnx.Gradient
-onnx.Greater
-onnx.GreaterOrEqual
-onnx.GridSample
-onnx.GridSampleV16
-onnx.GroupNormalization
-onnx.GroupNormalizationV18
-onnx.HammingWindow
-onnx.HannWindow
-onnx.HardSigmoid
-onnx.HardSwish
-onnx.Hardmax
-onnx.Identity
-onnx.If
-onnx.Imputer
-onnx.InstanceNormalization
-onnx.IsInf
-onnx.IsNaN
-onnx.LRN
-onnx.LSTM
-onnx.LabelEncoder
-onnx.LayerNormalization
-onnx.LeakyRelu
-onnx.Less
-onnx.LessOrEqual
-onnx.LinearClassifier
-onnx.LinearRegressor
-onnx.Log
-onnx.LogSoftmax
-onnx.Loop
-onnx.LpNormalization
-onnx.LpPool
-onnx.MatMul
-onnx.MatMulInteger
-onnx.Max
-onnx.MaxPool
-onnx.MaxRoiPool
-onnx.MaxUnpool
-onnx.Mean
-onnx.MeanVarianceNormalization
-onnx.MelWeightMatrix
-onnx.Min
-onnx.Mish
-onnx.Mod
-onnx.Momentum
-onnx.Mul
-onnx.Multinomial
-onnx.Neg
-onnx.NegativeLogLikelihoodLoss
-onnx.NonMaxSuppression
-onnx.NonZero
-onnx.Normalizer
-onnx.Not
-onnx.OneHot
-onnx.OneHotEncoder
-onnx.Optional
-onnx.OptionalGetElement
-onnx.OptionalHasElement
-onnx.Or
-onnx.PRelu
-onnx.Pad
-onnx.PadV11
-onnx.PadV13
-onnx.PadV18
-onnx.PadV2
-onnx.Pow
-onnx.QLinearConv
-onnx.QLinearMatMul
-onnx.QuantizeLinear
-onnx.RNN
-onnx.RandomNormal
-onnx.RandomNormalLike
-onnx.RandomUniform
-onnx.RandomUniformLike
-onnx.Range
-onnx.Reciprocal
-onnx.ReduceL1
-onnx.ReduceL1V13
-onnx.ReduceL2
-onnx.ReduceL2V13
-onnx.ReduceLogSum
-onnx.ReduceLogSumExp
-onnx.ReduceLogSumExpV13
-onnx.ReduceLogSumV13
-onnx.ReduceMax
-onnx.ReduceMaxV13
-onnx.ReduceMaxV18
-onnx.ReduceMean
-onnx.ReduceMeanV13
-onnx.ReduceMin
-onnx.ReduceMinV13
-onnx.ReduceMinV18
-onnx.ReduceProd
-onnx.ReduceProdV13
-onnx.ReduceSum
-onnx.ReduceSumSquare
-onnx.ReduceSumSquareV13
-onnx.ReduceSumV11
-onnx.Relu
-onnx.Reshape
-onnx.Resize
-onnx.ResizeV10
-onnx.ResizeV11
-onnx.ResizeV13
-onnx.ResizeV18
-onnx.ReverseSequence
-onnx.RoiAlign
-onnx.Round
-onnx.STFT
-onnx.SVMClassifier
-onnx.SVMRegressor
-onnx.Scaler
-onnx.Scan
-onnx.Scatter
-onnx.ScatterElements
-onnx.ScatterND
-onnx.Selu
-onnx.SequenceAt
-onnx.SequenceConstruct
-onnx.SequenceEmpty
-onnx.SequenceErase
-onnx.SequenceInsert
-onnx.SequenceLength
-onnx.SequenceMap
-onnx.Shape
-onnx.Shrink
-onnx.Sigmoid
-onnx.Sign
-onnx.Sin
-onnx.Sinh
-onnx.Size
-onnx.Slice
-onnx.Softmax
-onnx.SoftmaxCrossEntropyLoss
-onnx.SoftmaxV11
-onnx.Softplus
-onnx.Softsign
-onnx.SpaceToDepth
-onnx.Split
-onnx.SplitToSequence
-onnx.SplitV11
-onnx.SplitV13
-onnx.Sqrt
-onnx.Squeeze
-onnx.SqueezeV11
-onnx.StringNormalizer
-onnx.Sub
-onnx.Sum
-onnx.Tan
-onnx.Tanh
-onnx.TfIdfVectorizer
-onnx.ThresholdedRelu
-onnx.Tile
-onnx.TopK
-onnx.Transpose
-onnx.TreeEnsembleClassifier
-onnx.TreeEnsembleRegressor
-onnx.Trilu
-onnx.Unique
-onnx.Unsqueeze
-onnx.UnsqueezeV11
-onnx.Upsample
-onnx.UpsampleV7
-onnx.Where
-onnx.Xor
-onnx.ZipMap
-```
+The generated operations in [`src/Dialect/ONNX/ONNXOps.td.inc`](https://github.com/onnx/onnx-mlir/blob/20907382691e30fd0f672774302952c8234e94e5/src/Dialect/ONNX/ONNXOps.td.inc) follow
+model schemas. Use the operation lookup for the exact versioned name
+and its input fields.
 
 ### ONNX-MLIR Helper Ops
 
-These are defined in `src/Dialect/ONNX/AdditionalONNXOps.td`. Some assist
+These are defined in [`src/Dialect/ONNX/AdditionalONNXOps.td`](https://github.com/onnx/onnx-mlir/blob/20907382691e30fd0f672774302952c8234e94e5/src/Dialect/ONNX/AdditionalONNXOps.td). Some assist
 lowering, some represent missing optional values, and some encode compiler
 patterns that are not direct ONNX model nodes.
 
@@ -452,6 +175,7 @@ onnx.Custom
 onnx.Dim
 onnx.DimGroup
 onnx.EntryPoint
+onnx.Fused
 onnx.Im2Col
 onnx.LayoutTransform
 onnx.MaxPoolSingleOut
@@ -463,6 +187,15 @@ onnx.ShapeTransform
 onnx.UpsampleAndPad
 onnx.Yield
 ```
+
+For example, `onnx.TensorScatter` describes a tensor update
+from the model, such as writing new entries into an attention
+cache. Its result is a value. Whether the compiler can reuse
+the old cache's allocation is a separate decision. In contrast,
+`onnx.Fused` groups operations for joint code generation. Its
+`kind` tells the lowering which fusion it is seeing. The
+absence of a node called `Fused` in the original model is
+therefore unsurprising.
 
 ## Operation Families
 
@@ -481,7 +214,7 @@ The full list is large, but most operations fall into a few learnable groups.
 | Classical ML | `onnx.TreeEnsembleClassifier`, `onnx.SVMRegressor`, `onnx.LabelEncoder`, `onnx.Normalizer` | ONNX is broader than neural networks. |
 | Compiler helpers | `onnx.EntryPoint`, `onnx.Return`, `onnx.Dim`, `onnx.LayoutTransform` | ONNX-MLIR infrastructure around the model. |
 
-## Transformations And Conversions
+## Transformations and conversions
 
 ONNX-MLIR has a rich set of ONNX-level transformations before final lowering.
 
@@ -525,14 +258,14 @@ Related NNPA passes such as `device-placement`, `nnpa-quant-ops-selection`, and
 `generate-config-file` are not ONNX dialect passes in the narrow sense, but they
 shape which ONNX subgraphs are placed on the accelerator path.
 
-## How To Read ONNX IR
+## How to Read ONNX IR
 
 An imported model often looks like a `func.func` containing `onnx.*` operations:
 
 ```mlir
 func.func @main_graph(%arg0: tensor<1x3x224x224xf32>,
                       %arg1: tensor<64x3x7x7xf32>) -> tensor<1x64x112x112xf32> {
-  %none = onnx.NoValue
+  %none = "onnx.NoValue"() {value} : () -> none
   %0 = "onnx.Conv"(%arg0, %arg1, %none) {
     auto_pad = "NOTSET",
     dilations = [1, 1],
@@ -546,49 +279,39 @@ func.func @main_graph(%arg0: tensor<1x3x224x224xf32>,
 }
 ```
 
-The important things to notice are:
+The third operand represents the missing bias. `onnx.Return` marks the
+model return here; `standard-func-return` can turn it into `func.return`
+for a lowering that expects standard function terminators.
 
-- ONNX optional inputs may appear as `onnx.NoValue`;
-- ONNX attributes remain attached to the op;
-- result types may become more precise after `shape-inference`;
-- `onnx.Return` is still an ONNX dialect operation until
-  `standard-func-return` runs;
-- the op is still high level, not yet a loop nest.
+## A second shape puzzle: why 112?
 
-## What It Implies
-
-Using the ONNX dialect means the compiler is still preserving ONNX model
-semantics. That is good for debugging and model-level optimization, but it also
-means many details are still unresolved: dynamic shapes may remain symbolic,
-optional inputs may be present, layout choices may not yet be final, and backend
-selection may not yet be complete.
-
-Once an ONNX op lowers to Krnl, StableHLO, TOSA, Linalg, or ZHigh, the compiler
-has made a stronger commitment about how to implement it. Before that point,
-ONNX-to-ONNX passes can still reshape the graph at the semantic level.
-
-For a beginner, the central model is:
+In the convolution just above, read the input as batch, channels,
+height and width. Each of the 64 filters consumes three channels.
+There are seven kernel positions along each spatial axis, unit
+dilation, three padding positions on either side, and a stride of
+two. The last valid starting point determines the output count:
 
 ```text
-onnx = meaning-preserving model IR
-krnl/linalg/stablehlo/tosa/zhigh = implementation-oriented IR
-llvm/runtime = executable code boundary
+effective kernel = (7 - 1) * 1 + 1 = 7
+output height    = floor((224 + 3 + 3 - 7) / 2) + 1 = 112
 ```
 
-## Beginner Checklist
+Width follows the same calculation. Batch stays at one and
+the filter count sets the output channels. That accounts for
+all four dimensions of `1x64x112x112`. The optional bias is
+absent; it wasn't replaced by an allocated tensor of zeros.
 
-When reading ONNX-MLIR ONNX IR, ask:
+If the model produces 111 positions instead, check padding,
+dilation and stride **before** looking at a vectorized loop.
+If it has the right shape but wrong values near the edges,
+compare how the lowering handles padding. If only older models
+fail, check the imported opset and defaults. These investigations
+start at different facts in the same operation.
 
-- Which ONNX ops are still present?
-- Are the tensors ranked or still unranked?
-- Are dimensions static, dynamic, or tied by `onnx.Dim` / `onnx.DimGroup`?
-- Are optional operands represented with `onnx.NoValue`?
-- Has `shape-inference` run?
-- Has `constprop-onnx` folded constants?
-- Has `decompose-onnx` expanded complex ops?
-- Has `recompose-onnx` rebuilt larger efficient patterns?
-- Is the model headed to `convert-onnx-to-krnl`, `convert-onnx-to-stablehlo`, `convert-onnx-to-tosa`, `convert-onnx-to-linalg`, or `convert-onnx-to-zhigh`?
-- Are node names preserved for debugging?
+## Sources and tests
 
-The ONNX dialect is the place to learn the model as the model. Lowering comes
-later.
+- [Dialect definitions](https://github.com/onnx/onnx-mlir/blob/20907382691e30fd0f672774302952c8234e94e5/src/Dialect/ONNX/ONNX.td)
+- [Shape inference driver](https://github.com/onnx/onnx-mlir/blob/20907382691e30fd0f672774302952c8234e94e5/src/Dialect/ONNX/Transforms/ShapeInference.cpp) shows how more precise types propagate.
+- [Shape inference tests](https://github.com/onnx/onnx-mlir/blob/20907382691e30fd0f672774302952c8234e94e5/test/mlir/onnx/onnx_shape_inference.mlir) include convolution, padding and partial shapes.
+- [Elementwise lowering](https://github.com/onnx/onnx-mlir/blob/20907382691e30fd0f672774302952c8234e94e5/src/Conversion/ONNXToKrnl/Math/Elementwise.cpp) turns broadcasting into accesses.
+- [Pass declarations and options](https://github.com/onnx/onnx-mlir/blob/20907382691e30fd0f672774302952c8234e94e5/src/Transform/Passes.td)

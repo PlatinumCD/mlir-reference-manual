@@ -1,126 +1,94 @@
 # `smt` Dialect
 
-## Beginner Summary
+A loop loads element `i` of an array of length `n`. The loop
+already checks `0 <= i <= n`. Can an optimizer delete a second
+test, `i < n`, before the load?
 
-The `smt` dialect models satisfiability modulo theories inside MLIR.
+Try an array with a single element. Index 0 works. Index 1 passes
+the first test and falls off the end. Deleting the second test
+would let an invalid load through. This tiny example illustrates a
+general technique: instead of trying to convince a solver that
+something is always safe, ask it to **find a case where the proposed
+optimization goes wrong**.
 
-SMT means "satisfiability modulo theories." In practice, it is a way to build
-logical formulas and ask a solver whether those formulas are satisfiable,
-unsatisfiable, or unknown.
+SMT stands for satisfiability modulo theories. “Satisfiable” means
+there is an assignment of values that makes all the assertions true
+together. A theory supplies the rules for those values, such as
+mathematical integers, finite-width bit vectors or arrays. MLIR's
+`smt` dialect lets a compiler build and transform these questions
+as IR before exporting them to a solver. Ordinary arithmetic in
+your application will usually stay in [Arith](arith.md); the
+query is about the arithmetic.
 
-The `smt` dialect gives MLIR operations for:
+## Turn a proposed simplification into a question
 
-- Solver scopes.
-- Symbolic values.
-- Assertions.
-- Satisfiability checks.
-- Boolean formulas.
-- Quantifiers.
-- Infinite-precision integers.
-- Fixed-width bit-vectors.
-- SMT arrays.
-- Uninterpreted sorts and functions.
-- Export to SMT-LIB.
+Write three pieces on paper first:
 
-Think of `smt` as MLIR's vocabulary for talking to an SMT solver.
+1. **Assumptions:** the length is positive and the index is
+   nonnegative.
+2. **Path condition:** the execution reaches the load under the
+   proposed guard, `i <= n`.
+3. **Violation:** the check we want to delete would have failed,
+   so `not (i < n)`.
 
-It is not a normal executable-program dialect. It does not describe machine
-instructions, tensor computation, or runtime control flow. It describes logical
-queries that a solver can answer.
+The last line is easy to get backwards. Asserting `i < n` instead
+would ask only whether *some* load is valid. Both the good and the
+bad guard have many such loads.
 
-## Why This Dialect Exists
+Here is [bounds.mlir](../examples/bounds.mlir). `declare_fun` with
+a plain result sort introduces an unknown constant, not a new
+random value each time it is used. All occurrences of `%n` refer
+to the same length.
 
-Compilers often need to prove facts.
-
-Examples:
-
-- Is this set of constraints satisfiable?
-- Can this index ever be out of bounds?
-- Are two expressions equivalent?
-- Can these parameters be chosen so a transform is legal?
-- Does this rewrite preserve a required relationship?
-- Is a symbolic integer within a requested range?
-- Can a bit-vector expression overflow, alias, or match a target pattern?
-
-Those questions are naturally expressed as formulas.
-
-SMT solvers already understand common mathematical theories such as booleans,
-integers, arrays, bit-vectors, and uninterpreted functions. The `smt` dialect
-lets MLIR build those formulas directly in IR instead of hand-assembling
-SMT-LIB strings.
-
-This gives compiler code a structured representation that can be verified,
-printed, transformed, inspected, and exported.
-
-## When It Matters
-
-The `smt` dialect matters when an MLIR pipeline needs symbolic reasoning.
-
-It is useful for:
-
-- Constraint solving.
-- Transform-parameter constraints.
-- Verification-oriented IR.
-- Lowering proof obligations to external SMT solvers.
-- Modeling integer formulas.
-- Modeling fixed-width machine arithmetic with bit-vectors.
-- Modeling abstract memory with SMT arrays.
-- Modeling uninterpreted domains and functions.
-- Emitting SMT-LIB scripts for tools such as Z3.
-
-A typical flow looks like this:
-
-```text
-compiler analysis or transform problem
-  -> build smt.solver with symbolic values and assertions
-  -> export-smtlib
-  -> external SMT solver
-  -> sat / unsat / unknown result
+```mlir
+smt.solver () : () -> () {
+  smt.set_logic "QF_LIA"
+  %n = smt.declare_fun "n" : !smt.int
+  %i = smt.declare_fun "i" : !smt.int
+  %zero = smt.int.constant 0
+  %pos = smt.int.cmp gt %n, %zero
+  %low = smt.int.cmp ge %i, %zero
+  %guard = smt.int.cmp le %i, %n
+  %inside = smt.int.cmp lt %i, %n
+  %outside = smt.not %inside
+  smt.assert %pos
+  smt.assert %low
+  smt.assert %guard
+  smt.assert %outside
+  smt.check sat {} unknown {} unsat {}
+}
 ```
 
-The dialect is also used by the Transform dialect SMT extension:
+`QF_LIA` chooses quantifier-free linear integer arithmetic. We
+don't need the array contents, an array sort, multiplication of
+unknowns, or even an actual loop. The bad event is determined by
+two integers and the conditions at this program point. Modeling
+less is useful when you can explain **why** the omitted facts
+cannot invalidate the conclusion.
 
-```text
-transform params
-  -> transform.smt.constrain_params
-  -> SMT formulas over symbolic param values
+## Separate three different tools
+
+```bash
+mlir-opt examples/bounds.mlir
+mlir-translate --export-smtlib examples/bounds.mlir
+mlir-translate --export-smtlib examples/bounds.mlir | z3 -in
 ```
 
-In this checkout, that Transform extension records the intended constraint
-shape, but its operational implementation is still a TODO.
+The first command checks MLIR structure, including operand sorts.
+The second prints a solver script. Only the third, with Z3
+installed, actually asks for an answer. It prints `sat`. The pair
+`(n, i) = (1, 1)` is a witness you can verify yourself. A plain
+`check-sat` need not print a witness.
 
-## When To Use It
+Change only the `le` on the `%guard` line to `lt` and run the
+pipeline again. Now it prints `unsat`: `i < n` and its negation
+cannot both be true. The repeated test is redundant on this path.
+An `unknown` answer would give no such permission. In an optimizer,
+keep the check unless a separate argument justifies removing it.
 
-Use the `smt` dialect when the thing you need to represent is a logical query.
+## Core concepts
 
-Use it for:
-
-- Declaring symbolic values with SMT sorts.
-- Asserting constraints.
-- Checking satisfiability.
-- Representing formulas over SMT booleans and integers.
-- Representing exact fixed-width bit-vector operations.
-- Representing SMT arrays as functional arrays.
-- Representing quantified formulas.
-- Exporting a solver query to SMT-LIB.
-
-Do not use `smt` as a replacement for ordinary MLIR computation.
-
-Use other dialects instead when you need:
-
-- Executable arithmetic: use `arith`, `math`, or target dialects.
-- Program control flow: use `scf` or `cf`.
-- Memory operations: use `memref`, `tensor`, or `llvm`.
-- Machine integer arithmetic in a program: use `arith` or target operations.
-- Runtime calls into a solver API: use an implementation dialect or runtime
-  binding, not the logical formula dialect itself.
-
-The `smt` dialect is for asking questions about values. It is not for
-executing the program that produced those values.
-
-## Core Concepts
-
-### SMT Values Are Logical Values
+### SMT Values are Logical Values
 
 SMT values are not ordinary MLIR runtime values.
 
@@ -141,18 +109,25 @@ as all asserted constraints are satisfied.
 ```mlir
 smt.solver () : () -> () {
   %x = smt.declare_fun "x" : !smt.int
-  ...
+  %zero = smt.int.constant 0
+  %positive = smt.int.cmp gt %x, %zero
+  smt.assert %positive
+  smt.check sat {} unknown {} unsat {}
 }
 ```
 
-SMT operations are intended to run within the lifespan of a solver region.
-SMT values must not escape from one solver context to another.
+This query has many solutions. For example `x = 1` satisfies `x > 0`.
+The assertion restricts the possible assignments. It does not assign 1
+to `%x` or turn that SSA value into a machine integer. Run
+`mlir-translate --export-smtlib` to see a declaration, an assertion,
+`check-sat` and a reset. A second solver region needs its own terms;
+it cannot reuse the first region's `%x`.
 
 `smt.solver` can syntactically take non-SMT inputs and return non-SMT results,
 which allows MLIR control-flow-style integration. However, the current
 SMT-LIB exporter only supports solver scopes with no inputs and no results.
 
-### Assertions And Checks
+### Assertions and Checks
 
 An assertion adds a boolean formula to the solver state:
 
@@ -175,7 +150,7 @@ The operation has three regions because a solver can answer:
 For SMT-LIB export, the check operation must not produce values and the three
 regions must be empty.
 
-### Sorts And Types
+### Sorts and Types
 
 SMT calls its types "sorts." MLIR represents them as dialect types:
 
@@ -191,7 +166,7 @@ SMT calls its types "sorts." MLIR represents them as dialect types:
 SMT function types can have any number of domain sorts but exactly one range
 sort. Function types cannot be nested because SMT is first-order here.
 
-### Declare Versus Compute
+### Declare versus Compute
 
 `smt.declare_fun` creates a fresh symbolic value each time.
 
@@ -208,7 +183,7 @@ readable export, not an identity key.
 This is why `smt.declare_fun` is not marked `Pure`. Generic CSE must not merge
 two declarations just because they look textually similar.
 
-### SMT Arrays Are Functional
+### SMT Arrays are Functional
 
 SMT arrays are immutable logical values.
 
@@ -229,7 +204,7 @@ that is equal to the old array except at one index.
 
 This is a logical memory model, not a mutable buffer model.
 
-### Bit-Vectors Versus Integers
+### Bit-Vectors versus Integers
 
 `!smt.int` is an infinite-precision mathematical integer.
 
@@ -245,10 +220,10 @@ Use `!smt.bv<N>` when width and wraparound matter, such as modeling machine
 integer arithmetic.
 
 The dialect has conversion operations `smt.int2bv` and `smt.bv2int`, but the
-current SMT-LIB exporter in this checkout reports these operations as
+current SMT-LIB exporter in this revision reports these operations as
 unsupported for emission.
 
-### Export Is The Main Lowering Path
+### Export is the Main Lowering Path
 
 The SMT dialect does not lower to LLVM or executable code in the usual way.
 
@@ -272,7 +247,10 @@ which prints single-use expressions inline instead of introducing SMT-LIB
 
 ## Operations
 
-### Solver And Script Operations
+::: {.op-index dialect="smt"}
+:::
+
+### Solver and Script Operations
 
 `smt.solver`
 : Creates a solver scope and lifetime for SMT values. It contains a region
@@ -311,7 +289,7 @@ which prints single-use expressions inline instead of introducing SMT-LIB
 : Terminates SMT regions, including `smt.solver`, `smt.check`,
   `smt.forall`, and `smt.exists`.
 
-### Core Boolean And Formula Operations
+### Core Boolean and Formula Operations
 
 `smt.constant`
 : Produces `true` or `false`.
@@ -491,30 +469,49 @@ have constant-like behavior and folders.
 
 ### Transform Dialect SMT Extension
 
-The Transform dialect has an SMT extension operation:
+A scheduling script might require a positive tile width. The
+[Transform dialect](transform.md) represents the width as a parameter.
+An SMT formula needs a logical value instead. The region below gives
+the same width two names in those two representations.
 
 ```mlir
-transform.smt.constrain_params
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(
+      %root: !transform.any_op {transform.readonly}) {
+    %tile = transform.param.constant 8 -> !transform.param<i64>
+    transform.smt.constrain_params(%tile) : (!transform.param<i64>) -> () {
+    ^bb0(%width: !smt.int):
+      %zero = smt.int.constant 0
+      %positive = smt.int.cmp gt %width, %zero
+      smt.assert %positive
+    }
+    transform.yield
+  }
+}
 ```
 
-It lets a transform script express constraints over transform parameters by
-mapping those parameters to SMT block arguments.
+Save the module as `tile-check.mlir`. Compare these two commands:
 
-Conceptually:
-
-```text
-transform params
-  -> symbolic SMT values
-  -> SMT assertions
-  -> satisfying assignment becomes new transform params
+```bash
+mlir-opt tile-check.mlir
+mlir-opt tile-check.mlir --transform-interpreter
 ```
 
-In the current implementation, the operation records and verifies the shape of
-the constraint region, but its interpreter semantics are still documented as a
-TODO and always fail. The chapter treats it as an important design direction,
-not as a fully usable solver-backed transform yet.
+The first verifies the correspondence between the integer parameter
+`%tile` and the logical integer `%width`. There is no returned parameter,
+hence the empty result list. The second command tries to execute
+the operation and reports `op does not have interpreted semantics yet`
+on this revision. This is an **expected diagnostic**, not evidence
+that 8 fails the inequality. Changing 8 to zero still passes the
+structural check and reaches the same interpreter limitation.
 
-## Conversions And Export Paths
+[The verifier and interpreter](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Transform/SMTExtension/SMTExtensionOps.cpp#L30)
+are separate methods. The latter returns a silenceable failure
+without running a solver. For a logical answer, put the question in
+a standalone `smt.solver` region and use the export path below.
+Do not treat a verified schedule as a proof of its preconditions.
+
+## Conversions and export
 
 ### SMT-LIB Export
 
@@ -572,7 +569,7 @@ It represents solver queries. The external solver is the consumer.
 If a compiler needs runtime solver calls, that is a separate runtime API
 problem. The `smt` dialect itself is the logical formula representation.
 
-## Example IR
+## More examples
 
 ### Integer Range Query
 
@@ -616,8 +613,10 @@ smt.solver () : () -> () {
 }
 ```
 
-Because `!smt.bv<8>` is an 8-bit bit-vector, `%sum` uses fixed-width
-bit-vector arithmetic, not infinite-precision integer arithmetic.
+An assignment such as `x = 255` makes `sum = 0`, so `changed`
+is true. To ask if adding one *always* changes this bit vector, assert
+`%same` instead. That version looks for an exception, just as in
+the bounds example.
 
 ### Array Query
 
@@ -664,38 +663,35 @@ smt.solver () : () -> () {
 The quantifier body binds `%i` as a symbolic integer. The body must yield one
 boolean value.
 
-## Mental Model
+## What did the proof leave out?
 
-Most MLIR dialects model computations a compiler will eventually execute.
+A correct solver can answer the wrong question. Before relying on
+the result, compare the model with the program.
 
-The `smt` dialect models a question.
+- **Representation.** Mathematical integers never wrap. In unsigned
+  eight-bit arithmetic, `255 + 1` is zero. A proof that an increment
+  always increases the value needs a no-wrap precondition or a
+  finite-width model. Signed and unsigned comparisons also disagree
+  about whether the bit pattern `0xff` is less than zero.
+- **Reachability.** Ask for a satisfying assignment of the assumptions
+  and path condition *without* the violation. If that is already
+  unsatisfiable, the proof might only say that your model never
+  reaches the load. Check whether that matches the program.
+- **Identity.** The argument used the same length at both tests.
+  If another operation can resize a container in between, two reads
+  of “the length” need not denote the same value. Reusing one symbol
+  can accidentally assert the fact you needed to prove.
+- **Scope.** The query says nothing about whether storage is still
+  alive, whether the index refers to the right dimension, or whether
+  computing a byte offset overflows. A valid index is one condition
+  for a valid memory access, not the entire proof.
 
-When you write:
+For a second experiment, remove the positive-length assertion in
+the original query. The empty case `n = i = 0` becomes another
+witness. The corrected strict guard still rules out a bad access.
+This tells you which assumption was incidental to this proof.
 
-```mlir
-%x = smt.declare_fun "x" : !smt.int
-%c = smt.int.constant 10
-%p = smt.int.cmp lt %x, %c
-smt.assert %p
-```
-
-you are not computing `%x < 10` for a runtime value of `%x`. You are building a
-logical formula that says:
-
-```text
-find an integer x such that x < 10
-```
-
-Then `smt.check` asks the solver whether such an assignment exists.
-
-Good beginner rule:
-
-```text
-Use smt when you need proof or satisfiability.
-Use arith/scf/memref when you need executable computation.
-```
-
-## Gotchas
+## Common mistakes
 
 - `smt.declare_fun` creates a fresh symbolic value every time. The name string
   is only a prefix for readability.
@@ -714,26 +710,26 @@ Use arith/scf/memref when you need executable computation.
 - Transform dialect SMT constraints are present as IR, but the current
   interpreter semantics are still a TODO.
 
-## Source Map
+## Source references
 
 Primary definitions:
 
-- `mlir/include/mlir/Dialect/SMT/IR/SMT.td`
-- `mlir/include/mlir/Dialect/SMT/IR/SMTDialect.td`
-- `mlir/include/mlir/Dialect/SMT/IR/SMTTypes.td`
-- `mlir/include/mlir/Dialect/SMT/IR/SMTAttributes.td`
-- `mlir/include/mlir/Dialect/SMT/IR/SMTOps.td`
-- `mlir/include/mlir/Dialect/SMT/IR/SMTIntOps.td`
-- `mlir/include/mlir/Dialect/SMT/IR/SMTBitVectorOps.td`
-- `mlir/include/mlir/Dialect/SMT/IR/SMTArrayOps.td`
-- `mlir/lib/Dialect/SMT/IR/`
-- `mlir/include/mlir/Dialect/Transform/SMTExtension/SMTExtensionOps.td`
-- `mlir/lib/Dialect/Transform/SMTExtension/`
-- `mlir/include/mlir/Target/SMTLIB/ExportSMTLIB.h`
-- `mlir/lib/Target/SMTLIB/ExportSMTLIB.cpp`
-- `mlir/test/Dialect/SMT/`
-- `mlir/test/Target/SMTLIB/`
-- `mlir/test/Target/ExportSMTLIB/`
+- [`mlir/include/mlir/Dialect/SMT/IR/SMT.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SMT/IR/SMT.td)
+- [`mlir/include/mlir/Dialect/SMT/IR/SMTDialect.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SMT/IR/SMTDialect.td)
+- [`mlir/include/mlir/Dialect/SMT/IR/SMTTypes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SMT/IR/SMTTypes.td)
+- [`mlir/include/mlir/Dialect/SMT/IR/SMTAttributes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SMT/IR/SMTAttributes.td)
+- [`mlir/include/mlir/Dialect/SMT/IR/SMTOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SMT/IR/SMTOps.td)
+- [`mlir/include/mlir/Dialect/SMT/IR/SMTIntOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SMT/IR/SMTIntOps.td)
+- [`mlir/include/mlir/Dialect/SMT/IR/SMTBitVectorOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SMT/IR/SMTBitVectorOps.td)
+- [`mlir/include/mlir/Dialect/SMT/IR/SMTArrayOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SMT/IR/SMTArrayOps.td)
+- [`mlir/lib/Dialect/SMT/IR/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/SMT/IR)
+- [`mlir/include/mlir/Dialect/Transform/SMTExtension/SMTExtensionOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Transform/SMTExtension/SMTExtensionOps.td)
+- [`mlir/lib/Dialect/Transform/SMTExtension/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Transform/SMTExtension)
+- [`mlir/include/mlir/Target/SMTLIB/ExportSMTLIB.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Target/SMTLIB/ExportSMTLIB.h)
+- [`mlir/lib/Target/SMTLIB/ExportSMTLIB.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/SMTLIB/ExportSMTLIB.cpp)
+- [`mlir/test/Dialect/SMT/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/SMT)
+- [`mlir/test/Target/SMTLIB/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Target/SMTLIB)
+- [`mlir/test/Target/ExportSMTLIB/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Target/ExportSMTLIB)
 
 All SMT dialect operations covered in this chapter:
 

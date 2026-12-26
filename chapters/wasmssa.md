@@ -1,80 +1,95 @@
 # `wasmssa` Dialect
 
-## Beginner Summary
+You have a WebAssembly binary, not the source that produced it.
+Somewhere in one function there is a subtraction. Which two
+instructions supply its operands? In the binary the answer depends
+on what was pushed onto the operand stack and in what order. A
+compiler analysis would prefer to follow two explicit edges from
+the subtraction to its inputs.
 
-The `wasmssa` dialect represents WebAssembly modules in SSA form.
+WasmSSA makes those edges visible. It keeps WebAssembly concepts
+such as locals, structured branches, imports and linear memory
+while representing instruction results with MLIR SSA values. This
+is an **import** path. It answers a different question from “how
+do I compile this tensor program for the web?”
 
-WebAssembly is normally a stack-machine format: instructions push and pop
-values on an implicit operand stack. The `wasmssa` dialect makes those values
-explicit as MLIR SSA values. That makes imported WebAssembly easier to inspect,
-verify, and transform inside MLIR.
+## Reconstruct one expression by hand
 
-Think of `wasmssa` as:
+Here is [margin.wat](../examples/margin.wat) in WebAssembly's text
+format. It doubles the difference between two counters. The order
+of subtraction matters, which makes this a better test of an
+importer than a sum.
 
-```text
-WebAssembly structure and instructions, but rewritten into explicit SSA values.
+```wat
+(module
+  (func (export "margin") (param i32 i32) (result i32)
+    local.get 0
+    local.get 1
+    i32.sub
+    i32.const 2
+    i32.mul))
 ```
 
-This dialect is useful when the input or target concept is WebAssembly itself,
-not when you are writing normal high-level tensor, loop, or GPU compiler IR.
+Call `margin(9, 4)`. Place the top of the stack on the **right**.
+An instruction pops what it needs and pushes what it produces.
 
-## Why This Dialect Exists
+| After | Operand stack | Explanation |
+|---|---|---|
+| Entry | `[]` | The two parameters occupy locals, not the operand stack |
+| `local.get 0` | `[9]` | Read the first parameter |
+| `local.get 1` | `[9, 4]` | Keep the earlier read underneath it |
+| `i32.sub` | `[5]` | The first value popped is the right operand |
+| `i32.const 2` | `[5, 2]` | Push a multiplier |
+| `i32.mul` | `[10]` | One result remains for the caller |
 
-Raw WebAssembly is compact and well specified, but its stack-machine execution
-model is awkward for many compiler analyses.
+Reading an empty stack at entry does not mean there are no
+arguments. Reading two locals does not modify them. A stack
+entry is a temporary value; a local is a slot the program can
+read and update. Keeping those apart explains the apparently
+unusual function signature you are about to see.
 
-The `wasmssa` dialect exists to:
+## Import a binary, not a text file
 
-- Represent WebAssembly functions, globals, memories, tables, imports, and
-  exports in MLIR.
-- Replace implicit stack operands with explicit SSA operands and results.
-- Model WebAssembly local variables as typed local references.
-- Model WebAssembly structured control flow with blocks, loops, labels, and
-  branch levels.
-- Preserve WebAssembly instruction-level meaning while giving MLIR passes a
-  structured IR to work with.
-- Serve as the output of the local WebAssembly importer,
-  `mlir-translate --import-wasm`.
+Use `wat2wasm` from WABT to assemble the text. In a build with
+the Wasm importer registered, ask the MLIR translator to read the
+result. The importer may also print remarks about module sections.
 
-The dialect is intentionally close to WebAssembly. Most operations map
-one-to-one to WebAssembly instructions, except that values are SSA values
-instead of stack entries.
-
-## When It Matters
-
-The `wasmssa` dialect matters when MLIR is consuming or analyzing WebAssembly.
-
-Typical local flow in this checkout:
-
-```text
-WebAssembly binary
-  -> mlir-translate --import-wasm
-  -> wasmssa module/function/global/memory/table operations
-  -> MLIR inspection, verification, and possible downstream analysis
+```bash
+wat2wasm examples/margin.wat -o margin.wasm
+mlir-translate --import-wasm margin.wasm -o margin.mlir
+mlir-opt margin.mlir
 ```
 
-This dialect is less like `linalg`, `tensor`, or `scf`, which are used to build
-portable compiler pipelines. It is closer to an imported target-level IR for
-WebAssembly.
+The imported function has this shape:
 
-## When To Use It
+```mlir
+module {
+  wasmssa.func exported @margin(%arg0: !wasmssa<local ref to i32>,
+                                 %arg1: !wasmssa<local ref to i32>) -> i32 {
+    %0 = wasmssa.local_get %arg0 : ref to i32
+    %1 = wasmssa.local_get %arg1 : ref to i32
+    %2 = wasmssa.sub %0 %1 : i32
+    %3 = wasmssa.const 2 : i32
+    %4 = wasmssa.mul %2 %3 : i32
+    wasmssa.return %4 : i32
+  }
+}
+```
 
-Use `wasmssa` when:
+The multiplication now *names* its source, `%2`. To learn where
+that value came from, follow its definition. No analysis has to
+replay the stack from the start of the function. The two parameters
+are references to locals. Two reads separated by a `local_set`
+can have different results even though they use the same reference.
+Reusing a prior read requires a reason to know there was no
+intervening update.
 
-- You are importing WebAssembly into MLIR.
-- You need to inspect WebAssembly instructions in MLIR form.
-- You want explicit SSA operands for WebAssembly arithmetic, local, global, and
-  control-flow operations.
-- You need to represent WebAssembly module concepts such as imports, globals,
-  memories, tables, and function references.
-- You are building analyses or transformations that operate directly on
-  WebAssembly semantics.
+Likewise, SSA does not make traps disappear. Replacing a division
+whose result is unused with nothing can remove a trap. An imported
+call may modify memory even when it returns a number. Consult the
+operation semantics before applying arithmetic simplifications.
 
-Do not use `wasmssa` as a general-purpose frontend dialect. If your source
-program is not WebAssembly, higher-level dialects are usually a better starting
-point.
-
-## Core Concepts
+## Core concepts
 
 ### WebAssembly Stack Values Become SSA Values
 
@@ -104,7 +119,7 @@ The dialect also defines supporting types:
 - `!wasmssa<limit[min:max]>` for memory and table limits.
 - `!wasmssa<tabletype REF LIMIT>` for tables.
 
-### Functions And Locals
+### Functions and Locals
 
 `wasmssa.func` represents a WebAssembly function.
 
@@ -119,7 +134,7 @@ references, such as:
 Local operations include `wasmssa.local`, `wasmssa.local_get`,
 `wasmssa.local_set`, and `wasmssa.local_tee`.
 
-### Imports, Globals, Memories, And Tables
+### Imports, Globals, Memories, and Tables
 
 The dialect models WebAssembly module-level objects:
 
@@ -149,7 +164,10 @@ uses interfaces to map those levels onto MLIR blocks and successors.
 
 ## Operations
 
-### Module, Function, Import, And Return Operations
+::: {.op-index dialect="wasmssa"}
+:::
+
+### Module, Function, Import, and Return Operations
 
 - `wasmssa.func` defines a WebAssembly function.
 - `wasmssa.import_func` imports a function from another WebAssembly module.
@@ -157,7 +175,7 @@ uses interfaces to map those levels onto MLIR blocks and successors.
 - `wasmssa.return` returns from a function or initializer region.
 - `wasmssa.const` creates a numeric constant.
 
-### Globals, Memories, Tables, And Locals
+### Globals, Memories, Tables, and Locals
 
 - `wasmssa.global` defines a WebAssembly global with an initializer region.
 - `wasmssa.import_global` imports a global.
@@ -248,31 +266,26 @@ Rounding and conversion:
 - `wasmssa.wrap`
 - `wasmssa.reinterpret`
 
-### Complete Generated Operation Inventory
+### Check conversions at the limits
 
-The generated operation list in this LLVM checkout is:
+A trapping conversion and a saturating conversion agree on
+`3.75`: both truncate toward zero to give 3. For `-5.0` converted
+to an unsigned 32-bit integer, `wasmssa.trunc_ui` traps while
+`wasmssa.trunc_sat_ui` gives 0. The corresponding signed
+saturating conversion is `wasmssa.trunc_sat_si`. Choosing one
+changes observable behavior, not just the generated instruction.
 
-`wasmssa.abs`, `wasmssa.add`, `wasmssa.and`, `wasmssa.block`, `wasmssa.block_return`
-`wasmssa.branch_if`, `wasmssa.call`, `wasmssa.ceil`, `wasmssa.clz`, `wasmssa.const`
-`wasmssa.convert_s`, `wasmssa.convert_u`, `wasmssa.copysign`, `wasmssa.ctz`, `wasmssa.demote`
-`wasmssa.div`, `wasmssa.div_si`, `wasmssa.div_ui`, `wasmssa.eq`, `wasmssa.eqz`, `wasmssa.extend`
-`wasmssa.extend_i32_s`, `wasmssa.extend_i32_u`, `wasmssa.floor`, `wasmssa.func`, `wasmssa.ge`
-`wasmssa.ge_si`, `wasmssa.ge_ui`, `wasmssa.global`, `wasmssa.global_get`, `wasmssa.gt`
-`wasmssa.gt_si`, `wasmssa.gt_ui`, `wasmssa.if`, `wasmssa.import_func`, `wasmssa.import_global`
-`wasmssa.import_mem`, `wasmssa.import_table`, `wasmssa.le`, `wasmssa.le_si`, `wasmssa.le_ui`
-`wasmssa.local`, `wasmssa.local_get`, `wasmssa.local_set`, `wasmssa.local_tee`, `wasmssa.loop`
-`wasmssa.lt`, `wasmssa.lt_si`, `wasmssa.lt_ui`, `wasmssa.max`, `wasmssa.memory`, `wasmssa.min`
-`wasmssa.mul`, `wasmssa.ne`, `wasmssa.nearest`, `wasmssa.neg`, `wasmssa.or`, `wasmssa.popcnt`
-`wasmssa.promote`, `wasmssa.reinterpret`, `wasmssa.rem_si`, `wasmssa.rem_ui`, `wasmssa.return`
-`wasmssa.rotl`, `wasmssa.rotr`, `wasmssa.shl`, `wasmssa.shr_s`, `wasmssa.shr_u`, `wasmssa.sqrt`
-`wasmssa.sub`, `wasmssa.table`, `wasmssa.trunc`, `wasmssa.trunc_si`, `wasmssa.trunc_ui`
-`wasmssa.wrap`, `wasmssa.xor`
+Two other operations are easy to confuse with control flow.
+`wasmssa.select` chooses between values already computed; it
+cannot guard a trapping producer. `wasmssa.global_set` updates
+a mutable global, so a later get may observe a new value even
+when a local SSA value of the same type has not changed.
 
 ## Transformations
 
-This LLVM checkout does not define WasmSSA-specific transform passes under
+This revision does not define WasmSSA-specific transform passes under
 `mlir/include/mlir/Dialect/WasmSSA/Transforms`, and it does not register a
-standard `convert-*-wasmssa` pass in `mlir/include/mlir/Conversion/Passes.td`.
+standard `convert-*-wasmssa` pass in [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td).
 
 The transformations that matter most for this dialect are structural:
 
@@ -287,23 +300,23 @@ The transformations that matter most for this dialect are structural:
 For this reason, a beginner should think of WasmSSA less as an optimization
 dialect and more as an import/inspection dialect for WebAssembly semantics.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 The main path into this dialect is:
 
 - `mlir-translate --import-wasm`: translates a WebAssembly binary into MLIR
   using the `wasmssa` dialect.
 
-The corresponding source code is in `mlir/lib/Target/Wasm/TranslateFromWasm.cpp`
+The corresponding source code is in [`mlir/lib/Target/Wasm/TranslateFromWasm.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/Wasm/TranslateFromWasm.cpp)
 and the registration name is defined in
-`mlir/lib/Target/Wasm/TranslateRegistration.cpp`.
+[`mlir/lib/Target/Wasm/TranslateRegistration.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/Wasm/TranslateRegistration.cpp).
 
 There is no general WasmSSA exporter or `convert-wasmssa-to-*` pass visible in
-this checkout's standard pass registry. If a project wants to lower WasmSSA to
+this revision's standard pass registry. If a project wants to lower WasmSSA to
 another dialect or emit WebAssembly from another dialect, that would require an
 additional conversion pipeline beyond the dialect definitions shown here.
 
-Typical local flow:
+The direction of this pipeline matters:
 
 ```text
 wasm binary
@@ -312,12 +325,12 @@ wasm binary
   -> analysis or custom transformations
 ```
 
-The implication is that WasmSSA is a faithful representation layer for imported
-WebAssembly, not a general target-independent lowering layer.
+Look at the importer tests for supported instructions and features before
+assuming that an arbitrary WebAssembly application will import.
 
-## Example IR
+## More examples
 
-### Function And Arithmetic
+### Function and Arithmetic
 
 ```mlir
 module {
@@ -349,11 +362,11 @@ module {
 Locals are represented by `!wasmssa<local ref to T>` values. `local_set`
 updates the local, and `local_get` reads it.
 
-### Imports, Memory, Table, And Global
+### Imports, Memory, Table, and Global
 
 ```mlir
 module {
-  wasmssa.import_func "print" from "env" as @print {sym_visibility = "nested", type = (i32) -> ()}
+  wasmssa.import_func "print" from "env" as @print : (i32) -> () {sym_visibility = "nested"}
   wasmssa.import_global "seed" from "env" as @seed : i32
   wasmssa.memory exported @mem !wasmssa<limit[1:10]>
   wasmssa.table @tab !wasmssa<tabletype !wasmssa.funcref [1:]>
@@ -407,24 +420,34 @@ module {
 A `wasmssa.loop` creates a WebAssembly nesting level. Branching operations use
 nesting levels to decide which label they target.
 
-## Mental Model
+## Test the stack order independently
 
-The `wasmssa` dialect means:
+Run the original binary with Node.js:
 
-```text
-This is WebAssembly, but the operand stack has been made explicit as SSA values.
+```bash
+node -e "WebAssembly.instantiate(require('fs').readFileSync('margin.wasm')).then(({instance}) => console.log(instance.exports.margin(9, 4)))"
 ```
 
-When reading WasmSSA, ask:
+The answer is 10. Swap the **two reads** in the WAT file, assemble
+and import again. The arithmetic instructions are unchanged, but
+the first read now comes from the second local. Node will report
+-10 for the same call. Calling with equal arguments would have
+hidden this error.
 
-- Which WebAssembly module-level object is being represented?
-- Which values came from locals, globals, constants, calls, or arithmetic?
-- Which operations correspond directly to WebAssembly instructions?
-- Which block, loop, or if operation defines the branch nesting level?
-- Is this IR meant for import/analysis, or is there a custom downstream
-  conversion pipeline?
+This checks our interpretation of the original binary and gives
+an expected answer for a future lowering. Node hasn't executed
+`margin.mlir`. In this revision `--import-wasm` is not paired with
+a general inverse exporter. A test that stops at successful import
+also doesn't establish that a later rewrite respects WebAssembly's
+control flow, traps or memory semantics.
 
-## Gotchas
+For the next step inspect `wasmssa.if` below. Each arm can leave a
+value on its conceptual stack. The import represents their join
+with a successor block argument. Compare that to [SCF](scf.md),
+where an `scf.if` can itself produce an SSA result, and
+[CF](cf.md), where branches explicitly pass values to blocks.
+
+## Common mistakes
 
 - WasmSSA is close to WebAssembly semantics. It is not a high-level portable
   optimization dialect.
@@ -434,25 +457,23 @@ When reading WasmSSA, ask:
 - Control flow uses WebAssembly nesting levels. This differs from ordinary MLIR
   branch labels.
 - `wasmssa.branch_if` tests whether an `i32` condition is nonzero.
-- The local checkout exposes an importer, `mlir-translate --import-wasm`, but no
+- This revision exposes an importer, `mlir-translate --import-wasm`, but no
   standard WasmSSA-to-LLVM, WasmSSA-to-CF, or WasmSSA exporter pass in the
   pass registry.
 
-## Source Map
+## Source references
 
-Primary source files in the LLVM tree:
-
-- `mlir/include/mlir/Dialect/WasmSSA/IR/WasmSSABase.td`
-- `mlir/include/mlir/Dialect/WasmSSA/IR/WasmSSAOps.td`
-- `mlir/include/mlir/Dialect/WasmSSA/IR/WasmSSATypes.td`
-- `mlir/include/mlir/Dialect/WasmSSA/IR/WasmSSAInterfaces.td`
-- `mlir/lib/Dialect/WasmSSA/IR/`
-- `mlir/include/mlir/Target/Wasm/WasmImporter.h`
-- `mlir/lib/Target/Wasm/TranslateFromWasm.cpp`
-- `mlir/lib/Target/Wasm/TranslateRegistration.cpp`
+- [`mlir/include/mlir/Dialect/WasmSSA/IR/WasmSSABase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/WasmSSA/IR/WasmSSABase.td)
+- [`mlir/include/mlir/Dialect/WasmSSA/IR/WasmSSAOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/WasmSSA/IR/WasmSSAOps.td)
+- [`mlir/include/mlir/Dialect/WasmSSA/IR/WasmSSATypes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/WasmSSA/IR/WasmSSATypes.td)
+- [`mlir/include/mlir/Dialect/WasmSSA/IR/WasmSSAInterfaces.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/WasmSSA/IR/WasmSSAInterfaces.td)
+- [`mlir/lib/Dialect/WasmSSA/IR/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/WasmSSA/IR)
+- [`mlir/include/mlir/Target/Wasm/WasmImporter.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Target/Wasm/WasmImporter.h)
+- [`mlir/lib/Target/Wasm/TranslateFromWasm.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/Wasm/TranslateFromWasm.cpp)
+- [`mlir/lib/Target/Wasm/TranslateRegistration.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/Wasm/TranslateRegistration.cpp)
 
 Useful tests:
 
-- `mlir/test/Dialect/WasmSSA/`
-- `mlir/test/Dialect/WasmSSA/custom_parser/`
-- `mlir/test/Target/Wasm/`
+- [`mlir/test/Dialect/WasmSSA/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/WasmSSA)
+- [`mlir/test/Dialect/WasmSSA/custom_parser/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/WasmSSA/custom_parser)
+- [`mlir/test/Target/Wasm/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Target/Wasm)

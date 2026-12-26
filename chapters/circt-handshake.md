@@ -1,26 +1,86 @@
 # CIRCT `handshake` Dialect
 
-The CIRCT `handshake` dialect is a dataflow hardware dialect. It models a program as a network of independent actors that communicate by passing tokens over FIFO-like channels. Instead of saying "execute this block, then this block" in a normal control-flow style, Handshake asks a hardware-oriented question: which operation can fire as soon as its inputs are ready, and where does the result token go next?
+In an ordinary SSA function, using `%a` twice is unremarkable. In a
+dataflow circuit, the two consumers may accept it on different clock
+edges. If one is blocked, how do you keep the other from accepting
+the same item twice? And how do you prevent the producer from replacing
+it with the next item too soon?
 
-For a beginner, the most useful mental model is a circuit of small boxes connected by valid-ready wires. Each box waits for the tokens it needs, performs its operation, and forwards new tokens. Some tokens carry data, such as an integer address or a loaded value. Other tokens are control-only values with MLIR `none` type. These control tokens do not carry payload data, but they are still important because they say "this event happened" or "this path is allowed to continue."
+The Handshake dialect makes communication part of the design. A token
+is one occurrence of a value on a channel. Two consecutive tokens can
+carry exactly the same bits and still represent different transactions.
+A transfer on a valid-ready interface occurs when the producer presents
+a valid item **and** the consumer is ready to accept it. A consumer
+that is not ready can slow upstream producers. This is backpressure.
 
-Handshake is important because it sits between ordinary compiler IR and hardware-oriented CIRCT IR. A compiler can lower structured `func`, `cf`, and memory code into `handshake`, transform the resulting dataflow graph, and then lower it to `hw`, `comb`, `seq`, and `esi`, or to the CIRCT `dc` dialect. That makes Handshake a teaching point for both MLIR lowering and hardware compilation.
+Use this model for a design whose progress depends on the arrival of
+data or the readiness of downstream blocks. Compare it with the explicit
+group schedule for the same function in [Calyx](circt-calyx.md).
 
-## Why This Dialect Exists
+## Where a second use becomes hardware
 
-Traditional compiler IR is usually control-flow centered. It has blocks, branches, dominance, and a program counter-like idea of execution. Hardware dataflow wants something different. It wants explicit communication, explicit synchronization, and a representation where independent pieces can proceed concurrently.
+Start from [mix.mlir](../examples/circt/mix.mlir). Compute
+`(a + b) XOR a` on eight bits. The input `a` travels down two paths,
+one through the adder and one directly to the XOR.
 
-The `handshake` dialect exists to make that structure visible. A `handshake.func` is not just a normal function with a different spelling. It has a graph region and extra verification rules. The most famous rule is that each SSA value must have a single use. If a value needs to feed two consumers, the IR should contain an explicit `handshake.fork` or `handshake.lazy_fork`. If a value is produced but intentionally ignored, the IR should contain a `handshake.sink`. This rule turns fanout and dead consumption into explicit hardware structure.
+```mlir
+func.func @mix(%a: i8, %b: i8) -> i8 {
+  %sum = arith.addi %a, %b : i8
+  %result = arith.xori %sum, %a : i8
+  return %result : i8
+}
+```
 
-That explicitness is why Handshake matters. In software IR, a multi-use SSA value is just a convenience. In hardware, broadcasting a value has real wires, buffering, and backpressure implications. Handshake makes those implications part of the IR.
+```bash
+circt-opt examples/circt/mix.mlir --lower-cf-to-handshake -o graph.mlir
+circt-opt graph.mlir --handshake-materialize-forks-sinks -o explicit.mlir
+circt-opt explicit.mlir --lower-handshake-to-hw -o channels.mlir
+```
 
-## When To Use It
+Look at the body of `handshake.func` in the first two files. Its custom
+printer can omit the `handshake.` prefix. In the second file, a fragment
+looks like this:
 
-Use Handshake when you are studying or building a lowering path from imperative or control-flow IR into hardware dataflow. It is especially relevant when the source has branches, joins, memory accesses, or pipeline-like behavior and the compiler needs to expose the token movement that will become hardware communication.
+```mlir
+%a = merge %arg0 : i8
+%copies:2 = fork [2] %a : i8
+%b = merge %arg1 : i8
+%control = merge %arg2 : none
+%sum = arith.addi %copies#1, %b : i8
+%mixed = arith.xori %sum, %copies#0 : i8
+return %mixed, %control : i8, none
+```
 
-You will usually not write large Handshake programs by hand. More often, you inspect it after `lower-cf-to-handshake`, debug it with graph printing or op counting, run cleanup passes, insert buffers, and then lower it further. Hand-written snippets are still useful for learning because the dialect has a small set of core dataflow ideas: fork, merge, mux, branch, join, buffer, memory, and function boundaries.
+`%copies:2` binds two results, not a two-element vector. One feeds
+the adder, one feeds the XOR. The separate `none` token carries no
+data bits but can still participate in control. In `channels.mlir`,
+look for a fork instance and `!esi.channel<i8, ValidReady>`. The
+control channel can have a zero-bit payload. Its handshake is still
+meaningful.
 
-Avoid treating Handshake as a general-purpose high-level programming dialect. It is already fairly close to hardware behavior. If you only want tensor algebra, affine loops, or source-like control flow, other MLIR dialects are easier places to start.
+Try lowering `graph.mlir` directly with `--lower-handshake-to-hw`.
+The conversion reports multiple uses of a merge result. This is a
+precondition on **that lowering**, not a claim that the intermediate
+graph can never be printed with implicit fanout. The materialization
+pass supplies the missing protocol structure.
+
+## What happens if one consumer stalls?
+
+Consider an eager fork with a pending input 5. Assume the adder has
+already received 3 on its other input. These are possible events, not
+a fixed cycle count imposed by the dialect:
+
+| Event | Adder path | Direct XOR path |
+|---|---|---|
+| Input 5 arrives | Accepts 5 and can compute 8 | Not yet ready |
+| A later opportunity | Must not receive a second copy of this 5 | Accepts its outstanding 5 |
+| Both operands reach XOR | Supplies 8 | Supplies 5, so result is 13 |
+
+The fork has to remember which output has already consumed its copy.
+It cannot retire the input while a copy is outstanding. A lazy fork
+instead waits for simultaneous acceptance. Requiring that agreement
+on a reconverging path can introduce a circular readiness dependency.
+Whether progress is possible depends on buffering and the actual graph.
 
 ## Core Model
 
@@ -34,11 +94,14 @@ Buffers are also part of the semantic story, not just an optimization detail. A 
 
 Memory is modeled as request and response ports. Loads and stores talk to `handshake.memory` or `handshake.extmemory` operations. This is different from a normal `memref.load` or `memref.store`: the address, data, and control dependencies are explicit tokens.
 
-## Operation Inventory
+## Operation reference
+
+::: {.op-index dialect="handshake"}
+:::
 
 | Operation | What It Means |
 | --- | --- |
-| `handshake.func` | Defines a handshaked function with a graph region. It is similar to `func.func`, but values must obey Handshake's single-use discipline and the body is a dominance-free dataflow graph. |
+| `handshake.func` | Defines a handshaked function with a graph region. Its body is a dominance-free dataflow graph. The form required by hardware lowering has one use per value. |
 | `handshake.return` | Terminates a `handshake.func`. It returns data results and includes the control-only exit of the function's token network. |
 | `handshake.instance` | Instantiates or calls another Handshake function. Different instances of the same function have distinct state. The last operand and last result are control tokens. |
 | `handshake.esi_instance` | Instantiates a Handshake circuit from outside a Handshake design using ESI channels, plus clock and reset. This is a boundary operation for integrating Handshake with ESI-based systems. |
@@ -63,7 +126,7 @@ Memory is modeled as request and response ports. Loads and stores talk to `hands
 | `handshake.unpack` | Splits a tuple token into separate element tokens. Its outputs can move onward as successors become ready. |
 | `handshake.pack` | Builds a tuple token from separate inputs. Like a join, it waits until all tuple elements are ready. |
 
-## Transformations And Conversions
+## Transformations and conversions
 
 | Pass | Role |
 | --- | --- |
@@ -93,23 +156,31 @@ For hardware generation, `lower-handshake-to-hw` lowers to `hw`, `esi`, `comb`, 
 
 For dataflow-channel experimentation, `lower-handshake-to-dc` sends the design into CIRCT `dc`. This can be useful when you want to study dataflow communication separately from immediate RTL emission.
 
-## How To Read Handshake IR
+## Add capacity deliberately
 
-Start with the function boundary. A `handshake.func` tells you the data inputs, data outputs, and often the control entry or exit structure. Then find the token sources. A `handshake.source` or incoming control argument often starts the network.
+```bash
+circt-opt explicit.mlir \
+  --handshake-insert-buffers='strategy=all buffer-size=2'
+```
 
-Next, trace branch and merge pairs. A conditional path usually has `handshake.cond_br` for token routing, `handshake.control_merge` to remember which predecessor arrived, and `handshake.mux` to pick the matching data value. That trio is the Handshake version of an if-then-else value.
+For this experiment the pass inserts two-slot sequential buffers,
+including on the branches of the fork. Find the two uses of its
+results again. Both now enter buffers before their arithmetic consumers.
+Buffering can allow an upstream producer to hand off an item before
+the final consumer accepts it, at a cost in state and possibly latency.
+Adding buffers everywhere is a diagnostic experiment, not a throughput
+guarantee. A cyclic graph may also require a specific initial token.
 
-Then look for fanout. If one result feeds many conceptual users, `handshake.fork` or `handshake.lazy_fork` explains how the token is duplicated. The choice matters: eager forks let each output proceed independently, while lazy forks wait for all consumers.
+When testing the circuit, record **accepted transactions**, not every
+cycle in which valid is high. Send `(5, 3)` twice and then `(2, 1)`.
+The expected result sequence is `13, 13, 1`. Stall the output during
+the first result. Counting each displayed 13 as a transfer can hide
+both duplication and loss; advance the scoreboard only on acceptance.
 
-For memory, read the `handshake.load`, `handshake.store`, and `handshake.memory` or `handshake.extmemory` together. The load and store operations describe request tokens. The memory operation ties those request ports to one memory resource and emits response tokens.
+## Sources and tests
 
-Finally, inspect buffers. A `handshake.buffer` is a hint that timing, backpressure, or cycles matter. It may be inserted by a pass rather than written by the original lowering, but it changes the structure that later hardware sees.
-
-## What It Implies
-
-Handshake makes concurrency visible. If two operations do not depend on each other by tokens, they may proceed independently. That is powerful, but it means the IR reader must think in terms of availability and backpressure rather than a single instruction order.
-
-Handshake also makes hardware costs visible earlier than many source-like dialects. A fork implies fanout. A buffer implies storage. A merge implies arbitration. A mux implies selection logic. A memory operation implies ports and ordering constraints. Beginners should practice translating each operation into "what hardware communication does this require?"
-
-The dialect is also a reminder that MLIR dialects are not only about syntax. A dialect can encode a specific execution model. Here, the execution model is token-based dataflow with valid-ready communication. The operations are the vocabulary, but the important lesson is the discipline they enforce: explicit synchronization, explicit fanout, explicit memory requests, and explicit lowering boundaries.
-
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/Handshake/Handshake.td)
+- [Explicit forks and sinks](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Handshake/materialize.mlir)
+- [Fork implementation in hardware](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/HandshakeToHW/test_fork.mlir)
+- [Buffer placement strategies](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Handshake/insert-buffer-all.mlir)
+- [Why cyclic graphs need separate treatment](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Handshake/insert-buffer-cycles.mlir)

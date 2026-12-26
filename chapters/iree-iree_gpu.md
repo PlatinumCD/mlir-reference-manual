@@ -1,85 +1,132 @@
 # IREE `iree_gpu` Dialect
 
-The `iree_gpu` dialect is part of IREE's compiler code generation layer. It is
-not a general-purpose GPU programming dialect like MLIR's upstream `gpu`
-dialect. Instead, it is a compact set of helper operations and attributes that
-let IREE represent GPU-specific codegen facts while it is still transforming
-tensors, vectors, tiled operations, and structured parallel loops.
+If a workgroup contains 64 threads and the output has 12,288
+elements, how many workgroups do you need? Dividing by 64 only
+works if each thread produces exactly one output. The compiler
+might give a thread four outputs, ask several threads to
+cooperate on one value, or do both at different stages.
 
-For a beginner, the most useful way to understand this dialect is to think of it
-as a bridge. Earlier compiler stages describe computation in higher-level
-dialects such as `linalg`, `tensor`, `scf`, `vector`, and IREE's own codegen
-dialect. Later compiler stages need target-specific GPU code for backends such
-as SPIR-V or LLVM-based GPU pipelines. The `iree_gpu` dialect sits in the
-middle. It records synchronization, subgroup behavior, DMA-style movement, and
-GPU memory-resource information in a form that is still flexible enough for
-IREE's lowering pipeline to rewrite.
+IREE's `iree_gpu` dialect records how the compiler intends to
+share work between GPU workers. It also represents intermediate
+steps such as synchronizing values, exchanging data within a
+subgroup and organizing cooperative transfers. Read it before
+the target-specific [NVVM](nvvm.md) or [ROCDL](rocdl.md)
+instructions obscure those choices.
 
-## Why This Dialect Exists
+## Threads are not tiles
 
-GPU lowering has several concepts that are awkward to express with only generic
-tensor or loop IR. Threads may cooperate on a shared tile. A value may need to
-cross a synchronization point without implying that data was copied. A subgroup
-scan may need to preserve its combining region until a target-specific lowering
-is chosen. A memory access may need to be recognized as a coalesced gather or an
-asynchronous DMA movement before it becomes low-level buffer code.
+Use [product.mlir](../examples/ecosystem/product.mlir)
+from [Codegen](iree-iree_codegen.md). A compiler with the CUDA
+target can select a configuration without a physical GPU:
 
-The `iree_gpu` dialect gives IREE places to put those ideas.
+```bash
+iree-compile examples/ecosystem/product.mlir \
+  --iree-hal-target-backends=cuda --iree-cuda-target=sm_80 \
+  --compile-to=executable-configurations -o cuda.mlir
+```
 
-This matters because lowering too early can erase information that later
-optimizations need. For example, lowering a producer-consumer tensor pattern
-directly to allocations, reads, writes, and barriers can make it harder to
-reason about where synchronization belongs. Keeping a structured operation such
-as `iree_gpu.barrier_region` allows the compiler to preserve the dependency
-shape for a longer part of the pipeline.
+Here is how to read one observed choice from the 3.16.0rc20261225 compiler.
+These numbers illustrate that choice; they are not defaults for
+all CUDA devices.
 
-The dialect is also deliberately target-independent at the operation level. Some
-operations are motivated by hardware behavior, and some have lowering paths that
-are only profitable or legal on certain GPU targets, but the dialect itself is
-used before the final choice of SPIR-V, LLVM, ROCDL, or other backend-specific
-IR.
+- `workgroup_size = [8,8,1]` describes the launch shape.
+  Its product is 64 threads. `subgroup_size = 32` gives two
+  subgroups per workgroup.
+- The root contraction's `workgroup` tile covers 8 rows and
+  32 columns. That is 256 **outputs**, or four per thread
+  on average. The `thread` tile starts with `[1,4]`.
+- The matrix is `128x96`, so covering it with those output
+  tiles needs 16 row tiles by 3 column tiles, or 48 tiles.
+  This arithmetic describes the output partition. Look at
+  the generated count region for the actual mapping to X,
+  Y and Z.
+- The reduction tile is 32 along the inner dimension of 64.
+  Each output still depends on all 64 products. Two chunks
+  of the reduction are not two independent output tiles.
 
-## When It Is Important
+Compare the [ROCm choice](iree-rocm.md) for this same source.
+The destination shape doesn't change when the compiler changes
+the worker geometry.
 
-You usually see `iree_gpu` when reading IREE compiler IR rather than when writing
-frontend MLIR by hand. It becomes important in GPU codegen passes that:
+## Check the product on a GPU
 
-- distribute tiled work to GPU lanes or subgroups,
-- preserve synchronization around tensor or vector values,
-- model subgroup-level collectives,
-- prepare coalesced memory movement,
-- bridge from `scf.forall` GPU mappings into IREE's parallel-control-flow model,
-- lower GPU codegen helper operations after bufferization.
+Configuration tells you how work is divided. It cannot tell you
+whether the last column tile was actually written. To test that,
+drop the early stop at `executable-configurations` and compare
+the **whole** result with an independent product. This optional
+step needs NumPy, an IREE runtime built with CUDA support, and a
+compatible device and driver. Check for a CUDA device with
+`iree-run-module --list_devices` first.
 
-Use this dialect mentally as a sign that the compiler is past the purely
-algorithmic part of lowering and is now making GPU execution structure explicit.
-It is still not the final machine-level representation. It is a staging dialect
-for IREE's GPU lowering pipeline.
+```bash
+scratch=$(mktemp -d)
+script="$PWD/examples/ecosystem/matrix-inputs.py"
+(cd "$scratch" && python3 "$script")
+iree-compile examples/ecosystem/product.mlir \
+  --iree-hal-target-backends=cuda --iree-cuda-target=sm_80 \
+  -o "$scratch/product.vmfb"
+iree-run-module --module="$scratch/product.vmfb" --device=cuda \
+  --function=product --input=@"$scratch/a.npy" --input=@"$scratch/b.npy" \
+  --expected_output=@"$scratch/answer.npy"
+```
 
-## Core Ideas
+The [input script](../examples/ecosystem/matrix-inputs.py)
+uses small integers and computes the answer with integer arithmetic
+before converting the arrays to `f32`. Each term has magnitude at
+most `3 * 5 = 15`. Even summing 64 terms cannot exceed 960 in
+magnitude, so these integers and partial sums are exactly
+representable in `f32`. This keeps rounding from obscuring an
+indexing error. It does not test general floating-point accuracy.
 
-The first core idea is value-semantics synchronization. MLIR tensor and vector
-values are SSA values, not mutable memory locations. A synchronization point in
-this world should not automatically mean "copy this data" or "write this memory
-now." Operations such as `iree_gpu.value_barrier` and
-`iree_gpu.barrier_region` represent ordering among workers while preserving
-value semantics.
+Look for a report that all outputs matched. The
+[CPU exercise](iree-iree_cpu.md#test-the-output-and-inspect-the-instructions)
+uses the same inputs and reference. Both targets must produce the
+same 128 by 96 matrix even though they divide the job differently.
 
-The second core idea is subgroup and lane structure. GPUs execute work in groups
-of lanes, and many efficient operations are expressed at subgroup granularity.
-The dialect represents subgroup scans directly with
-`iree_gpu.subgroup_scan`, and its passes can convert GPU-thread-mapped
-`scf.forall` operations into nested `pcf.generic` operations with subgroup and
-lane scopes.
+## What can the compiler synchronize together?
 
-The third core idea is late memory movement. Operations such as
-`iree_gpu.async_dma` and `iree_gpu.coalesced_gather_dma` let the compiler keep a
-high-level representation of cooperative data movement while it still decides
-which target-specific instruction sequence or fallback lowering should be used.
+[barriers.mlir](../examples/ecosystem/barriers.mlir) isolates
+the value-level part of the question. It needs only `iree-opt`:
 
-## Operation Inventory
+```mlir
+func.func @together(%a: vector<4xf32>, %b: vector<4xf32>) -> vector<4xf32> {
+  %x = iree_gpu.value_barrier %a : vector<4xf32>
+  %y = iree_gpu.value_barrier %b : vector<4xf32>
+  %s = arith.addf %x, %y : vector<4xf32>
+  return %s : vector<4xf32>
+}
+```
 
-The current `iree_gpu` dialect defines eight operations.
+```bash
+iree-opt examples/ecosystem/barriers.mlir \
+  --iree-codegen-gpu-combine-value-semantic-barriers
+```
+
+The pass produces one `iree_gpu.value_barrier` with two inputs
+and two results. Both inputs are already available. There is
+no computation that has to occur between the two synchronization
+points. The transformation hasn't added the vectors together
+early or made a copy of either vector.
+
+Now change the definition of `%y` to the following two lines:
+
+```text
+%p = arith.mulf %x, %b : vector<4xf32>
+%y = iree_gpu.value_barrier %p : vector<4xf32>
+```
+
+Both barriers now survive. To synchronize `%p` at the first
+barrier, it would have to be available before the multiply
+that produces it. That multiply itself needs the result of the
+first barrier. Tracing three SSA edges gives a much better
+answer than a rule like “barriers close together are redundant.”
+This is a compiler transformation test, not a timing test or
+a claim that two hardware instructions must survive.
+
+## Operation reference
+
+::: {.op-index dialect="iree_gpu"}
+:::
 
 | Operation | Role |
 | --- | --- |
@@ -165,7 +212,7 @@ the cast information applies. If not, the operation is dropped without changing
 program meaning. That makes it a hint for a particular lowering path, not a
 frontend-level semantic conversion.
 
-## Transformations And Conversions
+## Transformations and conversions
 
 The dialect's pass file defines five passes.
 
@@ -195,61 +242,59 @@ IR.
 `iree-gpu-convert-forall-to-generic-nest` is a conversion pass. It looks for
 `scf.forall` operations whose mapping attributes are GPU thread mappings. It
 then converts them into nested `pcf.generic` operations. The outer scope is a
-subgroup scope and the inner scope is a lane scope. This is a good example of
-IREE using a custom dialect to encode parallel control flow more explicitly than
-plain `scf.forall` can.
+subgroup scope and the inner scope is a lane scope. See [PCF](iree-pcf.md) for how the two levels of parallelism are represented.
 
-## How To Read This Dialect In IR
+## Offsets inside a subgroup
 
-When you see `iree_gpu` IR, first ask what execution concept is being preserved.
-If the operation is `iree_gpu.barrier_region` or `iree_gpu.value_barrier`, the
-compiler is preserving synchronization while still using tensor or vector SSA
-values. If the operation is `iree_gpu.subgroup_scan`, the compiler is preserving
-a subgroup collective with an explicit combiner. If the operation is
-`iree_gpu.async_dma` or `iree_gpu.coalesced_gather_dma`, the compiler is keeping
-memory movement visible enough to choose a better target lowering later.
+Suppose four lanes have produced records of lengths `[3,1,4,2]`.
+Before writing into a common array each lane needs its starting
+position, and the group needs the total space to reserve.
+An exclusive scan gives both in
+[lane-prefix.mlir](../examples/ecosystem/lane-prefix.mlir):
 
-Then look at the surrounding dialects. `scf.forall` often tells you that the
-compiler is still representing parallel work structurally. `pcf.generic` means
-IREE has moved toward its own parallel-control-flow representation. `vector`,
-`memref`, and `bufferization` operations show how close the code is to
-target-level lowering. The same `iree_gpu` operation can be easier or harder to
-understand depending on which of those neighbors are present.
+```mlir
+func.func @prefix(%x: i32) -> (i32, i32) {
+  %zero = arith.constant 0 : i32
+  %offset, %total = iree_gpu.subgroup_scan(%x, identity = %zero : i32)
+      cluster(size = 4) {
+    ^bb0(%a: i32, %b: i32):
+      %r = arith.addi %a, %b : i32
+      iree_gpu.yield %r : i32
+  } : i32
+  return %offset, %total : i32, i32
+}
+```
 
-Finally, avoid reading every operation as a runtime API call. These operations
-are compiler IR. Some lower to real hardware instructions or barriers. Some
-lower to combinations of other operations. Some disappear after they have guided
-the compiler. Their meaning is in the lowering pipeline, not in a stable source
-programming interface.
+Read `%x` as one scalar **per lane**. The four lanes in this
+cluster receive the following pairs:
 
-## What It Implies
+| Lane | `%x` | `%offset` | `%total` |
+|---:|---:|---:|---:|
+| 0 | 3 | 0 | 10 |
+| 1 | 1 | 3 | 10 |
+| 2 | 4 | 4 | 10 |
+| 3 | 2 | 8 | 10 |
 
-The presence of `iree_gpu` implies that IREE has committed to a GPU-oriented
-codegen path, but it has not necessarily committed to the final backend
-instruction sequence. It also implies that the compiler is carrying information
-that generic MLIR dialects either cannot express directly or would express too
-early in a less optimizable form.
+Lane 3 starts at 8 and writes positions 8 and 9. Using its
+prefix as the total would leave it no space. If a header
+occupies the first 10 positions, add 10 to each offset **after**
+the scan. This differs from the seeded [TMTensor
+scan](torch-mlir-tm_tensor.md): the exclusive lane operation
+requires a combining **identity**, here zero, and exposes a
+separate cluster total.
 
-For optimization, this is useful because the compiler can delay decisions about
-barriers, subgroup execution, lane distribution, and memory movement. For
-debugging, it means that `iree_gpu` IR is a middle-stage artifact. If a value
-barrier, DMA operation, or subgroup scan remains too late, the issue is probably
-in the GPU lowering pipeline. If it appears early, it is usually because an IREE
-codegen pass has already recognized a GPU-specific execution pattern.
+Run `iree-opt examples/ecosystem/lane-prefix.mlir`, then remove
+`, identity = %zero : i32`. The verifier rejects an exclusive
+scan without an identity. It can check that an argument was
+supplied. You still have to choose an identity appropriate to
+the combiner, such as one for multiplication. The table follows
+from the operation semantics; the standalone function doesn't
+launch a GPU.
 
-The main pitfall is overinterpreting the dialect. `iree_gpu.value_barrier` does
-not copy data. `iree_gpu.global_subgroup_barrier` is not a memory fence.
-`iree_gpu.buffer_resource_cast` is a lowering hint that may be dropped. The
-passes named under the GPU dialect package may transform nearby IREE codegen IR
-without adding new `iree_gpu` operations. Understanding those distinctions makes
-the dialect much easier to read.
+## Sources and tests
 
-## Summary
-
-The `iree_gpu` dialect is a focused IREE codegen dialect for GPU lowering. It
-models synchronization, subgroup scans, cooperative memory movement, and
-GPU-specific resource information while preserving enough structure for later
-optimization. It is important when reading IREE's GPU compiler pipeline because
-it marks the point where generic tensor, vector, and loop IR has started to gain
-explicit GPU execution meaning, but before that meaning has been fully lowered
-to backend-specific code.
+- [Dialect definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/GPU/IR/IREEGPUOps.td)
+- [Launch, subgroup and lowering configurations](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/GPU/IR/IREEGPUAttrs.td)
+- [Barrier combination and counterexamples](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Common/GPU/test/gpu_combine_value_semantic_barriers.mlir)
+- [Cluster membership and scan results](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/GPU/IR/IREEGPUOps.td#L193)
+- [Invalid GPU operations](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/GPU/IR/test/invalid.mlir)

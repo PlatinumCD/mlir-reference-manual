@@ -1,121 +1,115 @@
 # `func` Dialect
 
-## Beginner Summary
+A printer handles eight labels at a time. For 19 labels it needs two
+full batches and a final batch of three. A shared helper computes
+both numbers. One caller only cares how many places to fill on the
+last sheet. Can the compiler avoid computing the number of full
+batches?
 
-The `func` dialect provides ordinary function structure in MLIR.
+The answer depends on what the compiler knows about the boundary
+between these two functions. The `func` dialect describes that
+boundary with names, signatures, calls and returns. Keeping the
+boundary can save code space and preserve a public interface.
+Removing it can expose an unused calculation.
 
-It defines:
+## Read the contract at both ends
 
-- `func.func`: a named function or external declaration.
-- `func.call`: a direct call to a named function symbol.
-- `func.constant`: a function symbol as an SSA value.
-- `func.call_indirect`: an indirect call through a function-typed value.
-- `func.return`: a function return terminator.
+Open [batches.mlir](../examples/batches.mlir). The numbers represent
+nonnegative counts, and the batch width must be nonzero.
 
-For beginners, `func` is the dialect that makes MLIR modules look like
-programs with functions.
-
-Most dialects describe computation inside a function. The `func` dialect
-describes the function boundary: names, arguments, results, calls, returns,
-visibility, and attributes on function arguments/results.
-
-## Why This Dialect Exists
-
-MLIR is multi-level. Some IR is high-level tensor code. Some IR is low-level
-LLVM-like code. Many pipelines still need a common way to say:
-
-```text
-this is a callable function
-this function has these inputs and results
-this call invokes that symbol
-this return leaves the function
+```mlir
+module {
+  func.func private @split(%count: i32, %width: i32) -> (i32, i32) {
+    %full = arith.divui %count, %width : i32
+    %tail = arith.remui %count, %width : i32
+    return %full, %tail : i32, i32
+  }
+  func.func @last_batch(%count: i32) -> i32 {
+    %eight = arith.constant 8 : i32
+    %full, %tail = func.call @split(%count, %eight) : (i32, i32) -> (i32, i32)
+    return %tail : i32
+  }
+}
 ```
 
-The `func` dialect provides that common callable layer.
+Follow the call for `%count = 19`. The first argument becomes the
+helper's count, and the constant 8 becomes its width. Unsigned
+division gives 2 and the remainder gives 3. The two operands of the
+first return specify that order. The caller binds both results and
+returns the second. When the count is 16, the result is zero: no
+partial sheet is needed.
 
-It avoids committing too early to a target ABI. A `func.func` can hold tensor,
-memref, vector, index, dialect-specific, or target-independent types while the
-compiler is still transforming the program.
+There are two subtle contracts here. The type `(i32, i32) -> (i32,
+i32)` tells the verifier what crosses the boundary. It cannot tell
+the verifier that the width must be positive, or that the second
+result is the remainder. Swapping the results of the first return
+still type-checks. A test for 19 labels catches that error because
+the two answers differ.
 
-Later, the function boundary can be lowered to target-specific forms such as:
+## Compare two compilation choices
 
-- `llvm.func`
-- `emitc.func`
-- `spirv.func`
+Run these commands independently on the original file.
 
-This separation matters because function signatures are one of the hardest
-places in a compiler pipeline. The signature is where values cross from one
-callable body to another, where ABI choices appear, and where type conversion
-must update both definitions and call sites consistently.
-
-## When It Matters
-
-The `func` dialect matters in almost every MLIR pipeline.
-
-It appears when IR needs:
-
-- Named functions.
-- External function declarations.
-- Direct calls.
-- Indirect calls.
-- Function return values.
-- Symbol visibility.
-- Function attributes.
-- Argument and result attributes.
-- Inlining.
-- Function signature conversion.
-- Call graph updates.
-- Lowering to LLVM, SPIR-V, or EmitC.
-
-A typical flow looks like this:
-
-```text
-module
-  -> func.func definitions and declarations
-  -> dialect-specific operations inside function bodies
-  -> inlining, symbol cleanup, function-boundary transforms
-  -> convert-func-to-llvm / convert-func-to-emitc / convert-func-to-spirv
-  -> target-specific function representation
+```bash
+mlir-opt examples/batches.mlir --inline --canonicalize
+mlir-opt examples/batches.mlir --convert-to-llvm
 ```
 
-The `func` dialect is not about one particular computation domain. It is about
-program structure.
+With inlining, the private helper's only call disappears. Its returned
+values become ordinary values inside the caller. The quotient has no
+remaining use, and the divisor is the known nonzero constant 8.
+After simplification the result is:
 
-## When To Use It
+```mlir
+func.func @last_batch(%count: i32) -> i32 {
+  %eight = arith.constant 8 : i32
+  %tail = arith.remui %count, %eight : i32
+  return %tail : i32
+}
+```
 
-Use `func` when your IR needs normal callable functions.
+The second command preserves the call and changes the representation
+of the interface. Look for `!llvm.struct<(i32, i32)>`. The helper
+inserts the quotient into field 0 and the remainder into field 1.
+The caller extracts field 1 for its result. The two MLIR results
+have become fields of a single LLVM result. This is why a pass that
+changes a function signature must coordinate with its callers.
+Looking only at the return inside the definition misses half of
+the change.
 
-Use it for:
+## When should the boundary survive?
 
-- Top-level functions in a module.
-- Helper functions generated by lowering passes.
-- External declarations for runtime calls.
-- Direct calls by symbol.
-- Indirect calls through function values.
-- Function arguments and results before final ABI lowering.
-- Function-level attributes such as target metadata, no-inline markers, or
-  dialect-specific annotations.
+Suppose the printer vendor supplies `@split` in a library and your
+compiler can see only a declaration. It knows how to pass the
+arguments but cannot inspect the computation. It cannot simply delete
+the call because a result is unused. The implementation may also
+record statistics or access a device. Even if the body is visible,
+copying a large helper into many callers can increase code size.
 
-Do not use `func` when a more specific callable abstraction is required.
+To keep the boundary for this experiment, add `attributes {no_inline}`
+between the helper's result type and its opening brace. The first
+command now leaves the call in place. Do not confuse this with
+`private`. Visibility limits the scope of the name, while `no_inline`
+instructs the inliner. A private helper can be an excellent candidate
+for inlining precisely because the compiler can account for its uses.
 
-Examples:
+For an indirect call, the callable itself becomes an SSA value.
+[Symbol](terminology/symbol.md) walks through a runtime choice
+between two functions. When comparing backends, read the
+[function chapter](terminology/function.md) alongside the conversion
+reference below, especially if the interface contains memrefs or
+several results.
 
-- Use `gpu.func` for GPU kernel functions.
-- Use `llvm.func` after committing to LLVM-level ABI and LLVM dialect types.
-- Use `emitc.func` when lowering to C/C++ emission.
-- Use `spirv.func` when targeting SPIR-V function representation.
+## Core concepts
 
-The `func` dialect is the portable middle layer.
-
-## Core Concepts
-
-### Functions Are Symbols
+### Functions are Symbols
 
 A `func.func` is a symbol operation. It has a symbol name:
 
 ```mlir
 func.func @add(%lhs: f32, %rhs: f32) -> f32 {
-  ...
+  %sum = arith.addf %lhs, %rhs : f32
+  return %sum : f32
 }
 ```
 
@@ -128,13 +122,14 @@ A direct call refers to that symbol:
 This is different from an SSA value. The function definition is not passed
 directly as a block argument. Calls use symbol references.
 
-### Functions Are Isolated From Above
+### Functions are Isolated from Above
 
 `func.func` is `IsolatedFromAbove`.
 
 That means operations inside a function cannot implicitly capture SSA values
-defined outside the function. Values must enter through function arguments or
-through symbolic references such as attributes.
+defined outside the function. Pass external SSA data as arguments. A symbol reference can identify a
+global or a callable, but an operation must still materialize any runtime
+value that the body needs from it.
 
 This property is important for:
 
@@ -175,7 +170,7 @@ The operands of every `func.return` must match the function result types.
 The operands and result types of every `func.call` must match the callee's
 function type.
 
-### Direct Versus Indirect Calls
+### Direct versus Indirect Calls
 
 Direct call:
 
@@ -193,7 +188,7 @@ Indirect call:
 Use direct calls when the callee is statically known. Use indirect calls when
 the callee is represented as a value of function type.
 
-### Attributes On Functions, Arguments, And Results
+### Attributes on Functions, Arguments, and Results
 
 `func.func` can carry:
 
@@ -234,6 +229,9 @@ The Func inliner extension checks this marker. A call is not legal to inline
 when either the call operation or the callable function says no-inline.
 
 ## Operations
+
+::: {.op-index dialect="func"}
+:::
 
 ### `func.func`
 
@@ -329,10 +327,9 @@ return
 The generic `inline` pass can inline `func.call` operations when the Func
 inliner extension is registered.
 
-For Func:
+The inliner consults the participating dialects and a cost policy.
+A legal call is a candidate, not a guarantee of inlining.
 
-- Function bodies are legal to inline.
-- Operations inside function bodies are legal to inline.
 - `func.return` is rewritten into the appropriate branch or value replacement.
 - `no_inline` on the call or callee prevents inlining.
 
@@ -342,13 +339,7 @@ opportunities inside callers.
 
 ### Duplicate Function Elimination
 
-The Func dialect defines:
-
-```text
-duplicate-function-elimination
-```
-
-This pass deduplicates functions that are equivalent except for symbol name. It
+`duplicate-function-elimination` deduplicates functions that are equivalent except for symbol name. It
 keeps one representative, erases duplicate definitions, and updates call sites.
 
 Use it after transformations that generate many helper functions or specialize
@@ -376,8 +367,8 @@ Several broader MLIR passes work at function boundaries and commonly affect
 - Bufferization passes can convert tensor function boundaries to memref
   function boundaries.
 
-These transformations are not all owned by the Func dialect, but beginners
-will encounter them when function signatures change during lowering.
+When debugging a changed signature, inspect these passes before assuming
+that `convert-func-to-llvm` was responsible.
 
 ### Transform Dialect Controls
 
@@ -395,17 +386,11 @@ Use them when a transform script needs to collect Func-to-LLVM conversion
 patterns, replace value uses with a call, reorder function signatures, or
 deduplicate function arguments.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
-### Func To LLVM
+### Func to LLVM
 
-The main low-level conversion is:
-
-```text
-convert-func-to-llvm
-```
-
-It lowers:
+`convert-func-to-llvm` rewrites the calling interface:
 
 - `func.func` to `llvm.func`
 - `func.call` to `llvm.call`
@@ -425,21 +410,11 @@ Important behavior:
 - Explicit `llvm.*` attributes on `func.func` can lower to LLVM function
   properties.
 
-The related pass:
+`set-llvm-module-datalayout` attaches an LLVM data layout string to the module for use by LLVM conversion.
 
-```text
-set-llvm-module-datalayout
-```
+### Func to EmitC
 
-attaches an LLVM data layout string to the module for use by LLVM conversion.
-
-### Func To EmitC
-
-```text
-convert-func-to-emitc
-```
-
-lowers Func operations to EmitC operations:
+`convert-func-to-emitc` lowers Func operations to EmitC operations:
 
 - `func.func` to `emitc.func`
 - `func.call` to EmitC-compatible calls
@@ -448,13 +423,9 @@ lowers Func operations to EmitC operations:
 The pass has a `lower-to-cpp` option. Multi-result functions may be represented
 with generated EmitC struct-like classes.
 
-### Func To SPIR-V
+### Func to SPIR-V
 
-```text
-convert-func-to-spirv
-```
-
-lowers supported Func operations to SPIR-V:
+`convert-func-to-spirv` lowers supported Func operations to SPIR-V:
 
 - `func.func` to `spirv.func`
 - `func.call` to `spirv.FunctionCall`
@@ -477,7 +448,7 @@ pipelines:
 This means a pipeline may call a broad conversion pass and still pick up Func
 conversion patterns through the dialect interface.
 
-## Example IR
+## More examples
 
 ### Direct Function Call
 
@@ -527,7 +498,7 @@ func.func @indirect(%x: f32, %y: f32) -> f32 {
 `func.constant` materializes a function symbol as a value. `func.call_indirect`
 calls through that value.
 
-### Argument And Result Attributes
+### Argument and Result Attributes
 
 ```mlir
 func.func private @with_attrs(
@@ -540,42 +511,23 @@ func.func private @with_attrs(
 Function boundary attributes are important because later ABI lowering may need
 to preserve, translate, or reject them.
 
-## Mental Model
+## Test a change to the signature
 
-The `func` dialect is the program skeleton.
+Change only the second result of `@split` to `i64`. There are now
+at least two places to inspect: the value supplied by `func.return`
+and the result types recorded on `func.call`. If the caller still
+promises to return `i32`, it needs a policy as well. For this
+specific width of eight, the remainder is between zero and seven;
+narrowing it back to `i32` preserves the value. You would need a
+different proof if the batch width itself became an unrestricted
+64-bit argument.
 
-Other dialects usually fill in the body:
+A useful regression test checks the two unequal results, an exact
+multiple, and the smallest nonempty batch. Add a zero-count test
+before using the helper on an empty job. Keep the nonzero-width
+precondition separate from the zero-count case.
 
-```mlir
-func.func @kernel(%input: tensor<16xf32>) -> tensor<16xf32> {
-  %0 = linalg.generic ...
-  func.return %0 : tensor<16xf32>
-}
-```
-
-The `func` dialect says:
-
-```text
-what is callable
-what it is named
-what it takes
-what it returns
-who calls it
-how control exits it
-```
-
-It does not say much about the computation itself. That is the job of the
-dialects inside the body.
-
-Good beginner rule:
-
-```text
-Use func for function structure.
-Use other dialects for the work done inside the function.
-Lower func when the ABI target is known.
-```
-
-## Gotchas
+## Common mistakes
 
 - `func.func` is isolated from above. Body operations cannot implicitly capture
   outside SSA values.
@@ -595,25 +547,25 @@ Lower func when the ABI target is known.
   packs multiple results into a struct; EmitC may generate a struct-like
   return type; SPIR-V support is more restrictive.
 
-## Source Map
+## Source references
 
 Primary definitions:
 
-- `mlir/include/mlir/Dialect/Func/IR/FuncOps.td`
-- `mlir/include/mlir/Dialect/Func/IR/FuncOps.h`
-- `mlir/lib/Dialect/Func/IR/FuncOps.cpp`
-- `mlir/include/mlir/Dialect/Func/Transforms/Passes.td`
-- `mlir/lib/Dialect/Func/Transforms/`
-- `mlir/include/mlir/Dialect/Func/Extensions/InlinerExtension.h`
-- `mlir/lib/Dialect/Func/Extensions/InlinerExtension.cpp`
-- `mlir/include/mlir/Dialect/Func/TransformOps/FuncTransformOps.td`
-- `mlir/lib/Dialect/Func/TransformOps/FuncTransformOps.cpp`
-- `mlir/include/mlir/Conversion/FuncToLLVM/`
-- `mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp`
-- `mlir/include/mlir/Conversion/FuncToEmitC/`
-- `mlir/lib/Conversion/FuncToEmitC/`
-- `mlir/include/mlir/Conversion/FuncToSPIRV/`
-- `mlir/lib/Conversion/FuncToSPIRV/`
+- [`mlir/include/mlir/Dialect/Func/IR/FuncOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Func/IR/FuncOps.td)
+- [`mlir/include/mlir/Dialect/Func/IR/FuncOps.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Func/IR/FuncOps.h)
+- [`mlir/lib/Dialect/Func/IR/FuncOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Func/IR/FuncOps.cpp)
+- [`mlir/include/mlir/Dialect/Func/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Func/Transforms/Passes.td)
+- [`mlir/lib/Dialect/Func/Transforms/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Func/Transforms)
+- [`mlir/include/mlir/Dialect/Func/Extensions/InlinerExtension.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Func/Extensions/InlinerExtension.h)
+- [`mlir/lib/Dialect/Func/Extensions/InlinerExtension.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Func/Extensions/InlinerExtension.cpp)
+- [`mlir/include/mlir/Dialect/Func/TransformOps/FuncTransformOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Func/TransformOps/FuncTransformOps.td)
+- [`mlir/lib/Dialect/Func/TransformOps/FuncTransformOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Func/TransformOps/FuncTransformOps.cpp)
+- [`mlir/include/mlir/Conversion/FuncToLLVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/FuncToLLVM)
+- [`mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp)
+- [`mlir/include/mlir/Conversion/FuncToEmitC/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/FuncToEmitC)
+- [`mlir/lib/Conversion/FuncToEmitC/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/FuncToEmitC)
+- [`mlir/include/mlir/Conversion/FuncToSPIRV/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/FuncToSPIRV)
+- [`mlir/lib/Conversion/FuncToSPIRV/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/FuncToSPIRV)
 
 All Func dialect operations covered in this chapter:
 

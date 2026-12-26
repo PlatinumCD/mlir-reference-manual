@@ -1,109 +1,88 @@
 # CIRCT `pipeline` Dialect
 
-## Beginner Summary
+Consider the eight-bit expression `(a + b) XOR a` from
+[Calyx](circt-calyx.md) and [Handshake](circt-handshake.md).
+Suppose the adder followed by the XOR is too much logic for one
+clock period. Put a stage boundary after the addition. How many
+eight-bit values have to cross it?
 
-The CIRCT `pipeline` dialect represents hardware pipelines before they have
-been fully lowered to registers, wires, and modules.
+**Two.** The second stage needs the sum and the original value of `a`.
+If you register just the sum, the XOR can combine one transaction's
+sum with the next transaction's input. A constant-input test would
+probably pass. This is a timing bug with no type mismatch.
 
-A hardware pipeline splits work across stages. Each stage does some work in one
-cycle, then passes values to the next stage. In final RTL, those stage
-boundaries are registers. In compiler IR, however, it is useful to describe the
-pipeline at several levels: first as an unscheduled dataflow graph, then as
-operations assigned to stages, then as explicit stage registers, and finally as
-ordinary `hw`, `seq`, and `comb` operations.
+The `pipeline` dialect lets you describe stage placement and the
+values that cross stages before you create concrete registers and
+control logic. It describes a **hardware** pipeline, not the sequence
+of compiler passes that transforms it. Use it when you are changing
+the partition of work across clock boundaries.
 
-The `pipeline` dialect is CIRCT's abstraction for that middle space. It lets
-the compiler talk about pipeline stages directly, without immediately spelling
-out every register and control signal.
+## Make the missing register visible
 
-The main container operations are `pipeline.unscheduled` and
-`pipeline.scheduled`. An unscheduled pipeline is a graph of work that still
-needs to be assigned to stages. A scheduled pipeline has blocks that represent
-stages. Inside a scheduled pipeline, `pipeline.stage` connects one stage to the
-next, `pipeline.src` marks values that cross stage boundaries before registers
-are materialized, and `pipeline.return` produces the pipeline outputs.
+[mix-pipe.mlir](../examples/circt/mix-pipe.mlir) puts the adder in
+the first block and the XOR in the last. There is one intervening
+stage boundary. The design accepts new inputs on consecutive active
+cycles and has no stall input.
 
-## Why This Dialect Exists
-
-Pipelines are everywhere in hardware design. They are used to improve
-throughput by allowing multiple inputs to be processed at the same time, each in
-a different stage. Without a pipeline-specific IR, a compiler has two awkward
-choices:
-
-- represent the design as ordinary combinational logic and lose the stage
-  structure;
-- lower directly to registers and make later retiming or scheduling much
-  harder.
-
-The `pipeline` dialect exists to keep stage structure explicit while still
-allowing transformations to reshape it.
-
-The dialect separates three important ideas:
-
-- what computation belongs to the pipeline;
-- which stage each computation belongs to;
-- which cross-stage values become registers, pass-through values, or control
-  signals.
-
-This matters because scheduling and register materialization are different
-problems. A scheduler may decide that an add belongs in stage 1 and a multiply
-belongs in stage 3. A later pass then decides how values flow from stage to
-stage and where registers must be built.
-
-## When It Matters
-
-You will usually see `pipeline` in hardware generation and HLS-like flows, not
-in a software frontend.
-
-It matters when a compiler needs to:
-
-- turn a dataflow graph into a multi-stage hardware pipeline;
-- preserve pipeline stages while still optimizing the operations inside them;
-- delay explicit register construction until after scheduling decisions;
-- represent multi-cycle operations inside a pipeline;
-- model stallable and non-stallable stages;
-- lower a staged pipeline into HW, Seq, and Comb dialect IR.
-
-A typical flow looks like this:
-
-```text
-dataflow or hardware IR
-  -> pipeline.unscheduled
-  -> pipeline-schedule-linear
-  -> pipeline.scheduled with pipeline.stage and pipeline.src
-  -> pipeline-explicit-regs
-  -> pipeline.scheduled with explicit stage arguments and register lists
-  -> lower-pipeline-to-hw
-  -> hw + seq + comb
+```mlir
+hw.module @MixPipe(in %a: i8, in %b: i8, in %go: i1,
+                   in %clk: !seq.clock, in %rst: i1,
+                   out result: i8, out done: i1) {
+  %out, %valid = pipeline.scheduled(%x : i8 = %a, %y : i8 = %b)
+      clock(%clk) reset(%rst) go(%go) entryEn(%en0) -> (r: i8) {
+    %sum = comb.add %x, %y : i8
+    pipeline.stage ^finish
+  ^finish(%en1: i1):
+    %s = pipeline.src %sum : i8
+    %oldX = pipeline.src %x : i8
+    %v = comb.xor %s, %oldX : i8
+    pipeline.return %v : i8
+  }
+  hw.output %out, %valid : i8, i1
+}
 ```
 
-The dialect is especially useful when you want the compiler to reason about the
-pipeline as a pipeline, rather than as a pile of already-lowered registers.
+The two `pipeline.src` operations identify the earlier values needed
+by the second block. First ask for an explicit description of the
+boundary, then turn that boundary into hardware:
 
-## When To Use It
+```bash
+circt-opt examples/circt/mix-pipe.mlir --pipeline-explicit-regs -o staged.mlir
+circt-opt staged.mlir --lower-pipeline-to-hw -o mix-hw.mlir
+```
 
-Use `pipeline` when building or debugging CIRCT passes that create staged
-hardware.
+In `staged.mlir` the `pipeline.stage` terminator's `regs(...)` list
+carries the sum and `x`. The next block receives two `i8` arguments
+and an `i1` enable. The `pipeline.src` operations are gone. In
+`mix-hw.mlir` there are three `seq.compreg` operations:
 
-Use it for:
+| Register | What it samples | Why it crosses the boundary |
+|---|---|---|
+| Eight-bit sum | The first stage's addition | Supplies the left XOR operand |
+| Eight-bit input | `a` from that same transaction | Supplies the matching right operand |
+| One-bit enable | `go`, reset to false | Says whether this result belongs to a valid input |
 
-- compiler-generated pipelines;
-- HLS scheduling experiments;
-- explicitly staged datapaths;
-- checking how values move across stage boundaries;
-- modeling a pipeline before lowering it to RTL;
-- testing stall, reset, go, and done control behavior;
-- exploring retiming or register-materialization algorithms.
+The two data registers in this dump have **no reset value**. The
+valid register does. Do not write a test requiring the data bus to
+be zero while `done` is low. A zero-valued **valid** result and an
+invalid cycle carrying some arbitrary bits are different events.
 
-Do not use it as a general-purpose hardware module dialect. `hw`, `comb`,
-`seq`, `sv`, and related CIRCT dialects are the right layers for general
-structural hardware.
+## Diagnose a transaction mix-up
 
-Do not use it as the final representation that a Verilog backend should emit
-directly. The normal path is to lower `pipeline` to HW/Seq/Comb and then lower
-or export those dialects.
+Take consecutive inputs `(5, 3)` and `(2, 1)`. For the first, the
+sum is 8 and the expected result is `8 XOR 5 = 13`. For the second,
+the sum is 3 and the result is `3 XOR 2 = 1`. If the first result
+comes out as 10, compute `8 XOR 2`. That is the signature of using
+the next input instead of the stored operand. Trace the second
+eight-bit register before changing the adder.
 
-## Core Concepts
+Latency and throughput answer different questions here. There is
+one register boundary between the two computations. The circuit can
+still capture one new input pair at each active edge. Inserting a gap
+in `go` propagates a corresponding invalid result; it need not stop
+the data registers from changing.
+
+## Core concepts
 
 ### Pipeline Phases
 
@@ -115,8 +94,8 @@ each operation will run.
 
 In the scheduled phase, `pipeline.scheduled` contains multiple blocks. Each
 block is a pipeline stage. A `pipeline.stage` terminator says which block is
-next. A `pipeline.return` terminator ends the last stage and produces data
-outputs plus the pipeline `done` signal.
+next. A `pipeline.return` terminator supplies the final data outputs.
+The enclosing operation also exposes completion.
 
 In the register-materialized phase, the pipeline is still represented by
 `pipeline.scheduled`, but cross-stage values have been made explicit. Stage
@@ -142,7 +121,7 @@ designed for initiation interval 1. That means the intended steady-state model
 is that the pipeline can accept a new input every cycle. Pipelines with larger
 initiation intervals need extra user-managed readiness state.
 
-### Stages And SSA Values
+### Stages and SSA Values
 
 Before explicit registers are materialized, a value defined in an earlier stage
 may be referenced from a later stage through `pipeline.src`.
@@ -176,7 +155,7 @@ Non-stallable stages are useful for resources that cannot immediately stop once
 started. This has a real design implication: downstream logic must be able to
 absorb the values that continue to flow out after a stall is asserted.
 
-## Types And Attributes
+## Types and attributes
 
 The Pipeline dialect does not define a large custom type system. It reuses
 ordinary MLIR and CIRCT hardware types for data values. The clock operand uses
@@ -196,9 +175,12 @@ Important attributes include:
 | `operator_lib` | `pipeline.unscheduled` used by scheduling | Symbol reference to an SSP operator library used by `pipeline-schedule-linear`. |
 | `ssp.operator_type` | Operations inside an unscheduled pipeline | Operator type used by the linear scheduler to look up latency. |
 
-## Operation Inventory
+## Operation reference
 
-The Pipeline dialect currently defines 7 operations.
+::: {.op-index dialect="pipeline"}
+:::
+
+The seven operations divide into containers, stage connections and latency annotations.
 
 | Operation | Purpose |
 | --- | --- |
@@ -210,7 +192,7 @@ The Pipeline dialect currently defines 7 operations.
 | `pipeline.latency` | Region wrapper for multi-cycle work with a declared latency. |
 | `pipeline.latency.return` | Terminator for the body of `pipeline.latency`. |
 
-## Transformations And Conversions
+## Transformations and conversions
 
 Pipeline has two dialect-local transformation passes and one main conversion
 pass.
@@ -260,80 +242,34 @@ The pass has two important options:
 
 The conversion depends on the `hw`, `comb`, and `seq` dialects.
 
-## How To Read Pipeline IR
+## Simulate a gap and a reset
 
-A minimal scheduled pipeline has a container, an entry stage, and a return:
+Use the `mix-hw.mlir` from above and the
+[matching testbench](../examples/circt/mix-pipe-tb.sv):
 
-```mlir
-%out, %done = pipeline.scheduled(%a : i32 = %arg0)
-    clock(%clk) reset(%rst) go(%go) entryEn(%entry)
-    -> (out : i32) {
-  pipeline.return %a : i32
-}
+```bash
+firtool mix-hw.mlir --format=mlir --verilog --strip-debug-info \
+  --lowering-options=svVarDeclStyle=logic -o MixPipe.sv
+iverilog -g2012 -s tb -o mix-sim MixPipe.sv examples/circt/mix-pipe-tb.sv
+vvp mix-sim
 ```
 
-A multi-stage scheduled pipeline uses `pipeline.stage` to branch to the next
-stage. Before explicit registers are materialized, later stages use
-`pipeline.src` to refer to values from earlier stages:
+The bench applies reset with `go` high, sends the two consecutive
+transactions above, inserts an invalid cycle, then sends `(250, 10)`.
+It changes the inputs **after** capture and before comparing results
+to expose any accidental direct path from a new input. The printed
+results are 13, 1 and 254. The last addition wraps to 4 at eight
+bits; `4 XOR 250 = 254`.
 
-```mlir
-%out, %done = pipeline.scheduled(%a : i32 = %arg0, %b : i32 = %arg1)
-    clock(%clk) reset(%rst) go(%go) entryEn(%entry)
-    -> (out : i32) {
-^bb0(%a0 : i32, %b0 : i32, %entry0 : i1):
-  %sum = comb.add %a0, %b0 : i32
-  pipeline.stage ^bb1
+This checks the chosen schedule and its generated registers. It does
+not establish that physical placement meets the desired clock period.
+For a pipeline with stalls, extend the test to hold a valid transaction
+in place and check that both data and enable advance together.
 
-^bb1(%stage1_en : i1):
-  %sum1 = pipeline.src %sum : i32
-  pipeline.return %sum1 : i32
-}
-```
+## Sources and tests
 
-After `pipeline-explicit-regs`, the same idea is expressed through stage block
-arguments and `pipeline.stage` operands:
-
-```mlir
-pipeline.stage ^bb1 regs(%sum : i32)
-^bb1(%sum_s0 : i32, %stage1_en : i1):
-  pipeline.return %sum_s0 : i32
-```
-
-The important mental model is that stage blocks are not arbitrary control-flow
-blocks. They are ordered hardware pipeline stages.
-
-## What It Implies
-
-Using `pipeline` means the design has explicit cycle structure. Operations in
-different stages are separated by time, not just by textual order. A value that
-crosses stages may require one or more registers. A `pipeline.latency` result
-may not be usable until enough stages have passed.
-
-It also means optimization must be stage-aware. A normal canonicalization that
-moves a producer across a block boundary could change the hardware timing.
-`pipeline.src`, stage verifiers, and the explicit-register pass exist to keep
-that timing discipline visible.
-
-Stall behavior is also part of the semantics. A pipeline with no stall signal is
-continuous. A pipeline with a stall signal needs lowered control logic. A
-pipeline with non-stallable stages can continue producing values after a stall,
-so downstream buffering becomes part of the design contract.
-
-## Beginner Checklist
-
-When reading a Pipeline dialect example, ask:
-
-- Is the container `pipeline.unscheduled` or `pipeline.scheduled`?
-- If it is unscheduled, what operator library and latencies will schedule it?
-- How many stage blocks are present?
-- Which values cross stage boundaries through `pipeline.src`?
-- Has `pipeline-explicit-regs` already run?
-- Are `pipeline.stage` operands in `regs` or `pass` groups?
-- Does the pipeline have `stall`, `reset`, and `go` signals?
-- Does `stallability` mark any non-stallable stages?
-- Are there `pipeline.latency` operations that delay value availability?
-- Has the design been lowered with `lower-pipeline-to-hw` yet?
-
-For a beginner, the central idea is this: `pipeline` is not just syntax for
-registers. It is a staged hardware abstraction that lets CIRCT schedule,
-materialize, and lower pipelines in separate, understandable steps.
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/Pipeline/Pipeline.td)
+- [Cross-stage values and explicit registers](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Pipeline/Transforms/explicit-regs.mlir)
+- [Scheduling using operator latency](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Pipeline/Transforms/schedule-linear-pipeline.mlir)
+- [Registers and delayed enables after conversion](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/PipelineToHW/test_basic.mlir)
+- [Testing a stallable design](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/integration_test/Dialect/Pipeline/stall/stallTest.mlir)

@@ -1,93 +1,79 @@
 # IREE `vm` Dialect
 
-## Beginner Summary
+You compiled a model, found a function name inside the binary,
+and the runtime still says “no function exported.” How can
+the code be present and the function be missing?
 
-The IREE `vm` dialect is the low-level virtual-machine IR used near the end of
-IREE compilation. It represents functions, globals, scalar computation, buffers,
-lists, references, control flow, runtime imports, and module metadata in a form
-that can be serialized to IREE VM bytecode or lowered further to C through
-EmitC.
+The IREE virtual machine (VM) distinguishes **what a module
+implements**, **what other modules may call**, and **what
+the module needs somebody else to supply**. A string search
+cannot tell these apart. The VM dialect can. It is the right
+place to look when an application fails to load or call a
+module, when a runtime import is unavailable, or when you
+want to understand what the host does between device launches.
 
-For a beginner, the key idea is:
+## A module has two audiences
 
-```text
-util / func / arith / math / HAL-facing compiler IR
-  -> iree-vm-conversion
-  -> vm.module, vm.func, vm.call, vm.buffer.*, vm.list.*, scalar vm ops
-  -> VM transformation pipeline
-  -> VM bytecode or VM C module
+Compile the [bias example](../examples/ecosystem/channel-bias.mlir)
+once for reading and once for running:
+
+```bash
+iree-compile examples/ecosystem/channel-bias.mlir \
+  --iree-hal-target-backends=vmvx --compile-to=vm -o vm.mlir
+iree-compile examples/ecosystem/channel-bias.mlir \
+  --iree-hal-target-backends=vmvx -o bias.vmfb
+iree-dump-module bias.vmfb
 ```
 
-The VM dialect is not a frontend ML dialect. It is IREE's portable runtime
-module dialect. Earlier IREE dialects decide what work exists and how it should
-be scheduled. The VM dialect explains how the host-side runtime module will
-execute that work, call imported runtime functions, manage references, and
-encode a module for deployment.
+Open `vm.mlir`. At this point there are three useful places to
+begin. The names in the table are from the tested VMVX build.
 
-## Why This Dialect Exists
+| Look for | Who provides it? | Why you care |
+|---|---|---|
+| `vm.func private @bias` | This module | The implementation, including argument checks and queue submission. |
+| `vm.export @bias` | This module | Associates a callable public entry with the implementation. |
+| `vm.import private @hal.buffer_view.assert` | A runtime module | Declares the function the VM calls to validate incoming tensors. |
 
-IREE needs a compact portable representation for runtime modules. A compiled
-program may need host code for initialization, parameter loading, dispatch
-launches, shape arithmetic, error handling, and calls into runtime modules such
-as HAL, IO parameters, or VMVX. The `vm` dialect gives IREE a common target for
-that host/runtime part of the program.
+A private implementation and a public export are compatible.
+The export is an explicit part of the module interface. In
+`iree-dump-module`, check **Exported Functions** for `bias`
+and **Imported Functions** for `hal.buffer_view.assert`.
+A well-formed file can still require a runtime module or a
+device format your installation does not provide.
 
-The dialect deliberately keeps its value model small. It supports integer and
-floating-point scalar operations for offsets, sizes, conditions, and simple
-runtime calculations. It also models references through VM ref types, so
-ownership and reference cleanup can be reasoned about by compiler passes before
-the program is encoded for the runtime.
+### Where did the matrix type go?
 
-This is why `vm` is important even if most tensor computation has already been
-lowered elsewhere. The VM module is where IREE packages the callable program:
-exports visible to users, imports visible to runtime modules, global
-initialization, rodata, scalar control flow, ref lifetime cleanup, and bytecode
-ordinal assignment.
+The VM function takes two `!vm.ref<!hal.buffer_view>`
+arguments and returns another reference. It does not accept
+six floating-point arguments followed by three more. Look at
+the export's `iree.abi.declaration` metadata: the high-level
+declaration still describes a `2x3` matrix and a three-element
+bias. In the disassembly you may see a more generic reference
+type than in the textual IR.
 
-## When It Matters
+Follow the first reference through `vm.call.variadic` to
+`@hal.buffer_view.assert`. A list of two expected dimensions
+travels with it. The second argument's check passes only one
+dimension. Variadic calling conventions let one import serve
+both ranks. The view validation from [HAL](iree-hal.md) has
+become a call to a runtime function, not an inlined matrix
+shape comparison written in the VM dialect.
 
-You will usually see `vm` late in the IREE compiler pipeline. By the time IR is
-in this dialect, the compiler is no longer describing high-level tensor
-semantics. It is describing a runtime module that can be loaded and invoked.
+### Where did the addition go?
 
-The dialect matters when you are debugging:
+Search for the dispatch name near the `vm.rodata` declarations.
+This build packages a VMVX device executable as immutable data
+and has host code to create or look it up, prepare commands
+and submit them. The host function need not contain a
+`vm.add.f32` for every matrix element. A different device
+backend could embed a different executable while the public
+call still consumes the same two buffer views.
 
-- final IREE VM bytecode contents;
-- generated VM C output;
-- runtime import calls into HAL or other IREE modules;
-- global initialization and deinitialization;
-- reference lifetime cleanup;
-- stack/register pressure in VM functions;
-- shape or offset arithmetic that remains on the host side;
-- why a compiled module exports or imports a particular function.
+The **VM** runs the host-side program. **[VMVX](iree-vmvx.md)**
+is one choice for the dispatch implementation. The similar
+names don't make those stages interchangeable.
 
-If earlier dialects answer "what computation should run?", the VM dialect
-answers "what runtime module will IREE actually load and execute?"
-
-## When To Use It
-
-Most users should not write VM IR directly. Use `vm` when you are inspecting
-IREE compiler output, working on the VM bytecode backend, working on the VM C
-backend, debugging runtime imports, or adding conversion support from another
-dialect into IREE's runtime module format.
-
-Use it for:
-
-- representing final runtime module functions and globals;
-- lowering `func`, `arith`, `math`, `affine`, and IREE `util` constructs into a
-  portable runtime form;
-- representing runtime imports and exports;
-- encoding scalar control flow and scalar arithmetic;
-- carrying rodata and module initialization metadata;
-- preparing a module for bytecode serialization or C emission.
-
-Do not use it as the main IR for tensor optimizations. At the VM level, tensor
-work should generally have become dispatches, runtime calls, buffers, or scalar
-metadata operations.
-
-## Core Types And Attributes
-
-The VM type system is intentionally runtime-oriented.
+## VM types and attributes
 
 `!vm.ref<T>` represents an `iree_vm_ref_t`-style reference to a runtime object.
 The dialect also has predicates for any VM ref and for typed references. These
@@ -106,328 +92,14 @@ symbol-reference attributes for globals and functions, ordinal attributes used
 by bytecode layout, and `#vm.ordinal_counts` metadata recording counts for
 imports, exports, internals, globals, rodata, and mutable data.
 
-## Operation Inventory
+## Operation reference
 
-The current local IREE source defines 313 concrete `vm` operations. The list
-below is complete for this checkout.
+::: {.op-index dialect="vm"}
+:::
 
-```text
-vm.abs.f32
-vm.abs.f64
-vm.abs.i32
-vm.abs.i64
-vm.add.f32
-vm.add.f64
-vm.add.i32
-vm.add.i64
-vm.and.i32
-vm.and.i64
-vm.assign.ref
-vm.atan.f32
-vm.atan.f64
-vm.atan2.f32
-vm.atan2.f64
-vm.bitcast.f32.i32
-vm.bitcast.f64.i64
-vm.bitcast.i32.f32
-vm.bitcast.i64.f64
-vm.br
-vm.br_table
-vm.break
-vm.buffer.alloc
-vm.buffer.clone
-vm.buffer.compare
-vm.buffer.copy
-vm.buffer.fill.f32
-vm.buffer.fill.f64
-vm.buffer.fill.i16
-vm.buffer.fill.i32
-vm.buffer.fill.i64
-vm.buffer.fill.i8
-vm.buffer.hash
-vm.buffer.length
-vm.buffer.load.f32
-vm.buffer.load.f64
-vm.buffer.load.i16.s
-vm.buffer.load.i16.u
-vm.buffer.load.i32
-vm.buffer.load.i64
-vm.buffer.load.i8.s
-vm.buffer.load.i8.u
-vm.buffer.store.f32
-vm.buffer.store.f64
-vm.buffer.store.i16
-vm.buffer.store.i32
-vm.buffer.store.i64
-vm.buffer.store.i8
-vm.call
-vm.call.variadic
-vm.call.variadic.yieldable
-vm.call.yieldable
-vm.cast.any.ref
-vm.cast.f32.si32
-vm.cast.f32.si64
-vm.cast.f32.ui32
-vm.cast.f32.ui64
-vm.cast.f64.si64
-vm.cast.f64.ui64
-vm.cast.ref.any
-vm.cast.si32.f32
-vm.cast.si64.f32
-vm.cast.si64.f64
-vm.cast.ui32.f32
-vm.cast.ui64.f32
-vm.cast.ui64.f64
-vm.ceil.f32
-vm.ceil.f64
-vm.check.eq
-vm.check.ne
-vm.check.nearly_eq
-vm.check.nz
-vm.cmp.eq.f32.near
-vm.cmp.eq.f32.o
-vm.cmp.eq.f32.u
-vm.cmp.eq.f64.near
-vm.cmp.eq.f64.o
-vm.cmp.eq.f64.u
-vm.cmp.eq.i32
-vm.cmp.eq.i64
-vm.cmp.eq.ref
-vm.cmp.gt.f32.o
-vm.cmp.gt.f32.u
-vm.cmp.gt.f64.o
-vm.cmp.gt.f64.u
-vm.cmp.gt.i32.s
-vm.cmp.gt.i32.u
-vm.cmp.gt.i64.s
-vm.cmp.gt.i64.u
-vm.cmp.gte.f32.o
-vm.cmp.gte.f32.u
-vm.cmp.gte.f64.o
-vm.cmp.gte.f64.u
-vm.cmp.gte.i32.s
-vm.cmp.gte.i32.u
-vm.cmp.gte.i64.s
-vm.cmp.gte.i64.u
-vm.cmp.lt.f32.o
-vm.cmp.lt.f32.u
-vm.cmp.lt.f64.o
-vm.cmp.lt.f64.u
-vm.cmp.lt.i32.s
-vm.cmp.lt.i32.u
-vm.cmp.lt.i64.s
-vm.cmp.lt.i64.u
-vm.cmp.lte.f32.o
-vm.cmp.lte.f32.u
-vm.cmp.lte.f64.o
-vm.cmp.lte.f64.u
-vm.cmp.lte.i32.s
-vm.cmp.lte.i32.u
-vm.cmp.lte.i64.s
-vm.cmp.lte.i64.u
-vm.cmp.nan.f32
-vm.cmp.nan.f64
-vm.cmp.ne.f32.o
-vm.cmp.ne.f32.u
-vm.cmp.ne.f64.o
-vm.cmp.ne.f64.u
-vm.cmp.ne.i32
-vm.cmp.ne.i64
-vm.cmp.ne.ref
-vm.cmp.nz.f32.o
-vm.cmp.nz.f32.u
-vm.cmp.nz.f64.o
-vm.cmp.nz.f64.u
-vm.cmp.nz.i32
-vm.cmp.nz.i64
-vm.cmp.nz.ref
-vm.cond_br
-vm.cond_break
-vm.cond_fail
-vm.const.f32
-vm.const.f32.zero
-vm.const.f64
-vm.const.f64.zero
-vm.const.i32
-vm.const.i32.zero
-vm.const.i64
-vm.const.i64.zero
-vm.const.ref.rodata
-vm.const.ref.zero
-vm.cos.f32
-vm.cos.f64
-vm.ctlz.i32
-vm.ctlz.i64
-vm.discard.refs
-vm.div.f32
-vm.div.f64
-vm.div.i32.s
-vm.div.i32.u
-vm.div.i64.s
-vm.div.i64.u
-vm.erf.f32
-vm.erf.f64
-vm.exp.f32
-vm.exp.f64
-vm.exp2.f32
-vm.exp2.f64
-vm.expm1.f32
-vm.expm1.f64
-vm.export
-vm.ext.f32.f64
-vm.ext.i16.i32.s
-vm.ext.i16.i32.u
-vm.ext.i16.i64.s
-vm.ext.i16.i64.u
-vm.ext.i32.i64.s
-vm.ext.i32.i64.u
-vm.ext.i8.i32.s
-vm.ext.i8.i32.u
-vm.ext.i8.i64.s
-vm.ext.i8.i64.u
-vm.fail
-vm.floor.f32
-vm.floor.f64
-vm.fma.f32
-vm.fma.f64
-vm.fma.i32
-vm.fma.i64
-vm.func
-vm.global.address
-vm.global.f32
-vm.global.f64
-vm.global.i32
-vm.global.i64
-vm.global.load.f32
-vm.global.load.f64
-vm.global.load.i32
-vm.global.load.i64
-vm.global.load.indirect.f32
-vm.global.load.indirect.f64
-vm.global.load.indirect.i32
-vm.global.load.indirect.i64
-vm.global.load.indirect.ref
-vm.global.load.ref
-vm.global.ref
-vm.global.store.f32
-vm.global.store.f64
-vm.global.store.i32
-vm.global.store.i64
-vm.global.store.indirect.f32
-vm.global.store.indirect.f64
-vm.global.store.indirect.i32
-vm.global.store.indirect.i64
-vm.global.store.indirect.ref
-vm.global.store.ref
-vm.import
-vm.import.resolved
-vm.initializer
-vm.list.alloc
-vm.list.get.f32
-vm.list.get.f64
-vm.list.get.i32
-vm.list.get.i64
-vm.list.get.ref
-vm.list.reserve
-vm.list.resize
-vm.list.set.f32
-vm.list.set.f64
-vm.list.set.i32
-vm.list.set.i64
-vm.list.set.ref
-vm.list.size
-vm.log.f32
-vm.log.f64
-vm.log10.f32
-vm.log10.f64
-vm.log1p.f32
-vm.log1p.f64
-vm.log2.f32
-vm.log2.f64
-vm.max.f32
-vm.max.f64
-vm.max.i32.s
-vm.max.i32.u
-vm.max.i64.s
-vm.max.i64.u
-vm.min.f32
-vm.min.f64
-vm.min.i32.s
-vm.min.i32.u
-vm.min.i64.s
-vm.min.i64.u
-vm.module
-vm.module_terminator
-vm.mul.f32
-vm.mul.f64
-vm.mul.i32
-vm.mul.i64
-vm.neg.f32
-vm.neg.f64
-vm.not.i32
-vm.not.i64
-vm.optimization_barrier
-vm.or.i32
-vm.or.i64
-vm.pow.f32
-vm.pow.f64
-vm.print
-vm.rem.f32
-vm.rem.f64
-vm.rem.i32.s
-vm.rem.i32.u
-vm.rem.i64.s
-vm.rem.i64.u
-vm.return
-vm.rodata
-vm.rodata.inline
-vm.rodata.table.inline
-vm.round.f32
-vm.round.f32.even
-vm.round.f64
-vm.round.f64.even
-vm.rsqrt.f32
-vm.rsqrt.f64
-vm.select.f32
-vm.select.f64
-vm.select.i32
-vm.select.i64
-vm.select.ref
-vm.shl.i32
-vm.shl.i64
-vm.shr.i32.s
-vm.shr.i32.u
-vm.shr.i64.s
-vm.shr.i64.u
-vm.sin.f32
-vm.sin.f64
-vm.sqrt.f32
-vm.sqrt.f64
-vm.sub.f32
-vm.sub.f64
-vm.sub.i32
-vm.sub.i64
-vm.switch.f32
-vm.switch.f64
-vm.switch.i32
-vm.switch.i64
-vm.switch.ref
-vm.tanh.f32
-vm.tanh.f64
-vm.trace
-vm.trunc.f64.f32
-vm.trunc.i16.i8
-vm.trunc.i32.i16
-vm.trunc.i32.i8
-vm.trunc.i64.i16
-vm.trunc.i64.i32
-vm.trunc.i64.i8
-vm.xor.i32
-vm.xor.i64
-vm.yield
-```
+This snapshot has 315 operations. To follow calls, start with `vm.import`, `vm.func`, `vm.export` and `vm.call`. For data ownership, search for `ref` or `rodata`.
 
-## How To Read The Operation Groups
+### Operation families
 
 Structural operations are the module shell: `vm.module`, `vm.func`,
 `vm.import`, `vm.export`, `vm.initializer`, and `vm.module_terminator`. These
@@ -450,6 +122,12 @@ Buffer and list operations are runtime containers. `vm.buffer.*` is byte-buffer
 storage with primitive loads and stores. `vm.list.*` is a VM list abstraction
 with get and set variants for i32, i64, f32, f64, and refs.
 
+For a floating-point base and an integer exponent, look for
+`vm.fpowi.f32` or `vm.fpowi.f64`. The suffix describes the
+floating type. For instance, a base of 2.0 and exponent -3
+give 0.125. Distinguish these from `vm.pow.f32` and `vm.pow.f64`,
+which take floating-point exponents.
+
 Scalar integer and floating-point operations cover the arithmetic that remains
 in the VM module: constants, add/sub/mul/div/rem, min/max, shifts, bitwise ops,
 casts, truncations, extensions, comparisons, selects, switches, and math
@@ -467,10 +145,10 @@ Debug and compiler-hint operations include `vm.trace`, `vm.print`, `vm.break`,
 debugging or during optimization staging, but some are removed or stripped
 before final output depending on target options.
 
-## Transformations And Conversions
+## Transformations and conversions
 
 The central lowering pass is `iree-vm-conversion`. It converts from a mix of
-MLIR and IREE dialects into `vm`. In this checkout it registers conversions for
+MLIR and IREE dialects into `vm`. In this revision it registers conversions for
 IREE `util`, `arith`, `math`, `func`, affine-to-standard patterns, and any used
 dialect that implements IREE's VM conversion dialect interface. The conversion
 pass also builds VM import declarations, configures index bit width, controls
@@ -518,45 +196,51 @@ iree-vm-ir-to-c-module
 The first serializes a `vm.module` to IREE VM bytecode. The second translates a
 `vm.module` to a C module through the VM-to-EmitC conversion path.
 
-## What The Dialect Implies
+## Try a private name
 
-Seeing `vm` means the IR is close to a runtime artifact. Operation choices now
-affect bytecode size, VM stack usage, import ABI shape, ref cleanup, and whether
-the module can be interpreted, serialized, or emitted as C.
+Start with the public function:
 
-It also means many high-level compiler freedoms are gone. Tensor algebra should
-not be rediscovered from VM scalar operations. Device scheduling should mostly
-have been decided by earlier IREE dialects. VM passes still optimize, but they
-optimize runtime-module concerns: symbol ordinals, rodata layout, call cleanup,
-global initialization, dead calls, barriers, and reference lifetimes.
+```bash
+iree-run-module --module=bias.vmfb --device=local-task \
+  --function=bias --input='2x3xf32=1 2 3 4 5 6' \
+  --input='3xf32=10 20 30'
+```
 
-The most important practical implication is that VM IR is both compiler IR and
-runtime ABI preparation. A `vm.import` is not just a call placeholder; it is an
-ABI contract with a runtime module. A `vm.export` is not just a function name;
-it is part of the callable module interface. A `vm.discard.refs` is not just a
-cleanup marker; it controls how references are released or transferred at
-runtime.
+Expect `[11 22 33][14 25 36]`. Now ask for a generated
+dispatch symbol instead. Use the name in your dump if it
+differs from this one:
 
-## How To Use It In Practice
+```bash
+iree-run-module --module=bias.vmfb --device=local-task \
+  --function=bias_dispatch_0_elementwise_2x3_f32
+```
 
-When reading VM IR, start at `vm.module`. Look for `vm.export` to see what
-outside callers can invoke. Look for `vm.import` to see which runtime modules
-the compiled program depends on. Then inspect `vm.func` bodies and separate
-scalar bookkeeping from runtime calls.
+The second invocation should fail at **lookup**, before
+argument validation. The executable's internal entry is not
+an export of the enclosing host module. Supplying more input
+values won't fix this error.
 
-For performance or size questions, inspect rodata handling, call counts,
-globals, and the number of temporary scalar values. Passes such as
-`iree-vm-deduplicate-rodata`, `iree-vm-hoist-inlined-rodata`,
-`iree-vm-drop-unused-calls`, `iree-vm-sink-defining-ops`, and
-`iree-vm-materialize-ref-discards` are specifically about making the final
-runtime module smaller or easier to execute.
+To debug another failure, ask what the runtime had already
+done when it failed:
 
-For correctness questions, focus on imports, exports, global initialization,
-failure paths, yieldable calls, and ref ownership. These are the areas where a
-VM module most directly interacts with the runtime.
+- A missing **import** points to a dependency or a mismatch
+  between the compiler and runtime. Check the imported functions
+  and the modules registered with the VM context.
+- An unavailable device or executable format can surface during
+  initialization. Inspect `@__init` and the requested target.
+- A missing **export** calls for the public name from the
+  dumped module. A shape diagnostic **inside** an import
+  means lookup already worked. Check the caller's buffer views.
 
-For backend work, remember that VM has two main output paths in this source
-tree: bytecode and C. Bytecode relies on opcode encoding and ordinal allocation.
-C output relies on conversion to EmitC and the generated module structure. The
-same VM IR must therefore be precise enough to support both a compact
-serialized runtime format and a static C representation.
+These failures can occur with exactly the same model math.
+Keep the compiled file that triggered the problem alongside
+the input command. Regenerating it with a different backend
+can change the very imports and exports you are investigating.
+
+## Sources and tests
+
+- [Dialect definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/VM/IR/VMOps.td)
+- [Lowering buffer-view operations to calls](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/HAL/Conversion/HALToVM/ConvertBufferViewOps.cpp)
+- [How module objects get numeric positions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/VM/Transforms/test/ordinal_allocation.mlir)
+- [Serialization of VM modules](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/VM/Target/Bytecode/BytecodeModuleTarget.cpp)
+- [Runtime lookup and diagnostics](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/runtime/src/iree/vm/bytecode/module.c#L331)

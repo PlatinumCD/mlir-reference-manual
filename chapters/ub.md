@@ -1,79 +1,102 @@
 # `ub` Dialect
 
-## Beginner Summary
+You lower a function returning two numbers and see
+`llvm.mlir.poison` in the result. Has the compiler introduced a bug?
+The answer depends on what happens **before anyone relies on the
+value**.
 
-The `ub` dialect represents undefined behavior in MLIR. It is a small dialect,
-but it teaches an important compiler idea: sometimes the compiler needs an IR
-value that means "using this value can trigger undefined behavior" or a
-terminator that means "execution cannot legally continue here".
+Imagine constructing a pair one field at a time. Before the first
+insertion neither field holds a usable value. After the first
+insertion only field zero does. After the second, both fields can
+be read. Requiring an actual zero in each empty field would make a
+promise the computation never needed. Using a still-empty field
+in a decision would be a very different matter.
 
-The dialect has two operations:
+The `ub` dialect makes two kinds of undefined behavior explicit.
+`ub.poison` is a value that can propagate through computations.
+`ub.unreachable` describes a control path on which execution itself
+has no defined behavior. Confusing those cases leads to invalid
+optimizations and misleading tests.
 
-| Operation | Meaning |
-| --- | --- |
-| `ub.poison` | Produces a poisoned value. This is deferred undefined behavior. |
-| `ub.unreachable` | Terminates control flow with immediate undefined behavior if reached. |
+## Can a poisoned operand disappear safely?
 
-Most programmers do not write this dialect by hand. It appears in compiler
-pipelines when an operation needs a placeholder value with undefined semantics,
-or when lowering must preserve the fact that a control-flow path is impossible.
+Start with [choice.mlir](../examples/choice.mlir).
 
-## Why This Dialect Exists
+```mlir
+func.func @choose_valid(%x: i32) -> i32 {
+  %unused = ub.poison : i32
+  %yes = arith.constant true
+  %answer = arith.select %yes, %x, %unused : i32
+  return %answer : i32
+}
+```
 
-MLIR needs a target-independent way to represent undefined behavior before IR is
-lowered to a concrete target such as LLVM IR or SPIR-V.
+```bash
+mlir-opt examples/choice.mlir --canonicalize
+```
 
-Without `ub`, passes would have to choose target-specific operations too early,
-such as `llvm.mlir.poison`, `llvm.unreachable`, `spirv.Undef`, or
-`spirv.Unreachable`. The `ub` dialect gives MLIR a small shared vocabulary for
-these concepts:
+The simplified body just returns the argument. If we supply 27,
+the answer is 27. The compiler has not made up a convenient value
+for `%unused`. The contract of [`arith.select`](arith.md) says
+that an unselected data operand is ignored, even when it is poison.
+For a defined, true condition the only relevant data operand is
+the first one.
 
-- `ub.poison` says "there is a value here, but the value is poison".
-- `ub.unreachable` says "if execution reaches this point, the program has
-  immediate undefined behavior".
+Now change the condition to `false`. The same pass leaves a poison
+constant feeding the return. There is no meaningful integer answer
+to check with a runner. Inspect the data flow instead. A third
+experiment replaces the condition itself with `ub.poison : i1`.
+A poisoned condition on `arith.select` produces a poisoned result.
+The rule about ignoring an operand applies to an unchosen **data**
+input, not to the decision bit.
 
-This keeps undefined-behavior modeling separate from a particular backend.
+| Condition | True value | False value | Select result |
+|---|---|---|---|
+| true | 27 | poison | 27 |
+| false | 27 | poison | poison |
+| poison | 27 | 12 | poison |
 
-## When It Matters
+Do not generalize this table to all operations. Each operation's
+semantics determine how its operands affect its result. The
+[arithmetic definitions](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Arith/IR/ArithOps.td)
+are a useful starting point for checking a specific rule.
 
-`ub` matters when a pass needs to represent undefined semantics explicitly.
+## A select cannot undo an earlier failure
 
-Common situations:
+Replace the unused poison with an instruction that divides an
+integer by zero. That produces a different program. The division
+executes before the select and has immediate undefined behavior at
+zero. The select cannot repair it. To allow a zero divisor as an
+ordinary input, put the division in a guarded region and define a
+fallback on the other path. The [side-effects example](terminology/side-effects.md)
+does exactly that.
 
-- A rewrite needs to create a value for an impossible or don't-care case.
-- A conversion needs a placeholder value that will become a backend poison or
-  undef value later.
-- A pass proves a control-flow path cannot be reached.
-- A frontend or optimizer wants to preserve language undefined behavior without
-  lowering directly to LLVM or SPIR-V.
-- A conversion target requires every branch to end in a terminator, and the only
-  meaningful terminator is "this path is impossible".
+Likewise, `ub.unreachable` is not a command to terminate cleanly or a
+request for a debug trap. Suppose a decoder handles messages of kinds
+0 and 1. If the source contract *proves* these are the only possible
+values here, a compiler may represent an impossible default branch
+as unreachable. If an external caller can send 2, the decoder needs
+an error path. Replacing it with unreachable would abandon the very
+input handling the user expected.
 
-It also matters when reading lowered IR. Seeing `ub.poison` tells you that the
-IR has intentionally stopped promising a concrete value at that point.
+## Audit the producer as well as the use
 
-## When To Use It
+The `ub` operations are not the only way to obtain poison. On a
+signed eight-bit interpretation, adding 1 to 127 violates a
+no-signed-wrap promise. A plain `arith.addi` gives the low eight
+bits; `arith.addi` carrying `overflow<nsw>` instead produces poison
+for that input. The promise changes what the compiler is entitled
+to assume.
 
-Use `ub` when you need a portable undefined-behavior marker.
+When reviewing a lowering, mark every potentially poisoned field or
+lane. Cross it off when the field is overwritten with a defined
+value. At each extract, reduction or branch, check whether an
+uncrossed entry could matter. This is more informative than counting
+the word `poison` in a dump. A correct aggregate builder can contain
+many occurrences, while one unjustified arithmetic flag can create
+a bug with none printed explicitly.
 
-Good uses:
-
-- Materializing a poison value in target-independent MLIR.
-- Representing a proven-impossible path before converting to a backend.
-- Writing tests for conversion to LLVM or SPIR-V.
-- Implementing a pass that needs to match poison constants with
-  `ub::m_Poison()`.
-
-Avoid direct use when:
-
-- You mean "some arbitrary valid value". Poison is stronger than "unknown".
-- You need a normal default value. Use an explicit constant instead.
-- You are already writing final LLVM IR and specifically need
-  `llvm.mlir.poison` or `llvm.unreachable`.
-- You are already writing final SPIR-V and specifically need `spirv.Undef` or
-  `spirv.Unreachable`.
-
-## Core Concepts
+## Core concepts
 
 ### Deferred Undefined Behavior
 
@@ -102,8 +125,9 @@ func.func @bad_path() {
 }
 ```
 
-This is useful for impossible paths, failed assumptions, or regions where the
-compiler has proven there is no legal continuation.
+This function has no defined execution that reaches its body.
+It illustrates the terminator's syntax, not an error-handling
+routine to call.
 
 ### Poison Attributes
 
@@ -138,6 +162,9 @@ function returning `ub.poison` can be inlined into its caller without changing
 the meaning of the poison value.
 
 ## Operations
+
+::: {.op-index dialect="ub"}
+:::
 
 ### `ub.poison`
 
@@ -182,7 +209,7 @@ Properties:
 
 Use it for paths that cannot be legally executed.
 
-## Attributes And Interfaces
+## Attributes and Interfaces
 
 The dialect defines one built-in attribute and one attribute interface:
 
@@ -212,7 +239,7 @@ The dialect has a small amount of local behavior:
 There are no large optimization pipelines specific to `ub`. Its main role is to
 be consumed by backend conversions.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 The important lowering paths are:
 
@@ -252,19 +279,20 @@ can lower to:
 %0 = spirv.Undef : vector<4xf32>
 ```
 
-## Example IR
+## More examples
 
 This example uses `ub.poison` to return a value whose behavior is intentionally
 undefined if observed:
 
 ```mlir
-func.func @poison_value(%cond: i1) -> i32 {
+func.func @poison_value() -> i32 {
   %bad = ub.poison : i32
   return %bad : i32
 }
 ```
 
-This example uses `ub.unreachable` for an impossible branch:
+The next example is valid only under a contract that requires `%cond`
+to be true on every defined invocation:
 
 ```mlir
 func.func @only_true(%cond: i1) {
@@ -281,22 +309,28 @@ func.func @only_true(%cond: i1) {
 After LLVM lowering, the second example's bad block ends in
 `llvm.unreachable`.
 
-## Mental Model
+## Inspect a real aggregate
 
-Think of `ub` as the dialect for "the compiler is no longer promising a normal
-program value or a normal continuation."
+```bash
+mlir-opt examples/rotate.mlir --convert-complex-to-llvm --convert-to-llvm
+```
 
-`ub.poison` is still a value. It can flow through SSA and be converted later.
-`ub.unreachable` is not a value; it is a hard end to a control-flow path.
+In the [rotation example](complex.md), take the first poison
+structure and follow the two `llvm.insertvalue` operations. Field
+0 receives the real coordinate. The second insertion must use
+**the result of the first insertion** to preserve that field. If
+it started again from the original poison, field 1 would look
+correct while field 0 would still be poisoned.
 
-The distinction matters. Poison says "this value is invalid if used in the
-wrong way." Unreachable says "execution cannot legally get past this point."
+A useful structural test captures the result of each insertion and
+checks the next one's input. Two independent checks for the text
+`insertvalue` cannot detect the broken chain.
 
-## Gotchas
+## Common mistakes
 
 - Poison is not the same as zero, null, or a harmless placeholder.
-- Poison is not the same as a runtime error. It gives the optimizer freedom
-  because the program has undefined behavior if the poison becomes relevant.
+- Follow propagation rules to the actual observer. A poison value in an
+  unchosen select arm does not by itself make the program undefined.
 - `ub.unreachable` is a terminator. You cannot put ordinary operations after it
   in the same block.
 - `ub.poison` can have any result type, but backend conversion still has to be
@@ -306,19 +340,19 @@ wrong way." Unreachable says "execution cannot legally get past this point."
 - `spirv.Undef` is the SPIR-V lowering for `ub.poison`; do not read that as a
   normal deterministic value.
 
-## Source Map
+## Source references
 
 Use these files in the LLVM repo when you need exact behavior:
 
 | Topic | Files |
 | --- | --- |
-| Dialect, ops, and attribute definitions | `mlir/include/mlir/Dialect/UB/IR/UBOps.td` |
-| Poison attribute interface | `mlir/include/mlir/Dialect/UB/IR/UBOpsInterfaces.td` |
-| Matchers | `mlir/include/mlir/Dialect/UB/IR/UBMatchers.h` |
-| Dialect implementation | `mlir/lib/Dialect/UB/IR/UBOps.cpp` |
-| LLVM conversion | `mlir/include/mlir/Conversion/UBToLLVM/UBToLLVM.h`, `mlir/lib/Conversion/UBToLLVM/UBToLLVM.cpp` |
-| SPIR-V conversion | `mlir/include/mlir/Conversion/UBToSPIRV/UBToSPIRV.h`, `mlir/lib/Conversion/UBToSPIRV/UBToSPIRV.cpp` |
-| Pass declarations | `mlir/include/mlir/Conversion/Passes.td` |
-| Parser/printer tests | `mlir/test/Dialect/UB/ops.mlir` |
-| Canonicalization and inlining tests | `mlir/test/Dialect/UB/canonicalize.mlir`, `mlir/test/Dialect/UB/inlining.mlir` |
-| Conversion tests | `mlir/test/Conversion/UBToLLVM/ub-to-llvm.mlir`, `mlir/test/Conversion/UBToSPIRV/ub-to-spirv.mlir`, `mlir/test/Conversion/ConvertToSPIRV/ub.mlir` |
+| Dialect, ops, and attribute definitions | [`mlir/include/mlir/Dialect/UB/IR/UBOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/UB/IR/UBOps.td) |
+| Poison attribute interface | [`mlir/include/mlir/Dialect/UB/IR/UBOpsInterfaces.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/UB/IR/UBOpsInterfaces.td) |
+| Matchers | [`mlir/include/mlir/Dialect/UB/IR/UBMatchers.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/UB/IR/UBMatchers.h) |
+| Dialect implementation | [`mlir/lib/Dialect/UB/IR/UBOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/UB/IR/UBOps.cpp) |
+| LLVM conversion | [`mlir/include/mlir/Conversion/UBToLLVM/UBToLLVM.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/UBToLLVM/UBToLLVM.h), [`mlir/lib/Conversion/UBToLLVM/UBToLLVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/UBToLLVM/UBToLLVM.cpp) |
+| SPIR-V conversion | [`mlir/include/mlir/Conversion/UBToSPIRV/UBToSPIRV.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/UBToSPIRV/UBToSPIRV.h), [`mlir/lib/Conversion/UBToSPIRV/UBToSPIRV.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/UBToSPIRV/UBToSPIRV.cpp) |
+| Pass declarations | [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td) |
+| Parser/printer tests | [`mlir/test/Dialect/UB/ops.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/UB/ops.mlir) |
+| Canonicalization and inlining tests | [`mlir/test/Dialect/UB/canonicalize.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/UB/canonicalize.mlir), [`mlir/test/Dialect/UB/inlining.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/UB/inlining.mlir) |
+| Conversion tests | [`mlir/test/Conversion/UBToLLVM/ub-to-llvm.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/UBToLLVM/ub-to-llvm.mlir), [`mlir/test/Conversion/UBToSPIRV/ub-to-spirv.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/UBToSPIRV/ub-to-spirv.mlir), [`mlir/test/Conversion/ConvertToSPIRV/ub.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/ConvertToSPIRV/ub.mlir) |

@@ -1,65 +1,95 @@
 # ONNX-MLIR `krnl` Dialect
 
-## Beginner Summary
+The [ONNX example](onnx-mlir-onnx.md) says “add a bias.” It
+doesn't say how many loops to use, how much of a row to work
+on at once, or how to avoid reading beyond the final element.
+The Krnl dialect lets ONNX-MLIR address those questions while
+the compiler still knows which indexes belong to the original
+problem.
 
-The ONNX-MLIR `krnl` dialect is the main lowering dialect used by the classic
-ONNX-MLIR compiler path. It sits between ONNX graph operations and low-level
-MLIR such as Affine, SCF, MemRef, Vector, OpenMP, and LLVM.
+The distinction to watch is **a loop handle versus a loop
+index**. You can split a loop into two before either loop runs.
+The handle names something the compiler can schedule. An index
+names a position the generated program will visit. This is why
+loop handles are useful even though MLIR already has
+[Affine](affine.md) and [SCF](scf.md) loops.
 
-For a beginner, the useful mental model is:
+## Where the broadcast went
 
-```text
-ONNX tensor graph
-  -> convert-onnx-to-krnl
-  -> explicit loops, buffers, copies, calls, runtime hooks
-  -> convert-krnl-to-affine
-  -> affine/scf/memref/vector/openmp
-  -> convert-krnl-to-llvm
-  -> LLVM plus ONNX-MLIR runtime calls
+Ask the ONNX-MLIR optimizer to lower
+[onnx-bias.mlir](../examples/ecosystem/onnx-bias.mlir) through
+the CPU-oriented path:
+
+```bash
+onnx-mlir-opt examples/ecosystem/onnx-bias.mlir \
+  --shape-inference --convert-onnx-to-krnl
 ```
 
-Krnl is not a frontend dialect and not a final machine dialect. It is a
-compiler engineering dialect. It gives ONNX-MLIR a place to express loop nests,
-loop scheduling decisions, tiled matrix multiplication, sequence storage,
-runtime entry points, string helpers, and fallback library calls before the IR
-is fully lowered.
+Look for a result allocation and a loop body that implements
+the following pseudocode. Optimizations can change the loop
+nest and introduce helper operations, so follow the indices
+into the memory accesses instead of matching temporary names.
 
-## Why This Dialect Exists
+```text
+for r in [0, 2):
+  for c in [0, 3):
+    result[r, c] = x[r, c] + b[c]
+```
 
-ONNX operations are graph-level tensor operations. A compiler eventually needs
-concrete memory, loops, scalar arithmetic, runtime calls, and ABI handling.
-Lowering directly from every ONNX op to LLVM would be difficult to maintain and
-would hide important optimization choices.
+When `r` advances from 0 to 1, the address in `x` changes.
+At the same `c`, the address in `b` does not. That missing row
+index on the second load implements the model's broadcast. A
+different strategy could hoist or vectorize that load. It
+could not use `b[r]` and still implement the same model.
 
-The `krnl` dialect exists as a structured midpoint. ONNX lowering patterns can
-emit Krnl loop references, loads, stores, buffer copies, specialized kernels,
-and runtime helper operations without immediately committing to final loop
-syntax or LLVM ABI details. Later passes interpret those Krnl operations and
-replace them with standard MLIR loops, memory operations, OpenMP constructs, or
-LLVM operations.
+## Ten elements in blocks of four
 
-This split is especially important for machine learning workloads. Matrix
-multiplication, convolution lowering, RNNs, reductions, elementwise operations,
-dynamic shapes, optional values, and sequences all need different lowering
-strategies. Krnl gives those strategies a common implementation language.
+The [blocked.mlir](../examples/ecosystem/blocked.mlir) example
+isolates a scheduling choice by simplifying the body to doubling
+one input. Assume two distinct, valid buffers. Read the first
+three lines in the body as a plan for the iteration space.
 
-## When It Matters
+```mlir
+func.func @double(%src: memref<10xf32>, %dst: memref<10xf32>) {
+  %loop = krnl.define_loops 1
+  %block, %inner = krnl.block %loop 4 :
+      (!krnl.loop) -> (!krnl.loop, !krnl.loop)
+  krnl.iterate(%block, %inner) with (%loop -> %i = 0 to 10) {
+    %x = krnl.load %src[%i] : memref<10xf32>
+    %twice = arith.addf %x, %x : f32
+    krnl.store %twice, %dst[%i] : memref<10xf32>
+  }
+  return
+}
+```
 
-You will see `krnl` when debugging the normal ONNX-MLIR lowering pipeline. It
-matters when:
+- `define_loops 1` gives the compiler one original dimension.
+  There is not yet a lower bound, upper bound or induction value.
+- `block` produces two handles. It expresses “work in groups of
+  four” without changing the number of source elements.
+- `iterate` names the two scheduled loops first. The `with`
+  clause binds the **original** dimension to `%i` and records
+  its half-open interval. The body still uses a single index.
+- The arithmetic is plain `arith.addf`. Krnl didn't need to
+  invent another floating-point addition to own the schedule.
 
-- an ONNX operator has already been lowered out of the ONNX dialect;
-- loop bounds, tiling, unrolling, SIMD, or parallelization choices are visible;
-- a tensor has become a memref and accesses are explicit;
-- sequence operations need an implementation in terms of memrefs;
-- constants, entry point signatures, or runtime calls are being prepared;
-- an op is being lowered through an external library call instead of expanded
-  inline;
-- the compiler is about to move from structured Krnl loops into Affine or LLVM.
+```bash
+onnx-mlir-opt examples/ecosystem/blocked.mlir -O3 --convert-krnl-to-affine
+```
 
-Use Krnl when implementing or debugging ONNX-MLIR lowering. Most users should
-not write Krnl IR by hand, but reading it is one of the best ways to understand
-what ONNX-MLIR will actually execute.
+Trace the expected index sets rather than assuming a particular
+spelling of the affine maps:
+
+| Block start | Upper bound | Logical indices | Number of stores |
+|---:|---:|---|---:|
+| 0 | `min(0 + 4, 10)` | 0, 1, 2, 3 | 4 |
+| 4 | `min(4 + 4, 10)` | 4, 5, 6, 7 | 4 |
+| 8 | `min(8 + 4, 10)` | 8, 9 | 2 |
+
+There must be ten stores, not twelve and not eight. On input
+`[1, 2, ..., 10]`, the last two outputs must be 18 and 20.
+A vector tail must preserve the same limits even if the machine
+instruction works on four elements at once.
 
 ## Core Types
 
@@ -81,64 +111,15 @@ SCF loops exist.
 `krnl.strncmp`, and `krnl.find_index`. During LLVM lowering it is converted to
 an LLVM-compatible representation.
 
-## Complete Operation Inventory
+## Operation reference
 
-The current `krnl` dialect defines 50 operations:
+::: {.op-index dialect="krnl"}
+:::
 
-```text
-krnl.acos
-krnl.acosh
-krnl.asin
-krnl.asinh
-krnl.atan
-krnl.atanh
-krnl.block
-krnl.call
-krnl.copy_from_tile_buffer
-krnl.copy_to_tile_buffer
-krnl.define_loops
-krnl.entry_point
-krnl.erf
-krnl.find_index
-krnl.get_induction_var_value
-krnl.get_linear_offset_index
-krnl.global
-krnl.isinf
-krnl.isnan
-krnl.iterate
-krnl.load
-krnl.matmul
-krnl.memcpy
-krnl.memset
-krnl.movable
-krnl.noValue
-krnl.parallel
-krnl.parallel_clause
-krnl.permute
-krnl.prefetch
-krnl.print
-krnl.print_tensor
-krnl.random_normal
-krnl.region
-krnl.round_even
-krnl.runtime_instrument
-krnl.runtime_instrument_init
-krnl.seqalloc
-krnl.seqdealloc
-krnl.seqextract
-krnl.seqstore
-krnl.specialized_kernel
-krnl.store
-krnl.strlen
-krnl.strncmp
-krnl.tan
-krnl.terminate
-krnl.unroll
-krnl.vector_type_cast
-krnl.yield
-```
+The loop operations change the schedule; the buffer and runtime operations
+describe the work that remains to be implemented.
 
-## Loop And Schedule Operations
+## Loop and Schedule Operations
 
 The loop model begins with `krnl.define_loops`, which creates one or more
 `!krnl.loop` handles. Those handles can be transformed before they are lowered.
@@ -147,6 +128,14 @@ The loop model begins with `krnl.define_loops`, which creates one or more
 way to describe tiling. `krnl.permute` reorders loop handles. `krnl.unroll`
 marks a loop for full unrolling. `krnl.parallel` marks one or more Krnl loops as
 parallel and may carry a requested thread count or processor binding.
+
+`krnl.collapse` combines a perfect nest into one loop. With
+two rows and three columns, the new loop has six iterations.
+For zero-based unit steps, flat iteration 4 corresponds to
+row `4 / 3 = 1` and column `4 % 3 = 1` using integer division.
+`krnl.get_induction_var_value` can still supply both original
+indices. Collapsing the schedule does not require flattening
+the buffer or changing its indexing convention.
 
 `krnl.iterate` is the region operation that turns scheduled loop handles into a
 nested loop computation. It records original loops, optimized loops, lower
@@ -162,7 +151,7 @@ simple source index.
 temporarily holds operations that must move under newly materialized loops when
 the loop nest is not perfectly nested yet.
 
-## Memory And Buffer Operations
+## Memory and Buffer Operations
 
 Krnl uses memrefs heavily. `krnl.load` and `krnl.store` are Krnl-level memory
 access operations. They make memory effects explicit while still participating
@@ -219,7 +208,7 @@ The `convert-seq-to-memref` pass lowers these operations to memref and standard
 operations. In the normal compiler pipeline this pass is currently guarded by
 pipeline choices, but it is the dedicated lowering path for Krnl sequence ops.
 
-## Runtime, Calls, And Utility Operations
+## Runtime, Calls, and Utility Operations
 
 `krnl.call` is a generic external-call operation. It lets an ONNX op lower to a
 runtime or library call at Krnl level. Its operands include output and input
@@ -242,7 +231,7 @@ String and helper operations include `krnl.strlen`, `krnl.strncmp`,
 `krnl.acosh`, `krnl.asin`, `krnl.asinh`, `krnl.atan`, `krnl.atanh`, and
 `krnl.tan`.
 
-## Region And Terminator Operations
+## Region and Terminator Operations
 
 `krnl.region` is an affine-scope boundary. It exists so Krnl loops inside it can
 be converted to affine loops when their bounds are defined at the right scope.
@@ -253,9 +242,9 @@ run, `lower-krnl-region` moves the operations out and erases the region.
 terminates `krnl.iterate` bodies and returns loop-carried values to the parent
 operation.
 
-## Transformations And Conversions
+## Transformations and conversions
 
-The most important Krnl-related passes are:
+The following names cover several pipelines, not a mandatory pass order:
 
 ```text
 convert-onnx-to-krnl
@@ -297,43 +286,35 @@ runtime ABI. It also emits model signature functions, compilation metadata,
 constant-file loading helpers when requested, C wrapper attributes, and runtime
 calls used by the ONNX-MLIR execution library.
 
-## What The Dialect Implies
+## Does a better schedule exist?
 
-Seeing Krnl means the model has moved out of pure ONNX graph form. Tensor
-semantics have been turned into explicit control flow, memory access, buffer
-management, or runtime calls.
+Change the block factor to 5. Both groups now fit exactly.
+Does that make the program faster? Not necessarily. A factor
+that divides a toy input evenly may fit the target's vector
+width or cache poorly. For a real kernel measure more than one
+size, including one below the tile width, one exact multiple
+and one just above it.
 
-It also implies that the final target is still not fixed. A `krnl.matmul` might
-lower to scalar affine loops, vectorized loops, or unrolled tiled code depending
-on options and shapes. A `krnl.parallel` marker may become OpenMP only if the
-parallel path is enabled. A `krnl.call` may keep a computation as a library
-call instead of expanding it inline.
+Before introducing `krnl.parallel`, draw the addresses each
+iteration reads and writes. In `@double` with disjoint buffers,
+iteration 4 reads only `src[4]` and writes only `dst[4]`.
+Suppose instead that the destination starts one element inside
+the source allocation. The first store could overwrite the next
+iteration's input. Equal memref types don't establish
+non-aliasing. Tiling, changing the order and parallel execution
+are separate transformations with different proof obligations.
 
-The tradeoff is complexity. Krnl is easier to optimize than raw ONNX, but it is
-less declarative. When reading it, you are looking at compiler strategy, not
-just model math.
+Finally, an unfamiliar `krnl.*` after affine lowering isn't
+necessarily a missed loop. A model entry point, runtime call or
+string operation has no loop-shaped implementation to emit.
+Follow the remaining operations into `convert-krnl-to-llvm`
+before concluding a pipeline stopped too early.
 
-## How To Use It In Practice
+## Sources and tests
 
-When reading Krnl IR, first find the `krnl.define_loops` and `krnl.iterate`
-operations. They show the loop structure. Then read scheduling markers such as
-`krnl.block`, `krnl.permute`, `krnl.unroll`, and `krnl.parallel` before
-assuming what the loop nest will look like after lowering.
-
-Next, inspect memory operations. `krnl.load`, `krnl.store`, `krnl.memset`,
-tile-buffer copies, and `krnl.global` show where data is read, written,
-initialized, and stored.
-
-Finally, look for boundary operations. `krnl.entry_point` explains how the model
-will be exposed through the runtime ABI. `krnl.call` means part of the model is
-delegated to an external function. `krnl.noValue` usually corresponds to an
-optional ONNX operand.
-
-## Source Pointers
-
-The core definitions are in `src/Dialect/Krnl/Krnl.td`,
-`src/Dialect/Krnl/KrnlOps.cpp`, and `src/Dialect/Krnl/KrnlTypes.*`. The ONNX
-lowering patterns live under `src/Conversion/ONNXToKrnl`. Krnl-to-Affine
-lowering is in `src/Conversion/KrnlToAffine`, sequence lowering is in
-`src/Conversion/KrnlSeqToMemref`, and final LLVM/runtime lowering is in
-`src/Conversion/KrnlToLLVM`.
+- [Dialect definitions](https://github.com/onnx/onnx-mlir/blob/20907382691e30fd0f672774302952c8234e94e5/src/Dialect/Krnl/Krnl.td)
+- [Blocking tests](https://github.com/onnx/onnx-mlir/blob/20907382691e30fd0f672774302952c8234e94e5/test/mlir/krnl/block.mlir) show both exact and bounded final tiles.
+- [Schedule interpretation and affine lowering](https://github.com/onnx/onnx-mlir/blob/20907382691e30fd0f672774302952c8234e94e5/src/Conversion/KrnlToAffine/ConvertKrnlToAffine.cpp)
+- [From model operations to indexed loads and stores](https://github.com/onnx/onnx-mlir/blob/20907382691e30fd0f672774302952c8234e94e5/test/mlir/conversion/onnx_to_krnl/Math/Elementwise.mlir)
+- [Krnl pass definitions](https://github.com/onnx/onnx-mlir/blob/20907382691e30fd0f672774302952c8234e94e5/src/Transform/PassesKrnl.td)
+- [Runtime and LLVM lowering](https://github.com/onnx/onnx-mlir/tree/20907382691e30fd0f672774302952c8234e94e5/src/Conversion/KrnlToLLVM)

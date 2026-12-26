@@ -1,82 +1,105 @@
 # `complex` Dialect
 
-## Beginner Summary
+The point (3, 4) rotates a quarter turn counterclockwise around
+the origin. The new point is (-4, 3). You could write the rotation
+as two assignments. A signal-processing compiler may instead see a
+multiplication by the imaginary unit. Why preserve that description
+in the IR?
 
-The `complex` dialect contains operations for creating, inspecting, computing
-with, and lowering complex numbers.
+A complex number has two components that participate in **one**
+calculation. Multiplying two ordinary length-two vectors element by
+element does not implement complex multiplication. The `complex`
+dialect keeps the relationship between components explicit until a
+pass chooses a scalar expansion, a target representation or a
+library call.
 
-In MLIR, the type syntax for a complex number is the built-in type
-`complex<T>`, for example:
+## Trace a rotation by hand
+
+Represent the point as `z = x + yi`, where the square of `i` is
+-1. Multiplying by `i` gives `xi + yi² = -y + xi`. The imaginary
+part moves to the real position with its sign reversed. The real
+part becomes the new imaginary part.
+
+Here is [rotate.mlir](../examples/rotate.mlir).
 
 ```mlir
-complex<f32>
-complex<f64>
+func.func @rotate(%x: f32, %y: f32) -> (f32, f32) {
+  %z = complex.create %x, %y : complex<f32>
+  %zero = arith.constant 0.0 : f32
+  %one = arith.constant 1.0 : f32
+  %i = complex.create %zero, %one : complex<f32>
+  %rotated = complex.mul %z, %i : complex<f32>
+  %real = complex.re %rotated : complex<f32>
+  %imag = complex.im %rotated : complex<f32>
+  return %real, %imag : f32, f32
+}
 ```
 
-The `complex` dialect is the operation dialect that makes those values useful:
-it has ops like `complex.create`, `complex.re`, `complex.im`, `complex.add`,
-`complex.mul`, `complex.div`, `complex.exp`, `complex.log`, and
-`complex.sqrt`.
+The first `complex.create` pairs two runtime numbers. The second
+pairs the constants 0 and 1, making `i`. Neither operation performs
+the rotation. The product is a single SSA value. The two extraction
+operations ask for its real and imaginary components. The final
+`func.return` returns those components separately to a caller that
+expects ordinary coordinates.
 
-The important beginner idea is that complex arithmetic is not primitive on
-most final targets. It usually needs to be expanded into real arithmetic,
-math-library calls, LLVM struct operations, or target-specific calls.
+Try to mimic the computation by multiplying `[3, 4]` by `[0, 1]`
+lane by lane. You get `[0, 4]`. The missing products are precisely
+the cross-component terms that the dialect preserves.
 
-## Why This Dialect Exists
+## See the formulas the compiler chose
 
-Complex numbers appear in numerical computing, signal processing, FFTs, quantum
-simulation, scientific computing, and some ML workloads. Source languages and
-libraries often treat complex numbers as first-class values, but lower-level
-IRs and hardware usually treat them as pairs of real values.
+```bash
+mlir-opt examples/rotate.mlir --convert-complex-to-standard --canonicalize
+```
 
-The `complex` dialect gives MLIR a middle level where complex values are still
-explicit and understandable. A compiler can optimize or reason about complex
-operations before choosing a final representation.
+A general product `(x + yi)(a + bi)` has real part `xa - yb` and
+imaginary part `ya + xb`. For this example the output simplifies
+the multiplications by one. With readable names the remaining
+arithmetic is:
 
-Without this dialect, a frontend would usually lower complex values immediately
-to pairs, structs, or library calls. That loses intent early and makes it harder
-to choose the right lowering path later.
+```mlir
+%rx = arith.mulf %x, %zero : f32
+%iy = arith.mulf %y, %zero : f32
+%real = arith.subf %rx, %y : f32
+%imag = arith.addf %iy, %x : f32
+```
 
-## When It Matters
+Why are the multiplications by zero still there? In floating-point
+arithmetic infinity times zero yields NaN. A negative finite input
+times positive zero can give negative zero. Replacing every such
+product with a positive zero constant would assume properties not
+stated in this program. Our hand calculation with 3 and 4 explains
+the intended rotation; it does not justify every simplification on
+arbitrary floating-point inputs.
 
-The `complex` dialect matters when a compiler needs to preserve complex-number
-semantics across part of the MLIR pipeline.
+## Inspect the representation instead
 
-It is especially useful for:
+```bash
+mlir-opt examples/rotate.mlir --convert-complex-to-llvm --convert-to-llvm
+```
 
-- mathematical source languages with complex scalar types;
-- tensor programs whose element type is complex;
-- frontend lowering before final target decisions are known;
-- staged lowering to `arith` and `math`;
-- lowering to LLVM-compatible aggregate representation;
-- lowering selected operations to libm or AMD OCML calls;
-- lowering basic complex operations to SPIR-V-compatible vector operations.
+The direct route uses LLVM structures. Look for `llvm.insertvalue`
+into fields 0 and 1 and `llvm.extractvalue` from those same positions.
+The first pair of insertions builds the representation of `z`.
+Another pair near the return packs the two independent function
+results into one aggregate for the [calling convention](func.md).
+The layouts can look identical even though the first structure
+represents one complex number and the last represents a pair of
+results.
 
-It is usually not the final form. Most backends want real arithmetic, calls, or
-target-specific operations by the end of the pipeline.
+You may also see `llvm.mlir.poison` as an initial aggregate. Trace
+each field until it is overwritten before any use. In this example
+both fields receive real values. [Poison](ub.md) is safe here
+because the unfilled fields are never used as numerical inputs.
 
-## When To Use It
+Keep a complex operation intact while a later pass could exploit
+a conjugate, choose a scaled division algorithm or use a library
+with the required accuracy. Expand it when you need to inspect the
+individual scalar operations. For an application concerned with
+phase, include tests in different quadrants. The positive real
+axis alone cannot distinguish several sign and component mistakes.
 
-Use `complex` when the IR should still say "this is a complex number" rather
-than "this is a pair of floats that happen to be related."
-
-Good uses include:
-
-- constructing a complex value from real and imaginary parts with
-  `complex.create`;
-- extracting parts with `complex.re` and `complex.im`;
-- representing high-level complex arithmetic;
-- keeping complex transcendental functions visible until a math-library or
-  target-specific lowering decision is made;
-- using `convert-complex-to-standard`, `convert-complex-to-llvm`,
-  `convert-complex-to-libm`, `convert-complex-to-spirv`, or
-  `convert-complex-to-rocdl-library-calls`.
-
-Avoid using it after the target ABI has already decided how complex numbers
-must be represented. At that stage, use the target dialect or runtime-call form
-expected by the backend.
-
-## Core Concepts
+## Core concepts
 
 ### Complex Type
 
@@ -91,7 +114,7 @@ floating-point type:
 arithmetic and transcendental operations are defined for complex values with
 floating-point elements.
 
-### Real And Imaginary Parts
+### Real and Imaginary Parts
 
 A complex number is conceptually:
 
@@ -117,7 +140,7 @@ Many `complex` operations implement `ArithFastMathInterface` and can carry
 operation into several floating-point operations. A flag such as `nnan` or
 `ninf` may change which simplifications or lowerings are valid.
 
-### Built-In Type, Dialect Operations
+### Built-in Type, Dialect Operations
 
 The complex type itself is not a type defined by this dialect; it is a built-in
 MLIR type. The dialect owns the operations and the `#complex.number` attribute.
@@ -127,9 +150,12 @@ or consuming it is not from the `complex` dialect.
 
 ## Operations
 
-The local LLVM checkout defines 29 `complex` operations.
+::: {.op-index dialect="complex"}
+:::
 
-### Construction, Constants, And Access
+This revision defines 29 `complex` operations.
+
+### Construction, Constants, and Access
 
 | Operation | Purpose |
 | --- | --- |
@@ -169,7 +195,7 @@ formula can overflow or underflow more easily than a range-reduced algorithm.
 
 These return `i1`, not `complex<i1>`.
 
-### Exponential, Logarithmic, Power, And Roots
+### Exponential, Logarithmic, Power, and Roots
 
 | Operation | Purpose |
 | --- | --- |
@@ -185,7 +211,7 @@ These return `i1`, not `complex<i1>`.
 `complex.pow` and `complex.powi` commonly lower through `log`, `mul`, and
 `exp`, or through library calls on targets that provide them.
 
-### Trigonometric And Hyperbolic Operations
+### Trigonometric and Hyperbolic Operations
 
 | Operation | Purpose |
 | --- | --- |
@@ -237,11 +263,11 @@ The pass defaults differ:
 
 ## Transformations
 
-The Complex dialect does not have a standalone "optimize-complex" pass in this
-checkout. Its main transformations are canonicalizations, folders, and
-conversion passes.
+Choose a transformation by the information you want to preserve.
+Canonicalization recognizes related complex operations. Conversion can
+expose component arithmetic or introduce a runtime dependency.
 
-### Folding And Canonicalization
+### Folding and Canonicalization
 
 The dialect implementation includes local folds and canonicalizations such as:
 
@@ -264,20 +290,20 @@ The dialect implementation includes local folds and canonicalizations such as:
 These folds usually run through regular MLIR cleanup passes such as
 `canonicalize` and `cse`.
 
-### Inlining And Constants
+### Inlining and Constants
 
 The dialect has an inliner interface that permits Complex dialect operations to
 be inlined. It also has a constant materializer for `complex.constant`.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
-### To Standard, Arith, And Math
+### To Standard, Arith, and Math
 
 `convert-complex-to-standard` lowers complex operations into lower-level
 operations, mostly `arith`, `math`, and simpler `complex` construction and
 extraction operations that can be further rewritten.
 
-The local pattern list covers:
+The rewrite set covers:
 
 - `complex.abs`;
 - `complex.angle`;
@@ -313,7 +339,7 @@ calls to a C or device math library.
 the LLVM dialect. A complex value becomes an LLVM-compatible aggregate with real
 and imaginary fields.
 
-The local LLVM conversion patterns cover:
+The LLVM conversion patterns cover:
 
 - `complex.abs`;
 - `complex.add`;
@@ -332,7 +358,7 @@ standard/math or library-call conversions.
 ### To libm Calls
 
 `convert-complex-to-libm` rewrites supported scalar complex operations to libm
-function calls. In this checkout, it covers:
+function calls. In this revision, it covers:
 
 | Operation | f32 call | f64 call |
 | --- | --- | --- |
@@ -353,7 +379,7 @@ prefer calls over expanded formulas.
 ### To ROCDL Library Calls
 
 `convert-complex-to-rocdl-library-calls` rewrites supported complex operations
-to AMD device-library calls. In this checkout it covers:
+to AMD device-library calls. In this revision it covers:
 
 - `complex.abs` to `__ocml_cabs_f32` or `__ocml_cabs_f64`;
 - `complex.cos` to `__ocml_ccos_f32` or `__ocml_ccos_f64`;
@@ -391,7 +417,7 @@ The conversion represents complex values through converted types such as
 two-element vectors and uses SPIR-V arithmetic, GLSL sqrt, or OpenCL sqrt
 depending on the available target environment.
 
-## Example IR
+## More examples
 
 This example creates a complex number and extracts its parts:
 
@@ -425,21 +451,24 @@ func.func @phase_and_magnitude(%z: complex<f64>) -> (f64, f64) {
 }
 ```
 
-## Mental Model
+## Test a numerically fragile formula
 
-Think of `complex` as a mathematical holding area.
+For a number with real and imaginary parts both near `10^20`, its
+magnitude is near `1.414 × 10^20`, within the finite range of `f32`.
+Squaring either component in `f32` first can overflow. This is why
+a mathematically recognizable formula and a robust implementation
+are different goals. Compare an expanded magnitude with a scaled
+algorithm or a suitable library routine on large, tiny and ordinary
+components before selecting a path.
 
-At the frontend side, it keeps complex intent visible: a value is not just two
-unrelated floats; it is one complex number.
+The folding list above describes patterns implemented in this
+revision, not general algebraic licenses. For example, a complex
+logarithm chooses a branch. Adding a full turn to a phase can leave
+the exponential unchanged. Check the particular domain and required
+numerical semantics before relying on inverse identities in a
+frontend.
 
-At the backend side, the compiler must eventually choose a representation:
-expanded real arithmetic, LLVM aggregate values, libm calls, OCML calls, or
-SPIR-V-compatible vector operations.
-
-The dialect is useful because it delays that representation decision until the
-compiler has enough target information.
-
-## Gotchas
+## Common mistakes
 
 - `complex<T>` is a built-in type, not a type defined in `ComplexOps.td`.
 - Most arithmetic and math ops require floating-point complex element types.
@@ -457,23 +486,23 @@ compiler has enough target information.
 - Fast-math flags propagate into expanded floating-point operations and can
   affect correctness around NaNs and infinities.
 
-## Source Map
+## Source references
 
 Use these files in the LLVM repo when you need exact behavior:
 
 | Topic | Files |
 | --- | --- |
-| Dialect base and range enum | `mlir/include/mlir/Dialect/Complex/IR/ComplexBase.td` |
-| Operation definitions | `mlir/include/mlir/Dialect/Complex/IR/ComplexOps.td` |
-| Attribute definitions | `mlir/include/mlir/Dialect/Complex/IR/ComplexAttributes.td` |
-| Dialect and attribute implementation | `mlir/lib/Dialect/Complex/IR/ComplexDialect.cpp` |
-| Operation folding and canonicalization | `mlir/lib/Dialect/Complex/IR/ComplexOps.cpp` |
-| Conversion pass declarations | `mlir/include/mlir/Conversion/Passes.td` |
-| Shared division lowering | `mlir/lib/Conversion/ComplexCommon/DivisionConverter.cpp` |
-| Standard conversion | `mlir/lib/Conversion/ComplexToStandard/ComplexToStandard.cpp` |
-| LLVM conversion | `mlir/lib/Conversion/ComplexToLLVM/ComplexToLLVM.cpp` |
-| libm conversion | `mlir/lib/Conversion/ComplexToLibm/ComplexToLibm.cpp` |
-| ROCDL library conversion | `mlir/lib/Conversion/ComplexToROCDLLibraryCalls/ComplexToROCDLLibraryCalls.cpp` |
-| SPIR-V conversion | `mlir/lib/Conversion/ComplexToSPIRV` |
-| Dialect tests | `mlir/test/Dialect/Complex` |
-| Conversion tests | `mlir/test/Conversion/ComplexToLLVM`, `mlir/test/Conversion/ComplexToStandard`, `mlir/test/Conversion/ComplexToLibm`, `mlir/test/Conversion/ComplexToSPIRV`, `mlir/test/Conversion/ComplexToROCDLLibraryCalls` |
+| Dialect base and range enum | [`mlir/include/mlir/Dialect/Complex/IR/ComplexBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Complex/IR/ComplexBase.td) |
+| Operation definitions | [`mlir/include/mlir/Dialect/Complex/IR/ComplexOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Complex/IR/ComplexOps.td) |
+| Attribute definitions | [`mlir/include/mlir/Dialect/Complex/IR/ComplexAttributes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Complex/IR/ComplexAttributes.td) |
+| Dialect and attribute implementation | [`mlir/lib/Dialect/Complex/IR/ComplexDialect.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Complex/IR/ComplexDialect.cpp) |
+| Operation folding and canonicalization | [`mlir/lib/Dialect/Complex/IR/ComplexOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Complex/IR/ComplexOps.cpp) |
+| Conversion pass declarations | [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td) |
+| Shared division lowering | [`mlir/lib/Conversion/ComplexCommon/DivisionConverter.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ComplexCommon/DivisionConverter.cpp) |
+| Standard conversion | [`mlir/lib/Conversion/ComplexToStandard/ComplexToStandard.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ComplexToStandard/ComplexToStandard.cpp) |
+| LLVM conversion | [`mlir/lib/Conversion/ComplexToLLVM/ComplexToLLVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ComplexToLLVM/ComplexToLLVM.cpp) |
+| libm conversion | [`mlir/lib/Conversion/ComplexToLibm/ComplexToLibm.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ComplexToLibm/ComplexToLibm.cpp) |
+| ROCDL library conversion | [`mlir/lib/Conversion/ComplexToROCDLLibraryCalls/ComplexToROCDLLibraryCalls.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ComplexToROCDLLibraryCalls/ComplexToROCDLLibraryCalls.cpp) |
+| SPIR-V conversion | [`mlir/lib/Conversion/ComplexToSPIRV`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ComplexToSPIRV) |
+| Dialect tests | [`mlir/test/Dialect/Complex`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Complex) |
+| Conversion tests | [`mlir/test/Conversion/ComplexToLLVM`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/ComplexToLLVM), [`mlir/test/Conversion/ComplexToStandard`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/ComplexToStandard), [`mlir/test/Conversion/ComplexToLibm`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/ComplexToLibm), [`mlir/test/Conversion/ComplexToSPIRV`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/ComplexToSPIRV), [`mlir/test/Conversion/ComplexToROCDLLibraryCalls`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/ComplexToROCDLLibraryCalls) |

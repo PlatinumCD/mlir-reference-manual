@@ -1,80 +1,97 @@
 # CIRCT `verif` Dialect
 
-## Beginner Summary
+The [controller test](circt-fsm.md) found a bug because we remembered
+to drive `start` and `cancel` together. What if we had forgotten that
+case? We can ask the opposite question: **is there any input for which
+this controller accepts a job while cancellation is asserted?**
 
-The CIRCT `verif` dialect represents verification intent inside hardware IR.
-It gives the compiler explicit operations for assertions, assumptions, coverage
-points, formal tests, simulation tests, symbolic inputs, bounded model checking,
-equivalence checking, refinement checking, and local formal contracts.
+`verif` gives this question a place in the IR, next to the logic it
+describes. A normal MLIR verifier can check that a Boolean signal has
+the right type. It cannot infer that a high value on a wire called
+`cancel` should prevent acceptance. Someone who knows the protocol
+must say so.
 
-For a beginner, the important idea is that `verif` is not a normal hardware
-implementation dialect. Most `verif` operations are not "gates" that should
-exist in the final design. They are statements about the design: things that
-must always be true, conditions that a formal engine may assume, situations that
-should be reachable, and test harnesses that explain how the design should be
-checked. Later passes either lower these statements into SystemVerilog
-verification constructs, lower them into SMT problems, or erase/apply them after
-they have served their verification purpose.
+## Make the property independent of the implementation
 
-## Why This Dialect Exists
+[priority.mlir](../examples/circt/priority.mlir) isolates the idle
+state's acceptance logic. It has no registers. The two ports are
+ordinary one-bit module inputs, so the formal checker can choose
+either value for each.
 
-Hardware compilers need a way to carry verification information alongside the
-design being transformed. A source language may contain assertions and coverage
-checks. A compiler pass may generate a formal contract around a block. A test
-author may want to create symbolic inputs and ask a model checker to find a
-failure. If this information is represented only as comments or as backend text,
-it cannot reliably survive optimization, lowering, and analysis.
+```mlir
+hw.module @Priority(in %start: i1, in %cancel: i1) {
+  %one = hw.constant true
+  %allow = comb.xor bin %one, %cancel : i1
+  %accept = comb.and bin %start, %allow : i1
+  %conflict = comb.and bin %accept, %cancel : i1
+  %ok = comb.xor bin %conflict, %one : i1
+  verif.assert %ok : i1
+  hw.output
+}
+```
 
-The `verif` dialect solves that by making verification constructs first-class
-MLIR operations. A pass can inspect them, combine them, move them through
-lowering, convert them to another verification backend, or reject invalid forms
-before the compiler emits final output.
+The first two calculations implement the policy. XOR with one
+inverts a bit; `%accept` is true only when a request arrives and
+cancellation is low. The last two calculations express the property:
+**acceptance and cancellation must never coincide**. We do not
+recompute the expected implementation and compare it with itself.
+For example, a future design could add a capacity check and still
+satisfy this property.
 
-## When It Matters
+In a CIRCT build with JIT support, set `LIBZ3` to the path of the
+compatible Z3 shared library, not the command-line executable.
 
-Use `verif` when the IR needs to say something about correctness, not just
-implementation.
+```bash
+circt-bmc examples/circt/priority.mlir --module Priority -b 1 \
+  --shared-libs="$LIBZ3"
+```
 
-It matters when a design contains assertions that should be emitted to
-SystemVerilog, assumptions that constrain formal analysis, coverage points that
-describe useful reachable behavior, or symbolic values that stand in for
-arbitrary inputs. It also matters for compiler-generated verification tasks such
-as bounded model checking, logical equivalence checking, refinement checking, and
-contract checking.
+Expect `Bound reached with no violations!`. A bound of one suffices
+for this **stateless** fragment: there is no past that could change
+the answer. This does not prove that the full controller resets,
+finishes work, or even enters its busy state.
 
-It is especially important in CIRCT flows that target formal tools. The dialect
-connects hardware IR to LTL properties, SMT lowering, SystemVerilog assertion
-emission, and test extraction. Without it, the compiler would have to encode
-verification intent indirectly in general-purpose hardware operations, which
-would make the IR harder to analyze and easier to miscompile.
+## Break the logic, then break the test
 
-## When To Use It
+In a scratch copy, change only the acceptance calculation:
 
-Use `verif.assert` when a property must hold. Use `verif.assume` when a formal
-engine is allowed to treat a property as a precondition. Use `verif.cover` when
-you want to ask whether a situation is reachable. Use the clocked forms when the
-property should be sampled on a specific clock edge.
+```mlir
+%accept = comb.and bin %start, %one : i1
+```
 
-Use `verif.formal` to package a formal unit test. Use `verif.simulation` to
-package a simulation unit test. Use `verif.symbolic_value` to create an
-unconstrained value for formal analysis. Use `verif.contract` when you want a
-local interface-style specification with preconditions and postconditions.
+It now accepts every request. Running the checker again gives a
+counterexample like this:
 
-Use the relation-checking operations when the IR itself represents a checking
-problem. `verif.lec` asks whether two circuits are logically equivalent.
-`verif.refines` asks whether one circuit refines another. `verif.bmc` encodes a
-bounded model checking problem with explicit initialization, loop, and circuit
-regions.
+```text
+counterexample for Priority:
+cycle 0:
+  start = 0x1
+  cancel = 0x1
+Assertion can be violated!
+```
 
-Do not use `verif` as a substitute for normal hardware structure. If you want to
-build modules, wires, instances, registers, combinational logic, or memories,
-those belong in CIRCT hardware dialects such as `hw`, `comb`, `seq`, `sv`, or
-other implementation dialects. `verif` describes how those designs should be
-checked.
+That is a compact recipe for reproducing the bug in a simulator.
+Now **keep the bug** and insert `verif.assume %allow : i1` before the
+assertion. The checker reports no violations again. Why?
 
-## Core Concepts
+| start | cancel | Broken accept | Property holds? | Allowed under the new assumption? |
+|--:|--:|--:|:--|:--|
+| 0 | 0 | 0 | Yes | Yes |
+| 0 | 1 | 0 | Yes | No |
+| 1 | 0 | 1 | Yes | Yes |
+| 1 | 1 | 1 | **No** | **No** |
 
-### Assertions, Assumptions, And Coverage
+The proof is now about a host that never cancels. It tells us
+nothing about what happens when the host actually does. Remove that
+assumption. Also consider a design stuck at `accept = 0`: it satisfies
+the original assertion. To exclude it, add a separate requirement
+that a request with cancellation low is accepted in this idle
+fragment. A cover point for acceptance is a weaker but useful first
+check: it asks whether acceptance is possible at all.
+
+## Core concepts
+
+### Assertions, Assumptions, and Coverage
 
 The immediate assertion-like operations are `verif.assert`, `verif.assume`, and
 `verif.cover`.
@@ -104,25 +121,38 @@ The clocked forms are `verif.clocked_assert`, `verif.clocked_assume`, and
 edge is represented by the `ClockEdge` attribute, which can be `posedge`,
 `negedge`, or `edge`.
 
-These operations are useful when the property should be sampled on a particular
-clock rather than interpreted as an unclocked property. The
-`verify-clocked-assert-like` pass checks that the property tree does not contain
-nested `ltl.clock` or `ltl.disable` operations, because the clocked Verif op
-already supplies the single clocking context.
+In the [deadline example](../examples/circt/deadline.mlir) the
+assertion supplies the clock. The temporal rule only says which
+samples to compare. You can check that separation directly:
 
-### Messages And Reset Guards
+```bash
+circt-opt examples/circt/deadline.mlir --verify-clocked-assert-like
+```
 
-`verif.format_verilog_string` creates an `!hw.string` value using Verilog-style
-formatting. `verif.print` consumes that string and is lowered by the
-SystemVerilog conversion into display-style output. This is useful for
-diagnostics in simulation-oriented flows.
+Try replacing the assertion in a scratch copy with these two lines:
+
+```mlir
+%clocked = ltl.clock %rule, posedge %clk : !ltl.property
+verif.clocked_assert %clocked, posedge %clk : !ltl.property
+```
+
+Even though the two edges agree, the pass diagnoses the nested
+clock. Follow the operand of the assertion to the operation that
+defines it: the sampling point has been specified twice. The
+[implementation](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/lib/Dialect/Verif/Transforms/VerifyClockedAssertLike.cpp#L70)
+tests for `ltl.clock`. The diagnostic also mentions a disable
+condition, but that wording does not correspond to a second LTL
+operation in this revision. Inspect the diagnostic stream; this
+pass can print the module as well as the error.
+
+### Reset guards
 
 `verif.has_been_reset` creates an `i1` signal that becomes true only after a
 proper reset has been observed. It takes a clock, a reset signal, and an `async`
 boolean attribute. This operation is useful for disabling assertions during
 startup, before the design has reached a meaningful initialized state.
 
-### Formal And Simulation Entry Points
+### Formal and Simulation Entry Points
 
 `verif.formal` defines a formal unit test. Its body contains the hardware under
 test, symbolic values, assumptions, assertions, and covers. The op has a symbol
@@ -147,7 +177,7 @@ that exposes a failure."
 
 The symbolic value op is valid inside `verif.formal` and `hw.module`. The
 `verif-lower-symbolic-values` pass lowers it into a backend-friendly form, such
-as an external-module boundary or a SystemVerilog wire marked as symbolic for
+as a module input, an external-module boundary or a SystemVerilog wire marked as symbolic for
 Yosys-style flows.
 
 ### Contracts
@@ -175,6 +205,10 @@ regions: `init`, `loop`, and `circuit`. The conversion to SMT unrolls this
 structure into an MLIR program that asks whether the checked property can fail
 within the bound.
 
+`verif.bmc.trace` is an internal marker for reporting a named signal at
+a particular step of a counterexample. It records a value, not another
+condition the design must satisfy.
+
 `verif.lec` represents logical equivalence checking between two circuit
 regions. The two regions must have matching input and output signatures. It can
 optionally produce an `i1` result saying whether equivalence has been proven.
@@ -183,36 +217,20 @@ optionally produce an `i1` result saying whether equivalence has been proven.
 first when, for each input, the possible outputs of the second are a subset of
 the possible outputs of the first. For deterministic combinational circuits,
 this is equivalent to logical equivalence. For nondeterministic circuits,
-refinement is stricter and more informative.
+refinement allows the implementation to remove choices. A specification
+that permits either 0 or 1 can be refined by a circuit that always
+returns 0. The reverse is not true. The current operation is for
+combinational circuits, not registers or memories.
 
 `verif.yield` terminates the regions used by `verif.bmc`, `verif.lec`,
 `verif.refines`, and `verif.simulation`.
 
-## Operation Inventory
+## Operation reference
 
-| Operation | Meaning |
-| --- | --- |
-| `verif.assert` | Requires an LTL or boolean-like property to hold. |
-| `verif.assume` | Adds a property that formal checking may assume. |
-| `verif.cover` | Asks whether a property can be reached. |
-| `verif.clocked_assert` | Checks a property on a specified clock edge. |
-| `verif.clocked_assume` | Assumes a property on a specified clock edge. |
-| `verif.clocked_cover` | Covers a property on a specified clock edge. |
-| `verif.format_verilog_string` | Builds an `!hw.string` using Verilog-style formatting. |
-| `verif.print` | Prints a formatted verification or simulation message. |
-| `verif.has_been_reset` | Produces an enable-like signal after a proper reset has occurred. |
-| `verif.bmc` | Encodes a bounded model checking problem with init, loop, and circuit regions. |
-| `verif.lec` | Encodes a logical equivalence checking problem between two circuits. |
-| `verif.refines` | Encodes a refinement checking problem between two circuits. |
-| `verif.yield` | Yields values from Verif checking or test regions. |
-| `verif.formal` | Defines a formal unit test. |
-| `verif.simulation` | Defines a simulation unit test. |
-| `verif.symbolic_value` | Creates an unconstrained value for formal verification. |
-| `verif.contract` | Defines a local formal contract. |
-| `verif.require` | Defines a contract precondition. |
-| `verif.ensure` | Defines a contract postcondition. |
+::: {.op-index dialect="verif"}
+:::
 
-## Transformation And Conversion Inventory
+## Transformations and conversions
 
 | Pass | Role |
 | --- | --- |
@@ -222,7 +240,7 @@ refinement is stricter and more informative.
 | `verify-clocked-assert-like` | Validates clocked assert, assume, and cover operations. |
 | `verif-lower-tests` | Converts `verif.formal` and `verif.simulation` into top-level `hw.module` tests. |
 | `lower-contracts` | Applies contracts in modules and emits formal tests that check them. |
-| `verif-lower-symbolic-values` | Lowers `verif.symbolic_value` into blackbox instances or symbolic wires. |
+| `verif-lower-symbolic-values` | Lowers `verif.symbolic_value` into blackbox instances, symbolic wires or inputs. |
 | `simplify-assume-eq` | Replaces symbolic values that are assumed equal to other values. |
 | `strip-contracts` | Removes `verif.contract` ops by replacing them with their operands. |
 | `lower-ltl-to-core` | Converts LTL and Verif operations to Core for supported overlapping properties. |
@@ -234,7 +252,7 @@ refinement is stricter and more informative.
 The SystemVerilog path is used when verification intent should become emitted
 hardware verification code. `lower-verif-to-sv` converts `verif.assert`,
 `verif.assume`, `verif.cover`, and their clocked variants into SV property
-operations. It also lowers `verif.print` and `verif.has_been_reset` into
+operations. It also lowers `verif.has_been_reset` into
 SystemVerilog-oriented constructs. This path is natural when the output is a
 SystemVerilog design or testbench that another simulator or formal tool will
 consume.
@@ -249,73 +267,29 @@ The LTL-to-Core path is narrower. `lower-ltl-to-core` can convert LTL and Verif
 constructs to Core when the properties fit the supported form, such as
 overlapping properties without delays.
 
-## How To Read Verif IR
+## Pick a checking path
 
-A small immediate assertion looks like this:
-
-```mlir
-verif.assert %ok label "output_matches" : i1
+```bash
+circt-opt examples/circt/priority.mlir --lower-verif-to-sv
 ```
 
-Read this as: when the checker reaches this operation, `%ok` is expected to be
-true. The label gives the property a useful diagnostic name.
+Look for `sv.assert_property` on the same condition. Lowering
+preserves the obligation for a downstream tool; it does not
+discharge it. In simulation the assertion observes the input
+sequences you actually drive. A bounded checker searches the
+allowed input sequences up to its bound. Equivalence checking
+instead asks whether two implementations agree on their outputs.
+They could agree and **both** violate the cancellation rule.
 
-A guarded assertion looks like this:
+For a sequential design, write down the sampling edge, initial
+state, reset assumptions and the number of cycles a failure needs
+before interpreting any result. If the rule says “one cycle later,”
+start with [LTL](circt-ltl.md) to describe that delay.
 
-```mlir
-verif.assert %ok if %enabled label "after_reset" : i1
-```
+## Sources and tests
 
-Read this as: `%ok` only needs to hold when `%enabled` is true. A common source
-of `%enabled` is `verif.has_been_reset`.
-
-A formal test often creates symbolic inputs and checks a design instance:
-
-```mlir
-verif.formal @AdderTest {} {
-  %a = verif.symbolic_value : i8
-  %b = verif.symbolic_value : i8
-  %sum = hw.instance "dut" @Adder(a: %a: i8, b: %b: i8) -> (sum: i8)
-  %expected = comb.add %a, %b : i8
-  %ok = comb.icmp eq %sum, %expected : i8
-  verif.assert %ok label "adder_matches_comb_add" : i1
-}
-```
-
-The formal engine is free to choose `%a` and `%b`. If any choice makes `%ok`
-false, the assertion fails and the tool can report a counterexample.
-
-## What It Implies
-
-Seeing `verif` in IR means the compiler is preserving a proof, test, or
-checking problem, not merely optimizing implementation logic. Transformations
-must be careful with these operations because changing an assumption or
-assertion changes what is being verified.
-
-An assertion increases the obligations of the design. An assumption restricts
-the environment. A cover checks reachability. A symbolic value opens the search
-space. A contract states a local interface between requirements and guarantees.
-A conversion pass chooses the backend vocabulary, such as SystemVerilog
-properties or SMT formulas.
-
-For beginners, the safest mental model is this: implementation dialects say
-what hardware does; the `verif` dialect says what must be true about that
-hardware and how tools should check it.
-
-## Common Pitfalls
-
-Do not treat assumptions as harmless comments. An invalid assumption can hide a
-real bug by removing the failing behavior from the formal search space.
-
-Do not forget reset behavior. Many hardware assertions are only meaningful after
-initialization. `verif.has_been_reset` exists because simply disabling during
-reset is often not enough to cover startup and power-cycle behavior.
-
-Do not mix clocking responsibilities. If you use `verif.clocked_assert`,
-`verif.clocked_assume`, or `verif.clocked_cover`, the property should not also
-embed its own nested clock or disable structure.
-
-Do not expect every `verif` op to survive to the final output. Many are
-intermediate verification constructs. Some lower to SV, some lower to SMT, some
-lower to test modules, and some are stripped after they have been applied.
-
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/Verif/Verif.td)
+- [Passing and failing combinational checks](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/integration_test/circt-bmc/comb.mlir)
+- [Counterexample reporting](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/integration_test/circt-bmc/counterexample.mlir)
+- [Named signals at each step](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Verif/bmc-trace.mlir)
+- [Checking and applying contracts](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Verif/lower-contracts.mlir)

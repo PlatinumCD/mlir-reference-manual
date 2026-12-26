@@ -1,48 +1,87 @@
 # StableHLO `interpreter` Dialect
 
-The StableHLO `interpreter` dialect contains operations that support the StableHLO reference interpreter. It is not part of the StableHLO spec itself. Instead, it provides interpreter-only functionality for running multi-process test programs, printing runtime tensors, and recording intermediate tensor values.
+Your compiled model gives `[[11,22,33],[14,15,16]]`. You
+expected `[[11,22,33],[14,25,36]]`. The first row is perfect.
+Did the compiler broadcast the wrong bias into the second row?
+Did it index the sum incorrectly? Or did the program already
+contain the error before compilation?
 
-For a beginner, the most important distinction is this: StableHLO operations describe portable computation, while the `interpreter` dialect describes helper behavior for the reference interpreter. A `stablehlo.add` operation is part of the program being specified. An `interpreter.probe` operation is a tool for observing a value while the reference interpreter runs that program.
+The StableHLO reference interpreter gives you a second way to
+evaluate the **same input program**. Its small `interpreter`
+dialect lets you observe intermediate values and run controlled
+multi-process tests. These operations belong in the test copy
+of the program. They are not part of the portable
+[StableHLO](stablehlo-stablehlo.md) computation.
 
-This dialect matters because StableHLO needs a readable, executable reference for its semantics. Compiler developers, framework integrators, and backend authors can use the interpreter to compare expected behavior with what another runtime or compiler backend produces. The `interpreter` dialect gives that reference implementation a small amount of IR-level control without adding debugging and test machinery to the StableHLO specification.
+## Find the first difference
 
-## Operation Inventory
+Start with [channel-bias.mlir](../examples/ecosystem/channel-bias.mlir).
+The ordinary result tells us the test case reproduces the
+intended calculation. To see **where** it differs from another
+implementation, ask the instrumentation pass to insert probes:
 
-The `interpreter` dialect defines these operations:
-
-```text
-interpreter.run_parallel
-interpreter.print
-interpreter.probe
+```bash
+dir=$(mktemp -d)
+stablehlo-opt examples/ecosystem/channel-bias.mlir \
+  --interpreter-instrument-with-probe -o "$dir/traced.mlir"
+stablehlo-translate "$dir/traced.mlir" --interpret \
+  --probe-output-dir="$dir" --interpreter-print-dense \
+  --args='[dense<[[1., 2., 3.], [4., 5., 6.]]> : tensor<2x3xf32>, dense<[10., 20., 30.]> : tensor<3xf32>]'
+cat "$dir/index.csv"
 ```
 
-It also defines one helper attribute class:
+Look at `traced.mlir` before opening the files. The first
+`interpreter.probe` sits after the broadcast and feeds the
+addition. The second sits after the addition and feeds the
+return. Each probe returns its operand unchanged so it can
+occupy an existing edge in the [use-def chain](terminology/value.md).
+With NumPy installed, inspect the saved tensors in this fresh
+directory:
 
-```text
-Array of FlatSymbolRefArrayAttr
+```bash
+python3 -c 'import numpy as np, sys
+for path in sys.argv[1:]:
+    print(path, np.load(path).tolist())' "$dir"/*.npy
 ```
 
-That helper attribute is used by `interpreter.run_parallel` to hold a two-dimensional grid of function symbol references.
+| Observation | Row 0 | Row 1 |
+|---|---|---|
+| Broadcast | `[10,20,30]` | `[10,20,30]` |
+| Sum | `[11,22,33]` | `[14,25,36]` |
 
-The dialect does not define custom public types in this checkout. Its operations work with ordinary StableHLO tensor values, StableHLO tokens, tuples indirectly through surrounding StableHLO operations, and function symbol references. The runtime value model used by the interpreter is implemented in C++ classes such as `Tensor`, `Token`, `Tuple`, and `InterpreterValue`, not as separate MLIR types owned by the `interpreter` dialect.
+Now inspect the equivalent values in the other implementation.
+If its first rows match but its **second broadcast row** is
+`[10,10,10]`, the addition could be perfectly correct. Check
+the column index of the bias load. If both broadcasts match,
+compare the other input and the addresses used to write the
+sum. A fused kernel might have no intermediate array to dump.
+In that case expose the broadcast as a second function result
+in a diagnostic variant and check whether the problem survives.
 
-## The Interpreter Role
+A probe records what the reference implementation did. It
+doesn't tell you which side is right when a specification
+allows several results, as in a floating-point reduction.
+Keep the uninstrumented input for the actual backend and use
+the same argument values and element types for both runs.
+
+## Operation reference
+
+::: {.op-index dialect="interpreter"}
+:::
+
+The `programs` attribute of `interpreter.run_parallel` holds a two-dimensional grid of function symbol references.
+
+The dialect does not define custom public types in this revision. Its operations work with ordinary StableHLO tensor values, StableHLO tokens, tuples indirectly through surrounding StableHLO operations, and function symbol references. The runtime value model used by the interpreter is implemented in C++ classes such as `Tensor`, `Token`, `Tuple`, and `InterpreterValue`, not as separate MLIR types owned by the `interpreter` dialect.
+
+## The interpreter's role
 
 The StableHLO reference interpreter evaluates MLIR functions by tracking a mapping from SSA values to runtime values. Function arguments are mapped to input tensors, operations are visited in order, operands are looked up in the runtime map, and operation-specific evaluation code computes new runtime values for the results.
 
 The implementation is intentionally written for readability. For example, an elementwise operation can allocate a result tensor, iterate over result indices, read elements from operand tensors, compute a new element, and write it into the result tensor. That style is slower than a production tensor runtime, but speed is not the main goal. The interpreter is a reference for what StableHLO means.
 
-The `interpreter` dialect is the narrow set of operations that this reference engine needs beyond ordinary StableHLO. It lets the interpreter model distributed process grids, debug output, and serialized probes while still keeping those features visible as MLIR operations.
-
 ## `interpreter.run_parallel`
 
 `interpreter.run_parallel` runs a two-dimensional grid of StableHLO processes. The dimensions are replicas and partitions. Its `programs` attribute is a two-dimensional array of function symbol references, where each entry names the function to execute for one process in the grid.
-
-```mlir
-%results:2 = "interpreter.run_parallel"() {
-  programs = [[@foo], [@bar]]
-} : () -> (tensor<ui32>, tensor<ui32>)
-```
 
 The operation has variadic inputs and variadic results. Because each function in the process grid can have a different signature, the operation flattens all process inputs into one operand list and flattens all process outputs into one result list. The order is row-major over the process grid: first replica 0 partition 0, then replica 0 partition 1, and so on.
 
@@ -72,7 +111,7 @@ interpreter.print %operand : tensor<i1>
 
 It takes one tensor operand and produces no result. The evaluator prints the SSA value name followed by the tensor contents. This is useful when debugging small programs and trying to understand what the interpreter sees at a particular point.
 
-The operation is deliberately simple. It is not a logging framework, and it is not meant for collecting large amounts of data. Printing every element of a large tensor can be noisy and slow. For systematic capture of intermediate values, `interpreter.probe` is the better operation.
+For systematic capture, prefer a probe and a fresh output directory.
 
 ## `interpreter.probe`
 
@@ -108,7 +147,7 @@ When `useDebugInfo` is false, generated probes use names such as `probe1`, `prob
 
 The pass deliberately skips constants, operations with no results, and values that are not statically shaped ranked tensors. It only instruments tensor values whose element type is integer, floating-point, or complex. It does not instrument tokens, tuples, dynamically shaped tensors, string tensors, or operations with no tensor return values.
 
-This pass is important because hand-placing probes is tedious and error-prone. Instrumentation can be generated across a whole module, including operations nested inside regions such as `stablehlo.if` or `stablehlo.while`. That makes it practical to capture a broad trace of intermediate tensors.
+Instrumentation can be generated across a whole module, including operations nested inside regions such as `stablehlo.if` or `stablehlo.while`. That makes it practical to capture a broad trace of intermediate tensors.
 
 ## Interpreter API Flow
 
@@ -126,52 +165,70 @@ Before evaluation, the API may run supporting StableHLO pipelines. If the entry 
 
 The fallback mechanism handles operations that are not matched by ordinary StableHLO interpreter kernels. The default fallback recognizes the `interpreter` dialect operations, including `print`, `probe`, and `run_parallel`. The command-line translate tool also installs a fallback for StableHLO's test `check` operations so interpreter tests can assert expected results.
 
-## Command-Line Use
+## Two workers, two meanings
 
-The main command-line entry point is:
+Run [replicas.mlir](../examples/ecosystem/replicas.mlir):
 
-```text
-stablehlo-translate --interpret
+```mlir
+func.func @id() -> tensor<ui32> {
+  %id = stablehlo.replica_id : tensor<ui32>
+  return %id : tensor<ui32>
+}
+func.func @main() -> (tensor<ui32>, tensor<ui32>) {
+  %a, %b = "interpreter.run_parallel"() {
+    programs = [[@id], [@id]]
+  } : () -> (tensor<ui32>, tensor<ui32>)
+  check.expect_eq_const %a, dense<0> : tensor<ui32>
+  check.expect_eq_const %b, dense<1> : tensor<ui32>
+  return %a, %b : tensor<ui32>, tensor<ui32>
+}
 ```
 
-The translate registration loads the StableHLO dialect, the StableHLO `check` dialect, the `interpreter` dialect, `func`, and `quant`. It parses interpreter arguments from the command line, evaluates the module, and prints the results. An option can print results as dense MLIR attributes instead of the default interpreter value format.
-
-This command is central to StableHLO's own interpreter tests. A test file can define a small StableHLO function, include constants and expected checks, and then run the program through `stablehlo-translate --interpret`.
-
-The important implication is that the interpreter is not a compiler lowering target. You do not lower a production StableHLO program into `interpreter` IR. Instead, you run StableHLO through a reference evaluator, with a small helper dialect available for cases where tests need process grids, printing, or probes.
-
-## Transformations And Conversions
-
-The `interpreter` dialect has one direct transformation pass, `interpreter-instrument-with-probe`. It has no standalone dialect conversion pass in this checkout. There is no `convert-interpreter-to-llvm`, no `convert-interpreter-to-stablehlo`, and no production lowering pipeline whose goal is to erase interpreter operations into executable target code.
-
-The broader interpreter API does perform preparatory transformations before execution:
-
-```text
-dynamic entry shapes -> refined static shapes
-quantized StableHLO constructs -> primitive math-oriented form
-ordinary StableHLO program -> runtime InterpreterValue results
+```bash
+stablehlo-translate examples/ecosystem/replicas.mlir \
+  --interpret --interpreter-print-dense
 ```
 
-Those are not conversions of the `interpreter` dialect itself. They are support steps that make a StableHLO module evaluable by the reference interpreter.
+Two rows of one function each mean two replicas with one
+partition apiece. They return replica IDs 0 and 1. Change
+`programs` to `[[@id, @id]]` and **also** change the second
+expectation to zero. There are still two processes, but both
+partitions now belong to replica 0. To distinguish them, query
+`stablehlo.partition_id` instead and restore the second
+expectation to 1. This is a simulated process grid, not a
+measurement of two hardware devices.
 
-The `interpreter.probe` operation also participates in a data conversion at runtime: tensor values are serialized to NumPy `.npy` files and indexed with metadata. This is not an MLIR dialect conversion, but it is an important representation boundary for debugging and cross-runtime comparison.
+### Turning an observation into a test
 
-## When To Use It
+The six operations in StableHLO's
+[test-only `check` dialect](stablehlo-check.md)
+are helpers for this driver. They are unrelated to the
+[IREE dialect with the same namespace](iree-check.md).
 
-Use the `interpreter` dialect when working with the StableHLO reference interpreter. Use `interpreter.run_parallel` for tests that need a process grid. Use `interpreter.print` for quick, small-value debugging. Use `interpreter.probe` when you need durable intermediate tensor captures that can be compared against another runtime.
+- `check.expect_eq_const` compares a tensor to a literal;
+  `check.expect_eq` compares two computed tensors. Use these
+  for the IDs above.
+- `check.expect_almost_eq_const` and `check.expect_almost_eq`
+  permit an approximate comparison with a literal or another
+  value. Read the implementation's tolerance before depending
+  on it.
+- `check.expect_close` expresses floating-point error bounds in
+  units of representable steps, or ULPs. A one-step difference
+  near a large value need not be small in absolute units.
+- `check.expect_serialized_eq` compares against a saved value
+  identified by a probe ID. Use the index to confirm you picked
+  the intended execution of the right probe.
 
-Use `interpreter-instrument-with-probe` when you need broad instrumentation and do not want to manually place probe operations. It is especially useful when testing backend correctness, because it can capture values from nested regions as the reference interpreter executes them.
+After isolating a discrepancy, keep the smallest case that
+distinguishes the two behaviors. The grid example needs no
+model weights, no physical replicas and no arithmetic: changing
+one pair of brackets tests the interpretation of the process
+coordinates directly.
 
-Do not use the dialect to describe model semantics. The portable semantics belong in StableHLO. The `interpreter` dialect is intentionally outside the StableHLO spec, so a consumer that accepts StableHLO portable artifacts should not be expected to accept `interpreter.*` operations.
+## Sources and tests
 
-Do not treat interpreter results as performance signals. The interpreter prioritizes clarity and reference behavior. Its tensor storage, element handling, process-grid execution, and file I/O are designed for correctness and observability, not for matching an optimized runtime.
-
-## How To Read interpreter IR
-
-When you see `interpreter.run_parallel`, first inspect the `programs` grid. The shape of that attribute tells you the number of replicas and partitions. Then count the referenced functions' arguments and results to understand how the flattened operands and results are partitioned across processes.
-
-When you see `interpreter.print`, treat it as a temporary debugging side effect. It does not produce a value and should not affect tensor computation.
-
-When you see `interpreter.probe`, treat it as an identity value with a side effect. The result has the same type and runtime value as the input, but the interpreter writes the value to disk when the operation executes.
-
-The main implication is that `interpreter` IR is a testing and observation layer. It gives the StableHLO project a practical reference execution environment while keeping the StableHLO specification focused on portable computation.
+- [Dialect definitions](https://github.com/openxla/stablehlo/blob/ca898598a8bb53e81d6b79b81b8cfb2ebf78d2d3/stablehlo/reference/InterpreterOps.td)
+- [Where the automatic pass can place probes](https://github.com/openxla/stablehlo/blob/ca898598a8bb53e81d6b79b81b8cfb2ebf78d2d3/stablehlo/reference/InterpreterInstrumentWithProbe.cpp)
+- [Serialized-value checks](https://github.com/openxla/stablehlo/blob/ca898598a8bb53e81d6b79b81b8cfb2ebf78d2d3/stablehlo/tests/interpret/probe.mlir)
+- [Replica grid test](https://github.com/openxla/stablehlo/blob/ca898598a8bb53e81d6b79b81b8cfb2ebf78d2d3/stablehlo/tests/interpret/replica_id.mlir)
+- [Partition grid test](https://github.com/openxla/stablehlo/blob/ca898598a8bb53e81d6b79b81b8cfb2ebf78d2d3/stablehlo/tests/interpret/partition_id.mlir)

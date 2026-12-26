@@ -1,87 +1,114 @@
 # `dlti` Dialect
 
-## Beginner Summary
+The input module says that an index occupies 32 bits. You run
+LLVM conversion, open the result, and the function returns 64.
+The layout attribute is still right there at the top of the file.
+Which piece of information did the compiler actually use?
 
-`dlti` means Data Layout and Target Information. It is the dialect MLIR uses to
-store facts about how values are laid out in memory and what target hardware or
-runtime assumptions are in effect.
+**Data Layout and Target Information** (`dlti`) gives an IR scope a
+place to record facts about a target. A pass must also **query**
+those facts and make its decisions from them. The distinction is
+important in a compiler that runs on one machine, generates code
+for another, and may process host and device modules in the same
+compilation.
 
-Unlike dialects such as `arith` or `scf`, `dlti` is not mostly a list of
-executable operations. It is mostly a set of attributes and interfaces. Those
-attributes attach target facts to operations such as modules, functions, GPU
-modules, or other layout scopes. Analyses and lowering passes can then query
-those facts.
+## Ask a question whose answer you can see
 
-The most common beginner example is the bitwidth of the `index` type:
+In [layout.mlir](../examples/layout.mlir), `index.sizeof` returns
+the width of the index type in **bits**. The result is itself an
+index. We can inspect both the numeric answer and the type chosen
+to carry that answer.
 
 ```mlir
-module attributes {
-  dlti.dl_spec = #dlti.dl_spec<index = 32 : i32>
-} {
+module attributes {dlti.dl_spec = #dlti.dl_spec<index = 32 : i32>} {
+  func.func @width() -> index {
+    %w = index.sizeof
+    return %w : index
+  }
 }
 ```
 
-That says that, in this module's data-layout scope, `index` should be treated
-as a 32-bit type. Without such an entry, MLIR's default data layout treats
-`index` as 64-bit.
+Run these two invocations separately.
 
-## Why This Dialect Exists
+```bash
+mlir-opt examples/layout.mlir --convert-to-llvm
+mlir-opt examples/layout.mlir --convert-to-llvm=dynamic
+```
 
-Compilers need answers to target-dependent questions:
+Here is what the build used for this manual prints, with the module
+wrapper omitted.
 
-- How large is this type?
-- What ABI alignment does this type require?
-- What preferred alignment should be used?
-- How many bits does `index` have on this target?
-- What memory space is the default memory space?
-- Is the target little-endian or big-endian?
-- What target device has a specific cache size or vector width?
+| Conversion mode | Function result | Value returned |
+|---|---|---|
+| Default | `i64` | `llvm.mlir.constant(64 : i64)` |
+| Dynamic | `i32` | `llvm.mlir.constant(32 : i32)` |
 
-Those answers are not always global constants. MLIR can contain nested modules,
-device modules, kernels, or regions that target different execution contexts.
-`dlti` gives MLIR a structured way to attach these facts to the IR and to
-combine nested layout scopes safely.
+Both results are internally consistent. Only the second follows the
+layout entry for this module. To understand why, read the
+[LLVM conversion driver](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ConvertToLLVM/ConvertToLLVMPass.cpp).
+The default path constructs a reusable type converter from the
+context. The dynamic path obtains `DataLayoutAnalysis`, asks for the
+layout at or above the operation, and builds its conversion options
+using that layout.
 
-## When It Matters
+The word *dynamic* describes how the compiler prepares the conversion.
+It does not mean the compiled function queries the hardware at
+runtime. In both outputs the function returns a constant.
 
-`dlti` matters when target facts affect legality or generated code.
+## Check agreement across passes
 
-You are likely to see it when:
+Try a third command on the input.
 
-- lowering `index`-typed arithmetic to fixed-width integer arithmetic;
-- converting `memref`, `func`, `cf`, `ub`, `arith`, or other dialects to
-  `llvm`;
-- importing or exporting LLVM IR data-layout information;
-- outlining GPU kernels with a specific data layout;
-- lowering GPU code to target dialects such as `nvvm` or `rocdl`;
-- making target-aware transform decisions, such as choosing a vector width;
-- representing multi-device target information, such as CPU and GPU facts in
-  the same module.
+```bash
+mlir-opt examples/layout.mlir --convert-func-to-llvm
+```
 
-For many high-level examples, DLTI is invisible. As soon as code generation
-needs concrete sizes, alignments, pointer widths, memory spaces, or target
-metadata, it becomes important.
+The return type becomes `i32` in this build, but `index.sizeof`
+remains. There is a temporary cast to connect the two. Converting
+the signature and converting the operation that produces the answer
+are distinct responsibilities. If another pass later uses a default
+width of 64, it can create the [mismatched cast chain](terminology/type-conversion.md)
+that a cleanup cannot fix.
 
-## When To Use It
+For a reproducible target test, check a value, a signature and a
+caller. A test that only greps for `dlti.dl_spec` would have passed
+on both original outputs. A test that only checks ordinary `i32`
+arithmetic would never have asked an index-width question at all.
 
-Use `dlti` when an operation or module needs scoped target/data-layout facts
-that other analyses or lowering passes should be able to query.
+## Which facts belong together?
 
-Good uses:
+A layout fact changes the interpretation or representation of a
+type: how large the type is, how it must be aligned, or how a
+memory representation is arranged. A target preference helps a pass
+choose among legal implementations. For example, a scheduling pass
+might choose a tile size based on a cache capacity. An incorrect
+alignment assumption can break an access. A poor tile size can
+leave a valid program slow. Name the consumer and the consequences
+before adding a key.
 
-- attach a data layout specification to a module;
-- describe `index` bitwidth for lowering;
-- describe pointer or memory-space layout information for pointer-like types;
-- attach target system or target device information;
-- give transform scripts a structured way to query hardware facts;
-- preserve LLVM data-layout information during import/export.
+A device vector width of 128 bits corresponds to four 32-bit
+elements or eight 16-bit elements. If a project stores a field
+called `max_vector_op_width`, the writer and reader must agree
+whether it counts bits, bytes or elements. The key spelling alone
+cannot establish that agreement. For project-specific parameters,
+document the units, the fallback when absent and which targets
+supply the field.
 
-Avoid using `dlti` as a general dumping ground for arbitrary frontend metadata.
-It can store arbitrary key-value maps, but the best use is information that is
-really about data layout, target properties, or target-dependent transform
-decisions.
+## Respect scope when moving code
 
-## Core Concepts
+Outlining code into a [GPU module](gpu.md) changes its owner. Do
+not bring a cached layout for the enclosing CPU module along with
+the operations. Query the relevant scope again and check that any
+nested specifications are compatible as required. If the chosen
+representation changes at a host-device boundary, the code packing
+the arguments and the code unpacking them must still agree.
+
+These checks are the reason to study a dialect with no ordinary
+computation operations. A few lines of attributes can influence
+the size of every index in a function, but the evidence of that
+influence is in the **lowered uses**.
+
+## Core concepts
 
 ### Data Layout Scope
 
@@ -112,16 +139,16 @@ Each entry has a key and a value. The key can be a type, such as `index` or
 target information that still needs query semantics.
 
 ```mlir
-module attributes {
-  dlti.map = #dlti.map<
+module <{
+  dlti = #dlti.map<
     "CPU" = #dlti.map<"L1_cache_size_in_bytes" = 4096 : i32>,
     "GPU" = #dlti.map<"max_vector_op_width" = 128 : i32>
   >
-} {
+}> {
 }
 ```
 
-### Target System And Target Device Specs
+### Target System and Target Device Specs
 
 `#dlti.target_system_spec` describes a system containing one or more named
 devices. Each device maps to a `#dlti.target_device_spec`.
@@ -149,7 +176,7 @@ sizes, alignments, and `index` bitwidth.
 
 ## Operations
 
-The `dlti` dialect does not define ordinary payload operations in this checkout.
+The `dlti` dialect does not define ordinary payload operations in this revision.
 Its primary IR surface is attributes.
 
 There is one closely related transform operation:
@@ -170,7 +197,7 @@ returns the matched attribute as a transform parameter.
 Example:
 
 ```mlir
-module attributes { test.dlti = #dlti.map<"test.id" = 42 : i32> } {
+module <{dlti = #dlti.map<"test.id" = 42 : i32>}> {
   func.func private @f()
 }
 
@@ -182,10 +209,19 @@ module attributes { transform.with_named_sequence } {
       : (!transform.any_op) -> !transform.any_op
     %param = transform.dlti.query ["test.id"] at %module
       : (!transform.any_op) -> !transform.any_param
+    transform.debug.emit_param_as_remark %param, "id =" at %module
+      : !transform.any_param, !transform.any_op
     transform.yield
   }
 }
 ```
+
+Run this pair of modules with `mlir-opt --transform-interpreter`.
+The remark is `id = 42 : i32`. In this revision the query
+uses the inherent `dlti` property. Attaching a map under an
+arbitrary attribute name is not equivalent. Compare the
+[Open MPI handle selection](mpi.md) for a case where a missing
+key changes which runtime can use the generated code.
 
 The query can also use type keys:
 
@@ -295,7 +331,7 @@ Important related transformations and analyses:
 - LLVM lowering passes use data layout to decide target-dependent details such
   as index bitwidth, pointer lowering, and ABI layout.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 DLTI is normally not "lowered away" like `linalg` or `scf`. Instead, it is
 metadata consumed by conversions.
@@ -314,12 +350,12 @@ Common paths:
 
 The practical rule is:
 
-If a conversion needs to turn abstract MLIR types into concrete target-level
-types, DLTI may affect the answer.
+Check where each conversion obtains its `DataLayout` and whether an
+explicit option overrides it. Do not assume a shared default.
 
-## Example IR
+## More examples
 
-### Data Layout For `index`
+### Data Layout for `index`
 
 ```mlir
 module attributes {
@@ -333,10 +369,11 @@ module attributes {
 }
 ```
 
-This tells later lowering that `index` should be treated as 32 bits in this
-module's layout scope.
+The specification records 32 bits for `index` in this scope. A consumer
+must use the scoped layout for that choice to reach the function, as the
+opening comparison demonstrates.
 
-### Target Information For Transform Decisions
+### Target Information for Transform Decisions
 
 ```mlir
 module attributes {
@@ -353,18 +390,22 @@ module attributes {
 }
 ```
 
-A transform script can query `["CPU", "max_vector_op_width"]` or
+A [transform script](transform.md) can query `["CPU", "max_vector_op_width"]` or
 `["GPU", "max_vector_op_width"]` and choose different transformations.
 
-## Mental Model
+## A counterexample for a layout test
 
-Think of `dlti` as scoped target metadata with query semantics.
+Change the index entry to 64 and repeat the comparison. With the
+reference defaults, both modes now agree. That is a weak test of
+whether the consumer reads the specification. A useful test includes
+at least one supported nondefault value.
 
-It does not say "do this computation." It says "inside this scope, use these
-facts about the target and memory layout when deciding how computation should
-be transformed or lowered."
+The same principle applies to alignment. Testing only naturally
+aligned inputs can hide a mismatch in the caller's required
+alignment. Check the convention at the interface, not just one
+fortunate allocation.
 
-## Gotchas
+## Common mistakes
 
 - DLTI is mostly attributes, not payload operations.
 - `transform.dlti.query` is a Transform dialect op, even though it queries DLTI
@@ -381,44 +422,44 @@ be transformed or lowered."
 - If no entry is provided for `index`, MLIR's default model treats it as
   64-bit.
 
-## Source Map
+## Source references
 
 Primary DLTI files:
 
-- `mlir/include/mlir/Dialect/DLTI/DLTIBase.td`
-- `mlir/include/mlir/Dialect/DLTI/DLTIAttrs.td`
-- `mlir/include/mlir/Dialect/DLTI/DLTI.h`
-- `mlir/lib/Dialect/DLTI/DLTI.cpp`
-- `mlir/include/mlir/Dialect/DLTI/Traits.h`
-- `mlir/lib/Dialect/DLTI/Traits.cpp`
+- [`mlir/include/mlir/Dialect/DLTI/DLTIBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/DLTI/DLTIBase.td)
+- [`mlir/include/mlir/Dialect/DLTI/DLTIAttrs.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/DLTI/DLTIAttrs.td)
+- [`mlir/include/mlir/Dialect/DLTI/DLTI.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/DLTI/DLTI.h)
+- [`mlir/lib/Dialect/DLTI/DLTI.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/DLTI/DLTI.cpp)
+- [`mlir/include/mlir/Dialect/DLTI/Traits.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/DLTI/Traits.h)
+- [`mlir/lib/Dialect/DLTI/Traits.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/DLTI/Traits.cpp)
 
 Transform extension:
 
-- `mlir/include/mlir/Dialect/DLTI/TransformOps/DLTITransformOps.td`
-- `mlir/lib/Dialect/DLTI/TransformOps/DLTITransformOps.cpp`
+- [`mlir/include/mlir/Dialect/DLTI/TransformOps/DLTITransformOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/DLTI/TransformOps/DLTITransformOps.td)
+- [`mlir/lib/Dialect/DLTI/TransformOps/DLTITransformOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/DLTI/TransformOps/DLTITransformOps.cpp)
 
 Data layout infrastructure:
 
-- `mlir/docs/DataLayout.md`
-- `mlir/include/mlir/Interfaces/DataLayoutInterfaces.td`
-- `mlir/lib/Interfaces/DataLayoutInterfaces.cpp`
-- `mlir/lib/Analysis/DataLayoutAnalysis.cpp`
+- [`mlir/docs/DataLayout.md`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/docs/DataLayout.md)
+- [`mlir/include/mlir/Interfaces/DataLayoutInterfaces.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Interfaces/DataLayoutInterfaces.td)
+- [`mlir/lib/Interfaces/DataLayoutInterfaces.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Interfaces/DataLayoutInterfaces.cpp)
+- [`mlir/lib/Analysis/DataLayoutAnalysis.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Analysis/DataLayoutAnalysis.cpp)
 
 Tests:
 
-- `mlir/test/Dialect/DLTI/valid.mlir`
-- `mlir/test/Dialect/DLTI/invalid.mlir`
-- `mlir/test/Dialect/DLTI/query.mlir`
-- `mlir/test/Dialect/DLTI/roundtrip.mlir`
-- `mlir/test/Interfaces/DataLayoutInterfaces/`
+- [`mlir/test/Dialect/DLTI/valid.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/DLTI/valid.mlir)
+- [`mlir/test/Dialect/DLTI/invalid.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/DLTI/invalid.mlir)
+- [`mlir/test/Dialect/DLTI/query.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/DLTI/query.mlir)
+- [`mlir/test/Dialect/DLTI/roundtrip.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/DLTI/roundtrip.mlir)
+- [`mlir/test/Interfaces/DataLayoutInterfaces/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Interfaces/DataLayoutInterfaces)
 
 Important users:
 
-- `mlir/include/mlir/Conversion/Passes.td`
-- `mlir/lib/Conversion/ConvertToLLVM/ConvertToLLVMPass.cpp`
-- `mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp`
-- `mlir/lib/Conversion/MemRefToLLVM/MemRefToLLVM.cpp`
-- `mlir/lib/Target/LLVMIR/DataLayoutImporter.cpp`
-- `mlir/lib/Target/LLVMIR/ModuleTranslation.cpp`
-- `mlir/lib/Target/LLVMIR/Transforms/TargetToDataLayout.cpp`
-- `mlir/include/mlir/Dialect/GPU/Transforms/Passes.td`
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td)
+- [`mlir/lib/Conversion/ConvertToLLVM/ConvertToLLVMPass.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ConvertToLLVM/ConvertToLLVMPass.cpp)
+- [`mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp)
+- [`mlir/lib/Conversion/MemRefToLLVM/MemRefToLLVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/MemRefToLLVM/MemRefToLLVM.cpp)
+- [`mlir/lib/Target/LLVMIR/DataLayoutImporter.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/LLVMIR/DataLayoutImporter.cpp)
+- [`mlir/lib/Target/LLVMIR/ModuleTranslation.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/LLVMIR/ModuleTranslation.cpp)
+- [`mlir/lib/Target/LLVMIR/Transforms/TargetToDataLayout.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/LLVMIR/Transforms/TargetToDataLayout.cpp)
+- [`mlir/include/mlir/Dialect/GPU/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/GPU/Transforms/Passes.td)

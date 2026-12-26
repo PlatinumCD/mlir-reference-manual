@@ -1,0 +1,50 @@
+<script>
+document.addEventListener("DOMContentLoaded", () => {
+  const index = document.querySelector(".operation-index");
+  if (!index) return;
+  const filter = index.querySelector(".op-filter");
+  const input = filter.querySelector("input");
+  const output = filter.querySelector("output");
+  const entries = index.querySelector(".op-entries");
+  const rows = Array.from(entries.children, element => {
+    const details = element.querySelector("details");
+    const visible = Array.from(element.querySelectorAll("dt, dd > span, summary"),
+      node => node.textContent.toLowerCase()).join(" ");
+    const extra = details ? Array.from(details.querySelectorAll("span"),
+      node => node.textContent.toLowerCase()).join(" ") : "";
+    const row = { element, details, visible, extra, expandedByFilter: false };
+    details?.querySelector("summary").addEventListener("click", () => {
+      row.expandedByFilter = false;
+    });
+    return row;
+  });
+  function update() {
+    const terms = input.value.toLowerCase().trim().split(/\s+/);
+    let count = 0;
+    for (const row of rows) {
+      const missing = terms.filter(term => !row.visible.includes(term));
+      row.element.hidden = !missing.every(term => row.extra.includes(term));
+      if (!row.element.hidden) count++;
+      if (!row.details) continue;
+      // Reveal matches in a record, but leave manually opened records alone.
+      if (!row.element.hidden && missing.length && !row.details.open) {
+        row.details.open = true;
+        row.expandedByFilter = true;
+      } else if (row.expandedByFilter && (row.element.hidden || !missing.length)) {
+        row.details.open = false;
+        row.expandedByFilter = false;
+      }
+    }
+    entries.scrollTop = 0;
+    output.textContent = count + " of " + rows.length;
+  }
+  filter.hidden = false;
+  input.addEventListener("input", update);
+  function showTarget() {
+    if (location.hash === "#" + index.id) index.open = true;
+  }
+  window.addEventListener("hashchange", showTarget);
+  showTarget();
+  update();
+});
+</script>

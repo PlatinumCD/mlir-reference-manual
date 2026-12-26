@@ -1,117 +1,101 @@
 # `shape` Dialect
 
-## Beginner Summary
+A weather station reports one reading for each of three locations.
+We also have one correction for each of four hours. To apply every
+correction to every location, we want a three-by-four grid. Before
+creating twelve values the compiler has a smaller job: decide
+whether the two inputs can be combined, and derive the output shape.
 
-The `shape` dialect is MLIR's dialect for reasoning about tensor and memref
-shapes as first-class IR values.
+The `shape` dialect can express both the answer and the condition
+under which it makes sense. This matters when a frontend accepts
+several possible shapes, or when a compiler would like to perform
+validation before allocating a large result.
 
-It gives the compiler explicit operations for:
+## Work through a broadcast
 
-- Asking for the shape, rank, or extent of a value.
-- Building shapes from scalar extents.
-- Computing shape algebra such as broadcast, concat, split, min, max, and
-  number of elements.
-- Representing unknown, invalid, or partially known shape information.
-- Expressing shape constraints as compiler-visible witness values.
-- Keeping shape computation separate from payload computation.
+Store the location readings in a column of shape `[3, 1]` and the
+hourly corrections in a row of shape `[1, 4]`. For broadcasting,
+align the axes from the right. Two aligned extents are compatible
+if they agree or one is 1. Missing leading axes behave like ones.
 
-Think of `shape` as the dialect for the question "what will the shape of this
-value be?" It is not a tensor compute dialect. It is a dialect for describing,
-checking, simplifying, and lowering shape calculations.
+| Axis | Readings | Corrections | Result | Which input repeats? |
+|---|---|---|---|---|
+| Locations | 3 | 1 | 3 | The row of corrections |
+| Hours | 1 | 4 | 4 | Each location reading |
 
-## Why This Dialect Exists
+An output coordinate (2, 3) uses the reading at (2, 0) and the
+correction at (0, 3). Notice that we have calculated no temperatures.
+We have only established the indexing needed for a possible
+elementwise computation.
 
-Dynamic shapes are one of the hardest parts of a compiler IR.
+Here is [grid.mlir](../examples/grid.mlir). A `tensor<2xindex>`
+in this function stores **two extents**. It does not contain the
+twelve entries of the final grid.
 
-Consider a tensor operation whose result shape depends on input dimensions:
-
-```text
-result shape = broadcast(shape_of(lhs), shape_of(rhs))
+```mlir
+func.func @grid() -> tensor<2xindex> {
+  %a = shape.const_shape [3, 1] : tensor<2xindex>
+  %b = shape.const_shape [1, 4] : tensor<2xindex>
+  %ok = shape.cstr_broadcastable %a, %b : tensor<2xindex>, tensor<2xindex>
+  %grid = shape.assuming %ok -> tensor<2xindex> {
+    %out = shape.broadcast %a, %b : tensor<2xindex>, tensor<2xindex> -> tensor<2xindex>
+    shape.assuming_yield %out : tensor<2xindex>
+  }
+  return %grid : tensor<2xindex>
+}
 ```
 
-The compiler may need to know that result shape before it has lowered the
-actual tensor computation. It may also need to prove that the broadcast is
-valid, preserve a shape formula across dialect conversion, or lower the formula
-to runtime code later.
+`shape.cstr_broadcastable` produces a **witness**. The witness is
+passed to `shape.assuming`, whose region may rely on compatibility.
+The broadcast computes the extents and `shape.assuming_yield` sends
+them out of the region. There is no else region offering a default
+shape. This is a requirement on the computation, not a decision
+between two acceptable results.
 
-The `shape` dialect provides a common language for that work. Without it, every
-high-level dialect would need its own private representation for ranks,
-dimensions, shape functions, dynamic shape checks, and invalid shape
-propagation.
+## Prove a requirement or emit a check
 
-The dialect is also useful because it distinguishes several related ideas that
-beginners often collapse into one:
-
-- A `!shape.shape` can be unknown, partially known, or invalid.
-- A `!shape.size` is a dimension-like scalar that can also be unknown or
-  invalid.
-- A `tensor<?xindex>` extent tensor is a concrete runtime list of extents and
-  is assumed to be error-free.
-- A `!shape.witness` is not data. It is a proof-like token that carries the
-  fact that a constraint is satisfied.
-- A `!shape.value_shape` couples a payload value with shape knowledge about
-  that value.
-
-Those distinctions let MLIR model shape reasoning before deciding how much of
-it becomes runtime code.
-
-## When It Matters
-
-The `shape` dialect matters whenever a pipeline has dynamic dimensions and
-needs shape information to stay explicit.
-
-It commonly appears around:
-
-- Shape inference for tensor-producing operations.
-- Runtime checks for shape compatibility.
-- Broadcasting and elementwise operation result-shape calculation.
-- Reified result shapes from higher-level dialects.
-- Dynamic rank or dynamic extent manipulation.
-- Lowering shape calculations to `arith`, `tensor`, `scf`, `cf`, and asserts.
-- Temporarily outlining shape computation so other passes can operate on the
-  main payload IR.
-
-A typical high-level flow looks like this:
-
-```text
-higher-level tensor dialect
-  -> reify result shapes with shape.shape_of / shape.with_shape
-  -> simplify and canonicalize shape computations
-  -> optionally outline-shape-computation
-  -> shape-to-shape-lowering
-  -> convert-shape-to-std / convert-shape-constraints
-  -> arith + tensor + scf + cf
+```bash
+mlir-opt examples/grid.mlir --canonicalize
 ```
 
-The important point is that `shape` often lives between semantic tensor
-dialects and executable control-flow or scalar dialects.
+The output contains `shape.const_shape [3, 4]` and a return. Both
+inputs were known, so the compatibility proof and the computation
+could happen during compilation.
 
-## When To Use It
+Change the first shape to `[3, 2]`. Leave the second at `[1, 4]`.
+The last axes now disagree and neither is one. The two **types**
+remain `tensor<2xindex>`, so checking ranks and element types alone
+would miss the error. This build leaves the constraint in place
+under canonicalization. Ask explicitly for runtime checks.
 
-Use the `shape` dialect when the IR needs to compute, compare, refine, or check
-shapes explicitly.
+```bash
+mlir-opt examples/grid.mlir --convert-shape-constraints --canonicalize
+```
 
-Use it for:
+On that modified input, look for `shape.is_broadcastable` followed
+by `cf.assert`. The predicate computes an ordinary boolean; the
+assertion enforces it. If the shapes arrive at runtime and a failed
+check should produce a recoverable error, branch on the predicate
+and implement that error path instead. An assertion that aborts is
+a different interface to the user.
 
-- Querying the shape of a tensor or other shaped value.
-- Computing extents, ranks, and element counts.
-- Representing shape formulas before lowering them to loops or scalar code.
-- Expressing broadcasting rules.
-- Capturing runtime shape assertions.
-- Associating computed shape information with a value.
-- Writing shape functions that describe the result shape of another operation.
+## Choose the simplest representation that works
 
-Do not use it as the primary representation for tensor element computation.
-`shape` tells you about sizes and compatibility. Tensor contents still belong
-in dialects such as `tensor`, `linalg`, `tosa`, `arith`, or target-specific
-dialects.
+If all you need is the length of an existing tensor dimension, use
+`tensor.dim`. If a result's length is the sum of two input lengths,
+a pair of queries and an addition can be enough. The
+[shape inference walkthrough](terminology/shape-inference.md) shows
+how to derive that expression without materializing the result.
 
-Also do not keep `shape` too late in a pipeline if you are producing executable
-code. Witnesses, constraints, and shape functions are compiler abstractions;
-they must eventually fold away, become assertions, or lower to ordinary
-runtime computations.
+Use shape operations when relationships between several shapes,
+witnesses or the possibility of an invalid shape are important to
+the next pass. Use an extent tensor when the program needs ordinary
+integer extents and the validation policy has already handled
+invalid states. Erasing constraints because the target cannot
+represent witnesses is only correct when another part of the
+pipeline discharges the same obligation.
 
-## Core Concepts
+## Core concepts
 
 ### Shape Values
 
@@ -136,7 +120,7 @@ The Shape dialect documentation describes printed examples like:
 [invalid]
 ```
 
-The key beginner idea is that `!shape.shape` is richer than a runtime tensor of
+`!shape.shape` carries more information than a runtime tensor of
 extents. It can carry unknown and invalid states directly.
 
 ### Size Values
@@ -189,7 +173,7 @@ the payload value. This is useful when a compiler has computed shape
 information for an operation result and wants to keep that information attached
 without immediately changing the payload computation.
 
-### Unknown Versus Invalid
+### Unknown versus Invalid
 
 Unknown and invalid are different.
 
@@ -215,7 +199,10 @@ out of the main IR and record how they relate to payload values.
 
 ## Operations
 
-### Constants And Construction
+::: {.op-index dialect="shape"}
+:::
+
+### Constants and Construction
 
 `shape.const_shape` creates a constant shape or constant extent tensor.
 
@@ -297,7 +284,7 @@ information when operands contradict each other.
 `shape.shape_eq` returns an `i1` indicating whether one or more shapes or
 extent tensors are equal.
 
-### Constraints And Assumptions
+### Constraints and Assumptions
 
 `shape.cstr_eq` creates a witness that all input shapes are equal.
 
@@ -318,7 +305,7 @@ results.
 These operations are not intended to survive to final executable IR. They are a
 structured way to say "this code depends on these shape facts."
 
-### Shape Functions And Regions
+### Shape Functions and Regions
 
 `shape.func` defines a shape function.
 
@@ -332,7 +319,7 @@ reduces them with a region.
 
 `shape.yield` yields values from `shape.reduce` or `shape.function_library`.
 
-### Value And Shape Pairing
+### Value and Shape Pairing
 
 `shape.with_shape` returns a `!shape.value_shape` by pairing an operand value
 with explicit shape information.
@@ -350,7 +337,7 @@ testing and debugging, not as a stable part of production lowering.
 
 ## Transformations
 
-### Canonicalization And Folding
+### Canonicalization and Folding
 
 Many Shape operations have folders or canonicalizers.
 
@@ -383,8 +370,9 @@ conversion would be difficult.
 
 `remove-shape-constraints` is a function pass.
 
-It replaces `cstr_` operations with a true witness. This is useful in pipelines
-that want to erase shape constraints rather than lower them to runtime checks.
+It replaces constraint operations with a true witness. Use it only when
+prior reasoning or a separately enforced input contract justifies those
+assumptions. It does not prove them.
 
 This is a semantic choice. Removing constraints means the compiler is no
 longer preserving those runtime assertions.
@@ -398,7 +386,7 @@ convert to ordinary scalar and control-flow dialects, especially Arith-related
 lowering. It is a preparation pass for later conversion, not a final lowering
 by itself.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 ### `convert-shape-to-std`
 
@@ -453,9 +441,9 @@ canonicalize shape computations
 The exact order depends on whether constraints should become runtime asserts or
 be erased.
 
-## Example IR
+## More examples
 
-### Querying Rank And Extent
+### Querying Rank and Extent
 
 ```mlir
 func.func @rank_and_extent(%arg0: tensor<?x4xf32>, %i: index)
@@ -471,7 +459,7 @@ func.func @rank_and_extent(%arg0: tensor<?x4xf32>, %i: index)
 This example asks MLIR to materialize the tensor shape as an extent tensor,
 then query the rank and one selected extent.
 
-### Broadcasting Under A Witness
+### Broadcasting Under a Witness
 
 ```mlir
 func.func @broadcast(%a: tensor<2xindex>, %b: tensor<2xindex>)
@@ -490,7 +478,7 @@ func.func @broadcast(%a: tensor<2xindex>, %b: tensor<2xindex>)
 The witness says the broadcast is valid. The region computes the broadcasted
 shape under that assumption.
 
-### Attaching A Computed Shape To A Value
+### Attaching a Computed Shape to a Value
 
 ```mlir
 func.func @attach(%value: tensor<?xf32>, %n: index) -> tensor<?xf32> {
@@ -521,34 +509,19 @@ func.func @num_elements(%shape: tensor<?xindex>) -> index {
 This is the explicit form of multiplying all extents in a shape. The
 `convert-shape-to-std` pass lowers this structure to an `scf.for` loop.
 
-## Mental Model
+## Check the empty case
 
-The Shape dialect is a small symbolic system embedded in MLIR.
+Predict the broadcast of `[0, 1]` and `[1, 4]`. The first axis
+compares zero with one. The nonsingleton extent is zero, so the
+result is `[0, 4]` and there are no elements. Taking the maximum
+of the two extents on every axis would incorrectly create a row.
 
-It lets the compiler say:
+Compare this with `[]`, a shape with no axes. That is a scalar with
+one element, not an empty vector. The product of an empty list of
+extents starts and ends at one. The reduction example above makes
+this convention visible in its initial accumulator.
 
-```text
-Here is the shape formula.
-Here are the constraints that make the formula valid.
-Here is where payload IR depends on those shape facts.
-Later, decide whether to fold, assert, erase, outline, or lower it.
-```
-
-For beginners, the most useful split is:
-
-- `shape.shape_of`, `shape.rank`, `shape.get_extent`, and `shape.dim` ask
-  questions about shapes.
-- `shape.from_extents`, `shape.const_shape`, and `shape.to_extent_tensor`
-  convert between shape representations.
-- `shape.broadcast`, `shape.concat`, `shape.split_at`, `shape.meet`, and
-  `shape.any` compute new shapes.
-- `shape.cstr_*`, `shape.assuming*`, and `!shape.witness` express facts that
-  must hold.
-- `shape.with_shape`, `shape.value_of`, `shape.func`, and
-  `shape.function_library` preserve shape knowledge across larger compiler
-  transformations.
-
-## Gotchas
+## Common mistakes
 
 `!shape.shape` and `tensor<?xindex>` are not the same thing. An extent tensor is
 an ordinary runtime tensor of extents and cannot represent invalid shape
@@ -577,39 +550,42 @@ the pipeline's purposes.
 witnesses. Use `convert-shape-constraints` instead when runtime assertions must
 be preserved.
 
-## Source Map
+## Source references
 
 Important local source files:
 
-- `mlir/include/mlir/Dialect/Shape/IR/ShapeBase.td` defines the dialect and
+- [`mlir/include/mlir/Dialect/Shape/IR/ShapeBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Shape/IR/ShapeBase.td) defines the dialect and
   core types: `!shape.shape`, `!shape.size`, `!shape.value_shape`, extent
   tensors, and `!shape.witness`.
-- `mlir/include/mlir/Dialect/Shape/IR/ShapeOps.td` defines the Shape dialect
+- [`mlir/include/mlir/Dialect/Shape/IR/ShapeOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Shape/IR/ShapeOps.td) defines the Shape dialect
   operations.
-- `mlir/lib/Dialect/Shape/IR/Shape.cpp` implements parsing, verification,
+- [`mlir/lib/Dialect/Shape/IR/Shape.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Shape/IR/Shape.cpp) implements parsing, verification,
   folding, canonicalization hooks, and operation behavior.
-- `mlir/lib/Dialect/Shape/IR/ShapeCanonicalization.td` contains declarative
+- [`mlir/lib/Dialect/Shape/IR/ShapeCanonicalization.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Shape/IR/ShapeCanonicalization.td) contains declarative
   canonicalization patterns.
-- `mlir/include/mlir/Dialect/Shape/Transforms/Passes.td` declares
+- [`mlir/include/mlir/Dialect/Shape/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Shape/Transforms/Passes.td) declares
   `outline-shape-computation`, `remove-shape-constraints`, and
   `shape-to-shape-lowering`.
-- `mlir/lib/Dialect/Shape/Transforms/OutlineShapeComputation.cpp` implements
+- [`mlir/lib/Dialect/Shape/Transforms/OutlineShapeComputation.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Shape/Transforms/OutlineShapeComputation.cpp) implements
   shape-computation outlining.
-- `mlir/lib/Dialect/Shape/Transforms/RemoveShapeConstraints.cpp` implements
+- [`mlir/lib/Dialect/Shape/Transforms/RemoveShapeConstraints.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Shape/Transforms/RemoveShapeConstraints.cpp) implements
   constraint removal.
-- `mlir/lib/Dialect/Shape/Transforms/ShapeToShapeLowering.cpp` implements
+- [`mlir/lib/Dialect/Shape/Transforms/ShapeToShapeLowering.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Shape/Transforms/ShapeToShapeLowering.cpp) implements
   Shape-to-Shape preparation for later lowering.
-- `mlir/include/mlir/Conversion/Passes.td` declares `convert-shape-to-std` and
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td) declares `convert-shape-to-std` and
   `convert-shape-constraints`.
-- `mlir/lib/Conversion/ShapeToStandard/ShapeToStandard.cpp` implements general
+- [`mlir/lib/Conversion/ShapeToStandard/ShapeToStandard.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ShapeToStandard/ShapeToStandard.cpp) implements general
   Shape-to-standard lowering.
-- `mlir/lib/Conversion/ShapeToStandard/ConvertShapeConstraints.cpp` implements
+- [`mlir/lib/Conversion/ShapeToStandard/ConvertShapeConstraints.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ShapeToStandard/ConvertShapeConstraints.cpp) implements
   shape constraint lowering to assertions.
-- `mlir/test/Dialect/Shape/` contains parser, verifier, canonicalization, and
+- [`mlir/test/Dialect/Shape/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Shape) contains parser, verifier, canonicalization, and
   transform tests for the dialect.
-- `mlir/test/Conversion/ShapeToStandard/` contains conversion tests.
+- [`mlir/test/Conversion/ShapeToStandard/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/ShapeToStandard) contains conversion tests.
 
-Generated operation documentation for this checkout lists these 40 operations:
+The 40 operations are grouped below.
+
+<details>
+<summary>Names in this group (40)</summary>
 
 ```text
 shape.add
@@ -653,3 +629,5 @@ shape.value_of
 shape.with_shape
 shape.yield
 ```
+
+</details>

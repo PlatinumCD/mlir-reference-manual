@@ -1,51 +1,94 @@
 # CIRCT `datapath` Dialect
 
-The CIRCT `datapath` dialect models arithmetic datapath structures used during hardware synthesis. It is about how to build efficient arithmetic circuits, not just what arithmetic result should be computed.
+A multiplier produces a number. The next adder immediately takes it
+apart into bits and carries again. If the only consumer of the
+product is that adder, could we finish both calculations with **one**
+carry propagation?
 
-For a beginner, the central idea is carry propagation. A normal addition eventually needs carries to ripple or propagate through bit positions. That can be expensive if a design repeatedly commits to carry-propagate adders too early. The `datapath` dialect exposes intermediate arithmetic structures such as partial products and compressor trees so the compiler can defer carry propagation and build better arithmetic hardware.
+This question comes up in dot products, filters and address arithmetic.
+[Comb](circt-comb.md) gives the compiler a multiplication and an
+addition. `datapath` gives it a way to move the boundary between
+them. Several wires together represent one number. While they are in
+that form, the compiler can combine another term with them without
+first computing all the bits of the product.
 
-The local checkout defines three `datapath` operations: `datapath.compress`, `datapath.partial_product`, and `datapath.pos_partial_product`. The dialect has no custom types or attributes in this checkout. Its operations use hardware integer bitvectors from the surrounding CIRCT type system.
+## Multiply five by seven, then add three
 
-## When Datapath Is Important
+[mac.mlir](../examples/circt/mac.mlir) is a four-bit multiply-add.
+It wraps; there is no saturation or overflow port.
 
-`datapath` is important in synthesis-oriented flows, especially when arithmetic expressions should become efficient gate-level structures instead of naive chains of `comb.add` and `comb.mul`.
+```mlir
+hw.module @Mac(in %a: i4, in %b: i4, in %c: i4, out y: i4) {
+  %p = comb.mul %a, %b : i4
+  %sum = comb.add %p, %c : i4
+  hw.output %sum : i4
+}
+```
 
-Use this dialect when you need to answer questions like:
+The mathematical result for `a = 5`, `b = 7`, `c = 3` is 38. The
+hardware owes us the low four bits, `0110`. Start with the pencil and
+paper multiplication. Each set bit in `b = 0111` contributes one
+shifted copy of `a = 0101`:
 
-- Has a multi-input addition been converted into a compressor tree?
-- Has a multiplication been split into partial products?
-- Is a result still in carry-save form, with final carry propagation delayed?
-- Can adjacent arithmetic operations be fused into a larger datapath block?
-- Is the compiler optimizing for shorter arithmetic delay, possibly at the cost of more area?
-- Has datapath IR been lowered back to ordinary `comb` gates or to SMT constraints?
+| Contribution | As an integer | Bits retained |
+|:--|--:|:--|
+| Bit 0 | 5 | `0101` |
+| Bit 1 | 10 | `1010` |
+| Bit 2 | 20 | `0100` |
+| Bit 3 | 0 | `0000` |
+| Addend | 3 | `0011` |
 
-You usually do not write `datapath` by hand. You inspect it when a synthesis flow has converted ordinary combinational arithmetic into a more implementation-aware form.
+Adding those last-column values gives 22. Losing 16 from the third row
+is harmless: both 22 and 38 have remainder 6 on division by 16. This
+is one possible set of rows, not a promise about how a multiplier must
+generate them. The invariant is their **sum modulo 16**.
 
-## Why It Is Needed
+## Find the adder that went away
 
-The `comb` dialect can say "add these values" or "multiply these values." That is the right abstraction for logical hardware behavior, but it does not expose all implementation choices. A multiplier, for example, is often implemented in three conceptual stages:
+```bash
+circt-opt examples/circt/mac.mlir --convert-comb-to-datapath -o rows.mlir
+circt-opt rows.mlir --canonicalize -o joined.mlir
+```
 
-1. Generate partial products.
-2. Reduce those partial products with a compressor tree into a carry-save representation.
-3. Use a final carry-propagate adder.
+In `rows.mlir`, look for four results of one `datapath.partial_product`.
+A `datapath.compress` turns those four rows into two. A `comb.add`
+combines the two results, then a second add brings in `c`. In
+`joined.mlir`, the arithmetic after the partial products has this shape:
 
-If the compiler lowers every multiply and add independently, it may insert carry-propagate adders between operations that could have stayed in carry-save form. The `datapath` dialect makes those intermediate forms explicit so optimizations can combine them.
+```mlir
+%r:2 = datapath.compress %p#0, %p#1, %p#2, %p#3, %c : i4 [5 -> 2]
+%y = comb.add bin %r#0, %r#1 : i4
+```
 
-The implication is that `datapath` operations are closer to generators or arithmetic implementation promises than to ordinary user-level math operations. They preserve enough structure for later lowering to choose compressor trees, AND arrays, Booth partial-product arrays, or SMT encodings.
+Read `%p#2` as result number two of a multi-result operation, not
+bit two of the product. Similarly the two outputs of the compressor
+are **not** high and low halves. You add them; concatenating them
+would be a different circuit. For a concrete picture, a single column
+with three set bits can emit one bit here and one carry in the next
+column: `1 + 1 + 1 = 1 + 2`. Each column can do that work without
+waiting for the column to its right. The final adder resolves the
+remaining carries.
 
-## Types And Attributes
+Try adding a second output port that exposes `%p` as well as
+`%sum`. You now owe a consumer the actual product. The compiler
+may share or duplicate logic, but it cannot send that consumer one
+arbitrary row. This is why the uses of an intermediate value matter
+as much as the operations that produced it.
 
-The dialect does not define custom types or attributes in this checkout.
+## Types and attributes
+
+The dialect does not define custom types or attributes in this revision.
 
 All three operations use `HWIntegerType`, meaning hardware integer bitvectors such as `i8`, `i16`, or `i32`. The operations generally require operands and results to have the same type. That uniform width matters because compressor trees and partial product rows are represented as rows of same-width bitvectors.
 
-## Operation Inventory
+## Operation reference
 
-The local `datapath` dialect defines three operations.
+::: {.op-index dialect="datapath"}
+:::
 
 ### `datapath.compress`
 
-`datapath.compress` reduces several same-width bitvectors to a smaller number of same-width bitvectors. The result is a redundant carry-save style representation: summing the results should equal summing the inputs, but the results have not yet been collapsed into one carry-propagated value.
+`datapath.compress` reduces several same-width bitvectors to a smaller number of same-width bitvectors. The result is a redundant carry-save style representation: the two sums agree modulo the row width's power of two, but the results have not yet been collapsed into one carry-propagated value.
 
 Example:
 
@@ -83,7 +126,7 @@ Example:
 
 Read this as "produce partial products for multiplying a carry-save-like sum by another operand." The implementation can encode `(a + b)` using carry and save terms and then build partial products from that representation.
 
-## Canonicalization And Local Transformations
+## Canonicalization and Local Transformations
 
 The dialect has several canonicalization patterns. These are not separate named passes, but they run when canonicalization or greedy rewriting asks the operations for their simplifications.
 
@@ -95,55 +138,47 @@ For `datapath.pos_partial_product`, canonicalization can reduce the number of ge
 
 These patterns show the purpose of the dialect: it is not just a container for arithmetic nodes. It is a place where arithmetic structure can be reorganized before final gate-level lowering.
 
-## Transformations And Conversions
+## Transformations and conversions
 
 The Datapath dialect has one dialect-owned transform pass and three important conversion passes.
 
-`datapath-reduce-delay` rewrites arithmetic patterns to reduce delay, potentially increasing area. It can replicate logic to expose carry-save values. The local implementation includes patterns for nested adds, muxes whose arms contain adds, and unsigned comparisons over add expressions. For example, it can turn an add of nested adders into a `datapath.compress` followed by a two-input `comb.add`. It can also restructure a mux of additions into additions of muxes, making more operands available to a compressor.
+`datapath-reduce-delay` rewrites arithmetic patterns to reduce delay, potentially increasing area. It can replicate logic to expose carry-save values. The implementation includes patterns for nested adds, muxes whose arms contain adds, and unsigned comparisons over add expressions. For example, it can turn an add of nested adders into a `datapath.compress` followed by a two-input `comb.add`. It can also restructure a mux of additions into additions of muxes, making more operands available to a compressor.
 
 `convert-comb-to-datapath` lowers selected `comb` arithmetic into `datapath`. A multi-input `comb.add` becomes `datapath.compress` plus a final two-input `comb.add`. A two-input `comb.mul` becomes `datapath.partial_product` followed by a sum of the partial product rows. The pass also uses the standard `comb` subtraction-to-add conversion, so subtraction can feed compressor-style arithmetic. Two-input `comb.add` operations remain legal because they represent the final carry-propagate adder.
 
 `convert-datapath-to-comb` lowers `datapath` operations back to ordinary `comb` and `hw` operations. `datapath.compress` can lower either to a simple variadic `comb.add` plus zeros, if the `lower-compress-to-add` option is set, or to a concrete compressor tree built from gate-level `comb` operations. The compressor-tree path can use timing information when the `timing-aware` option is enabled. `datapath.partial_product` lowers to an AND array, a square-optimized AND array, or a Booth array. The `lower-partial-product-to-booth` option forces Booth lowering. `datapath.pos_partial_product` lowers through an AND-array-style construction for `(a + b) * c`.
 
-`convert-datapath-to-smt` lowers Datapath operations into SMT constraints. It does not need to construct the exact gate implementation. Instead, it creates fresh SMT variables for the result rows and asserts the mathematical relationship: compressor results sum to compressor inputs, partial-product rows sum to `a * b`, and positive partial-product rows sum to `(a + b) * c`. This is useful for verification-oriented flows.
+`convert-datapath-to-smt` lowers Datapath operations into SMT constraints. It does not need to construct the exact gate implementation. Instead, it creates fresh SMT variables for the result rows and asserts the mathematical relationship: compressor results sum to compressor inputs, partial-product rows sum to `a * b`, and product-of-sum rows sum to `(a + b) * c`. This is useful for verification-oriented flows.
 
-## What It Implies
+## Check every input, then ask about timing
 
-Seeing `datapath.compress` means the IR is carrying a multi-row sum in a redundant representation. The rows still need to be reduced or finally added, but the compiler has not committed to one carry-propagate result yet.
-
-Seeing `datapath.partial_product` means a multiplication has been split into rows. The next thing to look for is whether those rows feed `datapath.compress` or a wide `comb.add`.
-
-Seeing `datapath.pos_partial_product` means the compiler has recognized a multiply by a sum and is trying to keep the addend side in a form that avoids early carry propagation.
-
-Seeing `datapath-reduce-delay` in a pipeline means the compiler is willing to trade area for shorter delay. That pass may replicate logic that a pure area-oriented flow would prefer to keep shared.
-
-Seeing `convert-datapath-to-comb` means Datapath is being erased into implementable hardware operations. Seeing `convert-datapath-to-smt` means the compiler is preserving Datapath semantics for proof rather than producing gates.
-
-## How To Read Datapath IR
-
-Start with row counts. In `datapath.compress`, the syntax `[N -> M]` says how many rows enter and how many rows leave. A `[5 -> 2]` compressor is reducing five rows to two carry-save rows.
-
-Next, trace whether the rows are immediately summed by `comb.add`. A common pattern is:
-
-```mlir
-%c:2 = datapath.compress %a, %b, %d, %e : i8 [4 -> 2]
-%sum = comb.add %c#0, %c#1 : i8
+```bash
+circt-opt joined.mlir --convert-datapath-to-comb -o mac-hw.mlir
+firtool mac-hw.mlir --format=mlir --verilog --strip-debug-info \
+  --lowering-options=svVarDeclStyle=logic -o Mac.sv
+iverilog -g2012 -s tb -o mac-sim Mac.sv examples/circt/mac-tb.sv
+vvp mac-sim
 ```
 
-The `comb.add` is the final carry-propagate step. If more arithmetic can be folded into the compressor before that point, the compiler may still improve the datapath.
+The [testbench](../examples/circt/mac-tb.sv) checks all 4,096 triples
+of ordinary four-bit inputs. It compares the result with
+`(x * z + addend) % 16` and reports the first mismatch. Expect
+`PASS: all 4096 triples`. No clock is involved. The delay in the
+testbench lets combinational simulation settle; it tells you nothing
+about silicon speed.
 
-For multiplication, read `datapath.partial_product` as row generation and `datapath.compress` as row reduction. The final `comb.add` converts the carry-save result into the normal value.
+One fewer addition in the intermediate representation is a reason
+to **measure** timing, not a timing result. Compare mapped area and
+the critical path under the same constraints. A technology mapper
+might already recognize the original multiply-add, or use a
+dedicated block that the decomposed circuit no longer matches. If
+you need a register between operations to meet timing, that changes
+latency and belongs in the [pipeline](circt-pipeline.md) discussion.
 
-## Minimal Example
+## Sources and tests
 
-This is the example from the Datapath rationale: multiply and add without committing to a carry-propagate adder between the two operations.
-
-```mlir
-%pp:4 = datapath.partial_product %a, %b
-  : (i4, i4) -> (i4, i4, i4, i4)
-%cs:2 = datapath.compress %pp#0, %pp#1, %pp#2, %pp#3, %c : i4 [5 -> 2]
-%out = comb.add %cs#0, %cs#1 : i4
-```
-
-Read it as "generate partial products for `a * b`, include `c` in the same compressor tree, and only then perform the final add." The important optimization is that the compiler avoids computing `a * b` as a completed carry-propagated result before adding `c`.
-
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/Datapath/Datapath.td)
+- [Arithmetic to rows](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/CombToDatapath/comb-to-datapath.mlir)
+- [Rows to concrete logic](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/DatapathToComb/datapath-to-comb.mlir)
+- [Which rows may be combined](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Datapath/canonicalization.mlir)
+- [Rewrites that trade area for delay](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Datapath/datapath-reduce-delay.mlir)

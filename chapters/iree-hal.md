@@ -1,125 +1,107 @@
 # IREE `hal` Dialect
 
-The IREE `hal` dialect models the Hardware Abstraction Layer used by IREE to talk to devices, queues, buffers, command buffers, executable binaries, synchronization objects, and runtime configuration. The dialect description calls it a Vulkan-like model with the graphics parts removed. That is a good beginner mental model: HAL is the compiler IR for "how this program will use a device" rather than "what tensor algebra does this model compute."
+I can give you exactly 24 bytes and still give you the wrong
+input for a `2x3` matrix of 32-bit floats. Those bytes could
+describe a `3x2` matrix. They could contain six integers. Even
+the right data may live in memory the chosen device cannot use
+for a dispatch.
 
-`hal` is important after IREE has moved beyond pure tensor computation. Earlier dialects describe programs, tensor operations, stream scheduling, and executable code. HAL connects those compiler-level decisions to runtime resources: which device is selected, which allocator produces a buffer, how dispatch commands are recorded, what executable variant is loaded, and which fence signals completion.
+IREE's hardware abstraction layer (HAL) distinguishes those
+problems. A **buffer** identifies storage. A **buffer view**
+adds an interpretation. A **device** provides ways to allocate
+buffers, create an executable, record commands and submit work.
+The HAL dialect makes those runtime interactions visible in IR.
+Read it when a model has the right math but fails at an entry
+point, selects a surprising device or appears to wait in the
+wrong place.
 
-You normally do not hand-write large HAL programs. You inspect HAL when debugging IREE's runtime boundary, device selection, buffer allocation, dispatch launch metadata, executable translation, or synchronization. It is also one of the best examples of an MLIR dialect that models a real runtime API while still keeping enough structure for compiler passes.
+## Same size, different contract
 
-## Operation Inventory
+Compile and run the [bias function](../examples/ecosystem/channel-bias.mlir).
+This path needs the VMVX backend in the compiler and the
+`local-task` driver in the runtime.
 
-The core `hal` dialect defines these operations:
-
-```text
-hal.allocator.allocate
-hal.allocator.import
-hal.allocator.resolve_memory_properties
-hal.allocator.select
-hal.buffer.allocation.discard
-hal.buffer.allocation.is_terminal
-hal.buffer.allocation.preserve
-hal.buffer.assert
-hal.buffer.length
-hal.buffer.load
-hal.buffer.store
-hal.buffer.subspan
-hal.buffer_usage
-hal.buffer_view.assert
-hal.buffer_view.buffer
-hal.buffer_view.create
-hal.buffer_view.dim
-hal.buffer_view.element_type
-hal.buffer_view.encoding_type
-hal.buffer_view.rank
-hal.buffer_view.trace
-hal.channel.create
-hal.channel.rank_and_count
-hal.channel.split
-hal.command_buffer.begin_debug_group
-hal.command_buffer.collective
-hal.command_buffer.copy_buffer
-hal.command_buffer.create
-hal.command_buffer.device
-hal.command_buffer.dispatch
-hal.command_buffer.dispatch.indirect
-hal.command_buffer.end_debug_group
-hal.command_buffer.execution_barrier
-hal.command_buffer.fill_buffer
-hal.command_buffer.finalize
-hal.command_buffer.update_buffer
-hal.device.allocator
-hal.device.memoize
-hal.device.query
-hal.device.queue.alloca
-hal.device.queue.barrier
-hal.device.queue.copy
-hal.device.queue.dealloca
-hal.device.queue.execute
-hal.device.queue.execute.indirect
-hal.device.queue.fill
-hal.device.queue.flush
-hal.device.queue.read
-hal.device.queue.update
-hal.device.queue.write
-hal.device.resolve
-hal.devices.count
-hal.devices.get
-hal.dispatch.extern
-hal.element_type
-hal.encoding_type
-hal.ex.file.from_memory
-hal.executable
-hal.executable.binary
-hal.executable.calculate_workgroups
-hal.executable.condition
-hal.executable.constant.block
-hal.executable.constant.load
-hal.executable.create
-hal.executable.export
-hal.executable.export.ordinal
-hal.executable.lookup
-hal.executable.lookup.function
-hal.executable.source
-hal.executable.source_end
-hal.executable.variant
-hal.executable.variant_end
-hal.executable_end
-hal.fence.await
-hal.fence.create
-hal.fence.fail
-hal.fence.join
-hal.fence.query
-hal.fence.signal
-hal.instrument.memory.load
-hal.instrument.memory.store
-hal.instrument.print
-hal.instrument.value
-hal.instrument.workgroup
-hal.interface.binding.subspan
-hal.interface.constant.load
-hal.interface.workgroup.count
-hal.interface.workgroup.id
-hal.interface.workgroup.size
-hal.memory_type
-hal.return
-hal.tensor.alias
-hal.tensor.barrier
-hal.tensor.export
-hal.tensor.import
-hal.tensor.transients
+```bash
+iree-compile examples/ecosystem/channel-bias.mlir \
+  --iree-hal-target-backends=vmvx -o bias.vmfb
+iree-run-module --module=bias.vmfb --device=local-task \
+  --function=bias --input='2x3xf32=1 2 3 4 5 6' \
+  --input='3xf32=10 20 30'
 ```
 
-## Core Types And Attributes
+Expect `[11 22 33][14 25 36]`. Keep the compiled module and
+the second input fixed. Run the last command twice more,
+substituting the following first inputs, one at a time:
+
+| First input | Bytes | What to look for |
+|---|---:|---|
+| `3x2xf32=1 2 3 4 5 6` | 24 | Dimension 0 should be 2 but is 3. |
+| `2x3xi32=1 2 3 4 5 6` | 24 | Expected `f32`, received `i32`. |
+
+In the checked build both fail with `INVALID_ARGUMENT` at
+`hal.buffer_view.assert`. The kernel hasn't had an opportunity
+to compute an incorrect answer. A reshape could fix some layout
+mistakes, but a view with a different shape is not a matrix
+transpose. Relabeling integer bits as floats is not a numeric
+conversion either. Fix how the application supplies its inputs.
+
+## Locate the checks in the compiler output
+
+```bash
+iree-compile examples/ecosystem/channel-bias.mlir \
+  --iree-hal-target-backends=vmvx --compile-to=hal -o hal.mlir
+```
+
+Find `util.func public @bias` and follow its first argument.
+A `hal.buffer_view.assert` checks shape, element type and
+encoding. A `hal.buffer_view.buffer` obtains the underlying
+buffer. Then `hal.buffer.assert` checks requirements including
+the allocator, minimum length and supported usage. This second
+check cannot substitute for the first one: both invalid inputs
+had enough bytes.
+
+The result goes in the opposite direction. After the work
+completes, `hal.buffer_view.create` exposes a 24-byte range
+as dense row-major `2x3xf32`. The application gets the metadata
+it needs without having to inspect any device instructions.
+
+## Recording is not execution
+
+Search the **whole file** for `hal.command_buffer.dispatch`.
+In this static example it appears outside the public function,
+in code that prepares a reusable command buffer. The recorded
+dispatch describes three binding slots. It specifies the byte
+ranges and, in this VMVX build, a `1x1x1` workgroup grid.
+There is no first input matrix available at record time.
+
+Back in `@bias`, `hal.device.queue.execute.indirect` supplies
+the actual buffers for those slots. Match slot 0 with the
+24-byte matrix, slot 1 with the 12-byte bias and slot 2 with
+the 24-byte output. A different call can supply different data
+without recording the static commands again. The compiler reused
+**instructions**, not the numerical result of a previous call.
+
+That separation explains a common debugging surprise: searching
+only the public function for a dispatch may find none, even
+though every invocation submits work. Other targets or dynamic
+shapes may lead to a different recording strategy.
+
+## Operation reference
+
+::: {.op-index dialect="hal"}
+:::
+
+### Handles and attributes
 
 The main HAL object types are `!hal.allocator`, `!hal.buffer`, `!hal.buffer_view`, `!hal.collective.channel`, `!hal.command_buffer`, `!hal.device`, `!hal.event`, `!hal.executable`, `!hal.fence`, and `!hal.file`. Each is a compiler-visible handle to a runtime concept.
 
-`!hal.buffer` is raw device-visible memory. `!hal.buffer_view` wraps a buffer with shape, element type, and encoding metadata so values can cross ABI boundaries. `!hal.command_buffer` records commands for later queue submission. `!hal.fence` represents a set of semaphore timepoints. `!hal.executable` is a loaded device executable, and `!hal.device` is the logical device that owns queues and allocators.
+`!hal.buffer` refers to a byte range with specified memory and usage properties. `!hal.buffer_view` wraps a buffer with shape, element type, and encoding metadata so values can cross ABI boundaries. `!hal.command_buffer` records commands for later queue submission. `!hal.fence` represents a set of semaphore timepoints. `!hal.executable` is a loaded device executable, and `!hal.device` is the logical device that owns queues and allocators.
 
-The important attributes are mostly runtime enums and bitfields. Memory and access behavior uses `MemoryTypeBitfield`, `BufferUsageBitfield`, `MemoryAccessBitfield`, `AccessScopeBitfield`, and `MemoryModel`. Queue commands use flags such as `CommandBufferModeBitfield`, `CommandCategoryBitfield`, `ExecutionStageBitfield`, `ExecutionBarrierFlagBitfield`, `DispatchFlags`, `ExecuteFlagBitfield`, `CopyFlagBitfield`, `FillFlagBitfield`, `ReadFlagBitfield`, `WriteFlagBitfield`, `UpdateFlagBitfield`, and `WaitFlagBitfield`. Executables use `PipelineLayout`, `PipelineBinding`, `ExecutableTarget`, and executable object attributes. Device selection uses `DeviceAlias`, `DeviceTarget`, `DeviceSelect`, `DeviceAffinity`, `DevicePromise`, `DeviceOptimal`, `DeviceTopology`, and `DeviceLink`.
+Most HAL attributes express runtime enums and bitfields. Memory and access behavior uses `MemoryTypeBitfield`, `BufferUsageBitfield`, `MemoryAccessBitfield`, `AccessScopeBitfield`, and `MemoryModel`. Queue commands use flags such as `CommandBufferModeBitfield`, `CommandCategoryBitfield`, `ExecutionStageBitfield`, `ExecutionBarrierFlagBitfield`, `DispatchFlags`, `ExecuteFlagBitfield`, `CopyFlagBitfield`, `FillFlagBitfield`, `ReadFlagBitfield`, `WriteFlagBitfield`, `UpdateFlagBitfield`, and `WaitFlagBitfield`. Executables use `PipelineLayout`, `PipelineBinding`, `ExecutableTarget`, and executable object attributes. Device selection uses `DeviceAlias`, `DeviceTarget`, `DeviceSelect`, `DeviceAffinity`, `DevicePromise`, `DeviceOptimal`, `DeviceTopology`, and `DeviceLink`.
 
 These attributes are not decoration. They are how HAL preserves the runtime contract in IR: where memory lives, how it can be used, what synchronization is required, which backend owns an executable variant, and which device topology the module expects.
 
-## Tensor Bridge And Pseudo Ops
+## Tensor Bridge and Pseudo Ops
 
 `hal.tensor.import`, `hal.tensor.export`, `hal.tensor.alias`, `hal.tensor.transients`, and `hal.tensor.barrier` are bridge operations between tensor-level IR and HAL buffer views. `hal.tensor.import` turns a HAL buffer view into a tensor value. `hal.tensor.export` packages a tensor into a buffer view. `hal.tensor.alias` hints that tensor storage should alias a given buffer view. `hal.tensor.transients` marks tensors that should use transient storage from a provided buffer. `hal.tensor.barrier` signals a fence when tensors are available.
 
@@ -127,7 +109,7 @@ These ops are important because IREE has to cross between value-like tensor sema
 
 `hal.dispatch.extern` represents a dispatch of workgroups across a 3D grid for external code. It is a pseudo-style boundary operation used when dispatch behavior is not represented as a normal HAL executable variant in the current IR.
 
-## Allocators, Buffers, And Buffer Views
+## Allocators, Buffers, and Buffer Views
 
 Allocator operations are the first runtime resource layer. `hal.allocator.select` chooses a device or queue for allocation from a set. `hal.allocator.allocate` creates an empty buffer. `hal.allocator.import` imports a host buffer when the allocator supports it. `hal.allocator.resolve_memory_properties` turns resource lifetime and affinity information into concrete memory type and buffer usage properties.
 
@@ -139,13 +121,13 @@ Buffer view operations work on shaped buffer references. `hal.buffer_view.create
 
 `hal.element_type` and `hal.encoding_type` are helper ops that translate MLIR element or encoding information into the integer forms used by the runtime ABI.
 
-## Channels And Collectives
+## Channels and Collectives
 
 HAL channels model collective communication groups. `hal.channel.create` creates a collective channel. `hal.channel.split` derives a sub-channel. `hal.channel.rank_and_count` returns the local rank and the participant count.
 
 Collective work can be recorded into command buffers with `hal.command_buffer.collective`. The associated attributes describe the collective kind, reduction operation, element type, and communication metadata. This matters for distributed or multi-device execution where "run this dispatch" is not enough; participants must agree on group identity and communication semantics.
 
-## Command Buffers And Queue Commands
+## Command Buffers and Queue Commands
 
 Command buffer operations describe recorded device work. `hal.command_buffer.create` allocates a command buffer, `hal.command_buffer.finalize` ends recording, and `hal.command_buffer.device` queries its device. Debug grouping uses `hal.command_buffer.begin_debug_group` and `hal.command_buffer.end_debug_group`.
 
@@ -155,7 +137,7 @@ Queue operations submit or perform work on a device queue. `hal.device.queue.all
 
 This distinction is central: command buffer ops describe recorded command streams; queue ops submit or enqueue work with wait and signal fences.
 
-## Devices And Device Selection
+## Devices and Device Selection
 
 `hal.devices.count` and `hal.devices.get` query available devices. `hal.device.resolve` resolves device handles from affinity. `hal.device.allocator` gets a device allocator. `hal.device.query` reads runtime configuration from a device, often with a default path when a query is not available.
 
@@ -173,25 +155,39 @@ The executable pass sequence is large because this is where IREE target backends
 
 For beginners, the implication is that `hal.executable` is not just a function. It is a compilation product with sources, variants, target metadata, entry points, workgroup count logic, constants, and serialized binary data.
 
-## Interface And Instrumentation Ops
+## Interface and Instrumentation Ops
 
 `hal.interface.binding.subspan` returns a subspan of interface binding data, usually a buffer slice passed to a dispatch. `hal.interface.constant.load` loads constants from the interface constant block. `hal.interface.workgroup.id`, `hal.interface.workgroup.count`, and `hal.interface.workgroup.size` query the current dispatch's workgroup coordinates, grid size, and workgroup size.
 
 Instrumentation ops model debug and profiling events. `hal.instrument.workgroup` emits a dispatch workgroup event. `hal.instrument.print` emits formatted text. `hal.instrument.value` records a scalar. `hal.instrument.memory.load` and `hal.instrument.memory.store` record memory events. `iree-hal-materialize-dispatch-instrumentation` materializes related host and device resources.
 
-## Fences And Synchronization
+### Which side wrote the bytes?
+
+`hal.command_buffer.flush_buffer` makes earlier writes to a
+range available to external consumers. The reverse direction
+uses `hal.command_buffer.invalidate_buffer`: external writes
+become visible to subsequent consumers. A device producing
+data for an external reader and a device consuming data from
+an external writer have opposite visibility requirements.
+Neither command identifies *when* another queue has finished;
+follow the synchronization objects for that part.
+
+## Fences and Synchronization
 
 Fence operations model asynchronous completion. `hal.fence.create` creates an unsignaled fence. `hal.fence.join` creates a fence from timepoints. `hal.fence.query` checks state. `hal.fence.signal` signals success, `hal.fence.fail` signals failure, and `hal.fence.await` waits asynchronously with a timeout or wait flag behavior.
 
 Fences connect queue submissions, tensor barriers, and host-visible completion. In a HAL program, correctness is not only "the computation is right"; it is also "the right work waits for the right earlier work and signals the right later work."
 
-## Transform And Conversion Surface
+## Transformations and conversions
 
 The main conversion pass is `iree-hal-conversion`. Its implementation builds a `HALTypeConverter` and populates conversion patterns from `populateHALToHALPatterns`, `populateUtilToHALPatterns`, `populateStandardToHALPatterns`, and `populateStreamToHALPatterns`. Registered dialect conversion interfaces can also contribute tensor-to-buffer mappings.
 
 After HAL exists, it is eventually lowered toward IREE's VM and runtime modules. The HAL-to-VM population function is `populateHALToVMPatterns`, which delegates to `populateHALAllocatorToVMPatterns`, `populateHALBufferToVMPatterns`, `populateHALBufferViewToVMPatterns`, `populateHALChannelToVMPatterns`, `populateHALCommandBufferToVMPatterns`, `populateHALDeviceToVMPatterns`, `populateHALDevicesToVMPatterns`, `populateHALExecutableToVMPatterns`, `populateHALExperimentalToVMPatterns`, and `populateHALFenceToVMPatterns`.
 
 The named HAL transform passes include:
+
+<details>
+<summary>37 names in this group</summary>
 
 ```text
 iree-hal-annotate-target-devices
@@ -233,16 +229,41 @@ iree-hal-translate-target-executable-variants
 iree-hal-verify-devices
 ```
 
+</details>
+
 Several of these are best read as stages. Device passes choose and verify targets. Executable passes configure, translate, link, and serialize backend code. Memoization and resource cache passes avoid rebuilding device resources. Cleanup and debugging passes elide redundant commands, repeat dispatches for testing, dump sources or benchmarks, capture sources into IR, and strip contents when the full executable payload is too large.
 
-## How To Read HAL IR
+## Which fence protects the answer?
 
-When reading HAL, start with the resource handles. Find `!hal.device`, `!hal.allocator`, `!hal.buffer`, `!hal.buffer_view`, `!hal.command_buffer`, `!hal.executable`, and `!hal.fence` values. These are the nouns of the program.
+The [Stream chapter](iree-stream.md) distinguished the end of
+allocation from the end of computation. In `hal.mlir`, match
+the `signal` and `wait` operands rather than relying on the
+order of lines:
 
-Next, separate recording from submission. `hal.command_buffer.*` operations record commands. `hal.device.queue.*` operations submit or enqueue work on a queue. If you mix those up, HAL will feel much harder than it is.
+```text
+queue allocation     -> signals A
+queue submission     -> waits for A, signals B
+synchronous caller   -> waits for B, checks status, creates view
+```
 
-Then look for the executable path. `hal.executable`, `hal.executable.variant`, `hal.executable.export`, `hal.executable.binary`, and lookup/create ops explain what code is going to run. Interface ops explain how dispatch code reads bindings, constants, workgroup IDs, and workgroup sizes.
+The result buffer can exist before A is signaled. A can be
+signaled before the kernel starts. Only B covers the submitted
+work in this chain. In the dump, `hal.fence.await` returns a
+status and `util.status.check_ok` handles failure. An operation
+returning from a wait isn't itself proof that the wait succeeded.
 
-Finally, inspect fences. Fences describe ordering and completion. A HAL program with the right buffers and executables can still be wrong if waits and signals are wrong.
+To localize a problem, name the first missing guarantee. Wrong
+shape or element type? Inspect the view assertion. Incompatible
+memory? Check the buffer assertion and allocator. Correct inputs
+but stale results? Trace the binding ranges and completion fence.
+A missing runtime entry called `hal.buffer_view.assert` after
+lowering is yet another issue: at the [VM stage](iree-vm.md)
+that name is an **import** the runtime has to provide.
 
-The broader lesson is that HAL is where IREE's compiler becomes an executable runtime plan. It preserves enough structure for optimization and target compilation, but it is already speaking in the language of devices, memory, queues, binaries, and synchronization.
+## Sources and tests
+
+- [Dialect definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/HAL/IR/HALOps.td)
+- [From resources to buffers](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/HAL/Conversion/StreamToHAL/test/resource_ops.mlir)
+- [From timepoints to fences](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/HAL/Conversion/StreamToHAL/test/timepoint_ops.mlir)
+- [Outlining reusable device work](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/HAL/Transforms/OutlineMemoizeRegions.cpp)
+- [Runtime shape and element-type diagnostics](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/runtime/src/iree/modules/hal/utils/buffer_diagnostics.c#L185)

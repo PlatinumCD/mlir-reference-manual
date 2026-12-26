@@ -1,0 +1,456 @@
+{
+  "llvm": {
+    "directory": "llvm-mlir/llvm-project",
+    "repository": "llvm/llvm-project",
+    "revision": "b45104688ad7a53d09c0ebecd2be14fca98fdaf4",
+    "dialects": {
+      "amdgpu": [
+        "mlir/include/mlir/Dialect/AMDGPU/IR/AMDGPU.td"
+      ],
+      "affine": [
+        "mlir/include/mlir/Dialect/Affine/IR/AffineOps.td"
+      ],
+      "transform": [
+        "mlir/include/mlir/Dialect/Affine/TransformOps/AffineTransformOps.td",
+        "mlir/include/mlir/Dialect/ArmNeon/TransformOps/ArmNeonVectorTransformOps.td",
+        "mlir/include/mlir/Dialect/ArmSVE/TransformOps/ArmSVEVectorTransformOps.td",
+        "mlir/include/mlir/Dialect/Bufferization/TransformOps/BufferizationTransformOps.td",
+        "mlir/include/mlir/Dialect/DLTI/TransformOps/DLTITransformOps.td",
+        "mlir/include/mlir/Dialect/Func/TransformOps/FuncTransformOps.td",
+        "mlir/include/mlir/Dialect/GPU/TransformOps/GPUTransformOps.td",
+        "mlir/include/mlir/Dialect/Linalg/TransformOps/LinalgMatchOps.td",
+        "mlir/include/mlir/Dialect/Linalg/TransformOps/LinalgTransformOps.td",
+        "mlir/include/mlir/Dialect/Math/TransformOps/MathTransformOps.td",
+        "mlir/include/mlir/Dialect/MemRef/TransformOps/MemRefTransformOps.td",
+        "mlir/include/mlir/Dialect/NVGPU/TransformOps/NVGPUTransformOps.td",
+        "mlir/include/mlir/Dialect/SCF/TransformOps/SCFTransformOps.td",
+        "mlir/include/mlir/Dialect/SparseTensor/TransformOps/SparseTensorTransformOps.td",
+        "mlir/include/mlir/Dialect/Tensor/TransformOps/TensorTransformOps.td",
+        "mlir/include/mlir/Dialect/Transform/DebugExtension/DebugExtensionOps.td",
+        "mlir/include/mlir/Dialect/Transform/IR/TransformOps.td",
+        "mlir/include/mlir/Dialect/Transform/IRDLExtension/IRDLExtensionOps.td",
+        "mlir/include/mlir/Dialect/Transform/LoopExtension/LoopExtensionOps.td",
+        "mlir/include/mlir/Dialect/Transform/PDLExtension/PDLExtensionOps.td",
+        "mlir/include/mlir/Dialect/Transform/SMTExtension/SMTExtensionOps.td",
+        "mlir/include/mlir/Dialect/Transform/TuneExtension/TuneExtensionOps.td",
+        "mlir/include/mlir/Dialect/Vector/TransformOps/VectorTransformOps.td",
+        "mlir/include/mlir/Dialect/X86/TransformOps/X86TransformOps.td",
+        "mlir/include/mlir/Dialect/XeGPU/TransformOps/XeGPUTransformOps.td"
+      ],
+      "arith": [
+        "mlir/include/mlir/Dialect/Arith/IR/ArithOps.td"
+      ],
+      "arm_neon": [
+        "mlir/include/mlir/Dialect/ArmNeon/ArmNeon.td"
+      ],
+      "arm_sme": [
+        "mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEAllOps.td"
+      ],
+      "arm_sve": [
+        "mlir/include/mlir/Dialect/ArmSVE/IR/ArmSVE.td"
+      ],
+      "async": [
+        "mlir/include/mlir/Dialect/Async/IR/AsyncOps.td"
+      ],
+      "bufferization": [
+        "mlir/include/mlir/Dialect/Bufferization/IR/BufferizationOps.td"
+      ],
+      "complex": [
+        "mlir/include/mlir/Dialect/Complex/IR/ComplexOps.td"
+      ],
+      "cf": [
+        "mlir/include/mlir/Dialect/ControlFlow/IR/ControlFlowOps.td"
+      ],
+      "emitc": [
+        "mlir/include/mlir/Dialect/EmitC/IR/EmitC.td"
+      ],
+      "func": [
+        "mlir/include/mlir/Dialect/Func/IR/FuncOps.td"
+      ],
+      "gpu": [
+        "mlir/include/mlir/Dialect/GPU/IR/GPUOps.td"
+      ],
+      "irdl": [
+        "mlir/include/mlir/Dialect/IRDL/IR/IRDLOps.td"
+      ],
+      "index": [
+        "mlir/include/mlir/Dialect/Index/IR/IndexOps.td"
+      ],
+      "llvm": [
+        "mlir/include/mlir/Dialect/LLVMIR/LLVMAllOps.td"
+      ],
+      "nvvm": [
+        "mlir/include/mlir/Dialect/LLVMIR/NVVMOps.td"
+      ],
+      "rocdl": [
+        "mlir/include/mlir/Dialect/LLVMIR/ROCDLOps.td"
+      ],
+      "vcix": [
+        "mlir/include/mlir/Dialect/LLVMIR/VCIXOps.td"
+      ],
+      "xevm": [
+        "mlir/include/mlir/Dialect/LLVMIR/XeVMOps.td"
+      ],
+      "linalg": [
+        "mlir/include/mlir/Dialect/Linalg/IR/LinalgAllOps.td"
+      ],
+      "ml_program": [
+        "mlir/include/mlir/Dialect/MLProgram/IR/MLProgramOps.td"
+      ],
+      "mpi": [
+        "mlir/include/mlir/Dialect/MPI/IR/MPIOps.td"
+      ],
+      "math": [
+        "mlir/include/mlir/Dialect/Math/IR/MathOps.td"
+      ],
+      "memref": [
+        "mlir/include/mlir/Dialect/MemRef/IR/MemRefOps.td"
+      ],
+      "nvgpu": [
+        "mlir/include/mlir/Dialect/NVGPU/IR/NVGPUOps.td"
+      ],
+      "acc": [
+        "mlir/include/mlir/Dialect/OpenACC/OpenACCOps.td"
+      ],
+      "omp": [
+        "mlir/include/mlir/Dialect/OpenMP/OpenMPOps.td"
+      ],
+      "pdl": [
+        "mlir/include/mlir/Dialect/PDL/IR/PDLOps.td"
+      ],
+      "pdl_interp": [
+        "mlir/include/mlir/Dialect/PDLInterp/IR/PDLInterpOps.td"
+      ],
+      "ptr": [
+        "mlir/include/mlir/Dialect/Ptr/IR/PtrOps.td"
+      ],
+      "quant": [
+        "mlir/include/mlir/Dialect/Quant/IR/QuantOps.td"
+      ],
+      "scf": [
+        "mlir/include/mlir/Dialect/SCF/IR/SCFOps.td"
+      ],
+      "smt": [
+        "mlir/include/mlir/Dialect/SMT/IR/SMT.td"
+      ],
+      "spirv": [
+        "mlir/include/mlir/Dialect/SPIRV/IR/SPIRVOps.td"
+      ],
+      "shape": [
+        "mlir/include/mlir/Dialect/Shape/IR/ShapeOps.td"
+      ],
+      "shard": [
+        "mlir/include/mlir/Dialect/Shard/IR/ShardOps.td"
+      ],
+      "sparse_tensor": [
+        "mlir/include/mlir/Dialect/SparseTensor/IR/SparseTensorOps.td"
+      ],
+      "tensor": [
+        "mlir/include/mlir/Dialect/Tensor/IR/TensorOps.td"
+      ],
+      "tosa": [
+        "mlir/include/mlir/Dialect/Tosa/IR/TosaOps.td"
+      ],
+      "ub": [
+        "mlir/include/mlir/Dialect/UB/IR/UBOps.td"
+      ],
+      "vector": [
+        "mlir/include/mlir/Dialect/Vector/IR/VectorOps.td"
+      ],
+      "wasmssa": [
+        "mlir/include/mlir/Dialect/WasmSSA/IR/WasmSSAOps.td"
+      ],
+      "x86": [
+        "mlir/include/mlir/Dialect/X86/X86.td"
+      ],
+      "xegpu": [
+        "mlir/include/mlir/Dialect/XeGPU/IR/XeGPU.td"
+      ],
+      "builtin": [
+        "mlir/include/mlir/IR/BuiltinOps.td"
+      ],
+      "dlti": [
+        "mlir/include/mlir/Dialect/DLTI/DLTI.td"
+      ]
+    }
+  },
+  "onnx": {
+    "directory": "onnx-mlir",
+    "repository": "onnx/onnx-mlir",
+    "revision": "20907382691e30fd0f672774302952c8234e94e5",
+    "dialects": {
+      "onnx": [
+        "src/Dialect/ONNX/ONNX.td"
+      ],
+      "krnl": [
+        "src/Dialect/Krnl/Krnl.td"
+      ],
+      "zhigh": [
+        "src/Accelerators/NNPA/Dialect/ZHigh/ZHigh.td"
+      ],
+      "zlow": [
+        "src/Accelerators/NNPA/Dialect/ZLow/ZLow.td"
+      ]
+    }
+  },
+  "torch": {
+    "directory": "torch-mlir",
+    "repository": "llvm/torch-mlir",
+    "revision": "31c2d8c91f22d7f1e62b9d8dac2b0e67ad29d3b1",
+    "dialects": {
+      "torch": [
+        "include/torch-mlir/Dialect/Torch/IR/TorchOps.td"
+      ],
+      "torch_c": [
+        "include/torch-mlir/Dialect/TorchConversion/IR/TorchConversionOps.td"
+      ],
+      "tm_tensor": [
+        "include/torch-mlir-dialects/Dialect/TMTensor/IR/TMTensorOps.td"
+      ]
+    }
+  },
+  "stable": {
+    "directory": "stablehlo",
+    "repository": "openxla/stablehlo",
+    "revision": "ca898598a8bb53e81d6b79b81b8cfb2ebf78d2d3",
+    "dialects": {
+      "stablehlo": [
+        "stablehlo/dialect/StablehloOps.td"
+      ],
+      "chlo": [
+        "stablehlo/dialect/ChloOps.td"
+      ],
+      "vhlo": [
+        "stablehlo/dialect/VhloOps.td"
+      ],
+      "interpreter": [
+        "stablehlo/reference/InterpreterOps.td"
+      ],
+      "check": [
+        "stablehlo/tests/CheckOps.td"
+      ]
+    }
+  },
+  "iree": {
+    "directory": "IREE/iree",
+    "repository": "iree-org/iree",
+    "revision": "48232067cb37163aca47eb285d7e26e92e24de44",
+    "dialects": {
+      "flow": [
+        "compiler/src/iree/compiler/Dialect/Flow/IR/FlowOps.td"
+      ],
+      "stream": [
+        "compiler/src/iree/compiler/Dialect/Stream/IR/StreamOps.td"
+      ],
+      "hal": [
+        "compiler/src/iree/compiler/Dialect/HAL/IR/HALOps.td"
+      ],
+      "vm": [
+        "compiler/src/iree/compiler/Dialect/VM/IR/VMOps.td"
+      ],
+      "util": [
+        "compiler/src/iree/compiler/Dialect/Util/IR/UtilOps.td"
+      ],
+      "iree_codegen": [
+        "compiler/src/iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenOps.td",
+        "compiler/src/iree/compiler/Codegen/Dialect/Codegen/IR/UKernelOps.td"
+      ],
+      "iree_gpu": [
+        "compiler/src/iree/compiler/Codegen/Dialect/GPU/IR/IREEGPUOps.td"
+      ],
+      "iree_cpu": [
+        "compiler/src/iree/compiler/Codegen/Dialect/CPU/IR/IREECPUDialect.td"
+      ],
+      "iree_encoding": [
+        "compiler/src/iree/compiler/Dialect/Encoding/IR/EncodingOps.td"
+      ],
+      "iree_linalg_ext": [
+        "compiler/src/iree/compiler/Dialect/LinalgExt/IR/LinalgExtOps.td",
+        "compiler/src/iree/compiler/Dialect/LinalgExt/IR/LinalgExtPureOps.td"
+      ],
+      "iree_tensor_ext": [
+        "compiler/src/iree/compiler/Dialect/TensorExt/IR/TensorExtOps.td"
+      ],
+      "iree_vector_ext": [
+        "compiler/src/iree/compiler/Codegen/Dialect/VectorExt/IR/VectorExtOps.td"
+      ],
+      "iree_map": [
+        "compiler/src/iree/compiler/Codegen/Dialect/Map/IR/IREEMapBase.td"
+      ],
+      "rocm": [
+        "compiler/plugins/target/ROCM/Dialect/ROCM/IR/ROCMDialect.td"
+      ],
+      "vmvx": [
+        "compiler/src/iree/compiler/Dialect/VMVX/IR/VMVXOps.td"
+      ],
+      "pcf": [
+        "compiler/src/iree/compiler/Codegen/Dialect/PCF/IR/PCFOps.td"
+      ],
+      "check": [
+        "compiler/src/iree/compiler/Modules/Check/IR/CheckOps.td"
+      ],
+      "hal_inline": [
+        "compiler/src/iree/compiler/Modules/HAL/Inline/IR/HALInlineOps.td"
+      ],
+      "hal_loader": [
+        "compiler/src/iree/compiler/Modules/HAL/Loader/IR/HALLoaderOps.td"
+      ],
+      "io_parameters": [
+        "compiler/src/iree/compiler/Modules/IO/Parameters/IR/IOParametersOps.td"
+      ],
+      "iree_hexagon": [
+        "experimental/compiler/plugins/target/Hexagon/CodeGen/IR/HexagonDialect.td"
+      ],
+      "transform": [
+        "compiler/src/iree/compiler/Codegen/Common/TransformExtensions/CommonExtensionsOps.td",
+        "compiler/src/iree/compiler/Codegen/Dialect/GPU/TransformExtensions/IREEGPUExtensionsOps.td",
+        "compiler/src/iree/compiler/Codegen/LLVMGPU/TransformExtensions/LLVMGPUExtensionsOps.td",
+        "compiler/src/iree/compiler/Dialect/Flow/TransformExtensions/FlowExtensionsOps.td",
+        "compiler/src/iree/compiler/Dialect/LinalgExt/TransformExtensions/LinalgExtExtensionsOps.td",
+        "compiler/src/iree/compiler/Dialect/Util/TransformOps/UtilTransformOps.td",
+        "compiler/src/iree/compiler/Preprocessing/TransformExtensions/PreprocessingExtensionsOps.td"
+      ]
+    }
+  },
+  "circt": {
+    "directory": "circt",
+    "repository": "llvm/circt",
+    "revision": "3112d2c48d5603a6e7d111d9cc506ed15a11606a",
+    "dialects": {
+      "hw": [
+        "include/circt/Dialect/HW/HW.td"
+      ],
+      "comb": [
+        "include/circt/Dialect/Comb/Comb.td"
+      ],
+      "seq": [
+        "include/circt/Dialect/Seq/Seq.td"
+      ],
+      "sv": [
+        "include/circt/Dialect/SV/SV.td"
+      ],
+      "firrtl": [
+        "include/circt/Dialect/FIRRTL/FIRRTL.td"
+      ],
+      "chirrtl": [
+        "include/circt/Dialect/FIRRTL/CHIRRTL.td"
+      ],
+      "moore": [
+        "include/circt/Dialect/Moore/Moore.td"
+      ],
+      "llhd": [
+        "include/circt/Dialect/LLHD/LLHD.td"
+      ],
+      "calyx": [
+        "include/circt/Dialect/Calyx/Calyx.td"
+      ],
+      "handshake": [
+        "include/circt/Dialect/Handshake/Handshake.td"
+      ],
+      "pipeline": [
+        "include/circt/Dialect/Pipeline/Pipeline.td"
+      ],
+      "datapath": [
+        "include/circt/Dialect/Datapath/Datapath.td"
+      ],
+      "fsm": [
+        "include/circt/Dialect/FSM/FSM.td"
+      ],
+      "verif": [
+        "include/circt/Dialect/Verif/Verif.td"
+      ],
+      "sim": [
+        "include/circt/Dialect/Sim/Sim.td"
+      ],
+      "interop": [
+        "include/circt/Dialect/Interop/Interop.td"
+      ],
+      "systemc": [
+        "include/circt/Dialect/SystemC/SystemC.td"
+      ],
+      "esi": [
+        "include/circt/Dialect/ESI/ESI.td"
+      ],
+      "msft": [
+        "include/circt/Dialect/MSFT/MSFT.td"
+      ],
+      "om": [
+        "include/circt/Dialect/OM/OM.td"
+      ],
+      "dc": [
+        "include/circt/Dialect/DC/DC.td"
+      ],
+      "dbg": [
+        "include/circt/Dialect/Debug/Debug.td"
+      ],
+      "arc": [
+        "include/circt/Dialect/Arc/Arc.td"
+      ],
+      "ltl": [
+        "include/circt/Dialect/LTL/LTL.td"
+      ],
+      "rtg": [
+        "include/circt/Dialect/RTG/IR/RTG.td"
+      ],
+      "ssp": [
+        "include/circt/Dialect/SSP/SSP.td"
+      ],
+      "synth": [
+        "include/circt/Dialect/Synth/Synth.td"
+      ],
+      "emit": [
+        "include/circt/Dialect/Emit/Emit.td"
+      ],
+      "hwarith": [
+        "include/circt/Dialect/HWArith/HWArith.td"
+      ],
+      "kanagawa": [
+        "include/circt/Dialect/Kanagawa/Kanagawa.td"
+      ],
+      "loopschedule": [
+        "include/circt/Dialect/LoopSchedule/LoopSchedule.td"
+      ],
+      "axi4": [
+        "include/circt/Dialect/AXI4/AXI4.td"
+      ],
+      "pir": [
+        "include/circt/Dialect/PIR/PIR.td"
+      ],
+      "probe": [
+        "include/circt/Dialect/Probe/Probe.td"
+      ],
+      "rtgtest": [
+        "include/circt/Dialect/RTGTest/IR/RTGTest.td"
+      ]
+    }
+  },
+  "imex": {
+    "directory": "mlir-extensions",
+    "repository": "intel/mlir-extensions",
+    "revision": "5ffe22e0705cea0024c6040395df276b25c3f60e",
+    "dialects": {
+      "ndarray": [
+        "include/imex/Dialect/NDArray/IR/NDArrayOps.td"
+      ],
+      "region": [
+        "include/imex/Dialect/Region/IR/RegionOps.td"
+      ],
+      "distruntime": [
+        "include/imex/Dialect/DistRuntime/IR/DistRuntimeOps.td"
+      ],
+      "gpux": [
+        "include/imex/Dialect/GPUX/IR/GPUXOps.td"
+      ]
+    }
+  },
+  "dace": {
+    "directory": "mlir-dace",
+    "repository": "spcl/mlir-dace",
+    "revision": "c33a8975b9291cec72a95fb062d96ee6d0a9980d",
+    "dialects": {
+      "sdfg": [
+        "include/SDFG/Dialect/Ops.td"
+      ]
+    }
+  }
+}

@@ -1,22 +1,84 @@
 # CIRCT `emit` Dialect
 
-The CIRCT `emit` dialect models the structure of files emitted by CIRCT. It is not a hardware behavior dialect. Instead, it tells the export layer how to organize output files, file lists, opaque text, and fragments that should be inserted before other emitted operations.
+Your generated Verilog is correct, but the simulator reports
+“unknown module.” The compile command reads `sources.f`, which still
+points at yesterday's output file. The module and the file list
+were generated independently, and only one of them knew that the
+filename changed.
 
-For a beginner, the key idea is that compiler IR sometimes needs to describe output packaging, not just computation. A hardware compiler may need to emit SystemVerilog modules, bind files, generated headers, file lists, helper fragments, or other collateral. The `emit` dialect provides a small IR vocabulary for that output structure.
+The `emit` dialect describes **how to package an output** while
+module names and symbols are still available. It can put a module
+in a named file, arrange for supporting declarations to precede
+it, and list that file in a manifest. This solves a different
+problem from [EmitC](emitc.md), which represents constructs in a
+target programming language.
 
-The dialect rationale describes `emit` as controlling the structure and formatting of files emitted from CIRCT. In practice it is closely tied to `ExportVerilog`, but its model is general enough to describe generic collateral files too.
+## Three names for one deliverable
 
-## Operation Inventory
+[files.mlir](../examples/circt/files.mlir) contains a one-bit
+inverter. The logic is ordinary [Comb](circt-comb.md). Everything
+below the module controls the files a consumer receives.
 
-The `emit` dialect defines these operations:
+```mlir
+hw.module private @Flip(in %x: i1, out y: i1) {
+  %one = hw.constant true
+  %result = comb.xor %x, %one : i1
+  hw.output %result : i1
+}
 
-```text
-emit.file
-emit.file_list
-emit.fragment
-emit.ref
-emit.verbatim
+emit.file "invert.sv" sym @rtl {
+  emit.verbatim "// One-bit inverter"
+  emit.ref @Flip
+}
+emit.file_list "sources.f", [@rtl] sym @sources
 ```
+
+Trace the references from the bottom up. `sources.f` lists `@rtl`.
+That symbol refers to a file whose current path is `invert.sv`. The
+file's body refers to `@Flip`, the symbol for the hardware module.
+
+| Name | Known to | Can change without changing the other two? |
+|:--|:--|:--|
+| `@Flip` | The IR symbol table and module exporter | Yes, if references follow the rename. |
+| `@rtl` | The IR file-list operation | Yes, if its symbolic uses are updated. |
+| `invert.sv` | The filesystem and the simulator | Yes; the file list obtains this path from `@rtl`. |
+
+`emit.ref` does **not** instantiate another inverter. It selects
+where the existing definition will be printed. An instance belongs
+inside the design and is represented with `hw.instance`.
+
+## Generate the files and consume the list
+
+Use a new output directory so a stale file cannot hide a missing
+reference. These commands check the generated list with Icarus
+Verilog. Its null target elaborates the selected top without
+producing a simulator executable.
+
+```bash
+firtool examples/circt/files.mlir --format=mlir --strip-debug-info \
+  --split-verilog -o pieces/
+cat pieces/sources.f
+(cd pieces && iverilog -g2012 -s Flip -t null -f sources.f)
+```
+
+`sources.f` contains exactly `invert.sv`. The path is relative; the
+subshell enters `pieces` to resolve it. The separate default
+`filelist.f` may be empty in this example. We requested our own list
+and explicitly placed the private module. Inspect the named list,
+not the first file ending in `.f`.
+
+In `invert.sv`, the comment appears before the module and the
+assignment is equivalent to `assign y = ~x;`. The assignment was
+generated from IR. By contrast, `emit.verbatim` inserted the
+comment literally. Prefer the structural operation for logic:
+the compiler can type-check it, simplify it and follow its uses.
+It cannot infer that a comment or an opaque string contains a
+reference that should change with the circuit.
+
+## Operation reference
+
+::: {.op-index dialect="emit"}
+:::
 
 ## Core Model
 
@@ -24,7 +86,7 @@ emit.verbatim
 
 This makes `emit` a layout layer over the rest of the IR. A hardware module still belongs to `hw`, a SystemVerilog construct still belongs to `sv`, and logic still belongs to `comb` or another behavior dialect. `emit` answers a different question: where should this text or referenced operation appear in the final output?
 
-## File And File List Ops
+## File and File List Ops
 
 `emit.file` represents the contents of one emitted file. It has a file name attribute, an optional symbol name, and a single body region. Operations nested in the body are emitted into that file. The optional symbol lets other operations refer to the file.
 
@@ -42,19 +104,13 @@ The important behavior is different in single-file and split-file modes. In sing
 
 Several CIRCT lowering paths use fragments for support code. For example, sequence-to-SystemVerilog and simulation-related lowering can attach fragment references to modules when generated output needs helper declarations or shared runtime snippets.
 
-## Verbatim Text And References
+## Verbatim Text and References
 
 `emit.verbatim` emits opaque text inline inside an `emit.file`. It is the simplest way to put exact text into an output file. It also supports symbol reference substitutions using placeholder syntax, so generated text can still refer to IR symbols rather than hard-coding every final name immediately.
 
 `emit.ref` emits a referenced operation inline into the surrounding `emit.file`. It targets an operation by symbol. The set of operations that can be referenced and the exact emission rules are defined by `ExportVerilog`, not by the `emit` dialect itself. This is an important separation: `emit.ref` says "emit that thing here"; the exporter decides how that target is printed.
 
-## Transformations And Conversions
-
-The named `emit` dialect pass is:
-
-```text
-strip-emit
-```
+## Transformations and conversions
 
 `strip-emit` removes top-level Emit dialect operations from a module. It also removes the `emit.fragments` attribute from non-Emit operations. This is useful in flows that need to discard output-packaging metadata before continuing with a pipeline that does not understand or want emission structure.
 
@@ -62,20 +118,30 @@ strip-emit
 
 The reducer support includes the `emit-op-eraser` reduction pattern. This is used by `circt-reduce` to erase Emit dialect operations when doing so does not break inner-symbol references. It is not a normal optimization pass; it is a debugging reduction pattern for shrinking test cases.
 
-## When To Use It
+## Test a rename and a broken reference
 
-Use `emit` when a pass needs to create or organize output files. Good examples are collateral files, extra source files, generated file lists, or reusable snippets that should be inserted around emitted modules. It is also appropriate when a lowering pass needs to preserve a relationship between output text and existing IR symbols.
+First change just the path `"invert.sv"` to `"negate.sv"`.
+Generate into another fresh directory. The file list follows the
+rename even though the reference `[@rtl]` has not changed. The
+module inside is still named `Flip`, so the simulator still selects
+`-s Flip`.
 
-Do not use `emit` to model hardware semantics. A module, register, wire, or expression belongs in the hardware and behavior dialects. `emit` should only describe output structure or opaque output text.
+Now change the reference in the list to `[@bad]` without declaring
+that symbol. The exporter reports `invalid symbol reference: @bad`.
+That early failure is the advantage over handing a build system
+an arbitrary hard-coded line of text.
 
-The dialect is needed because output is more structured than a single stream of text. Real hardware flows often require split files, helper files, file lists, and repeated fragments with careful de-duplication. Encoding that structure in IR lets passes build and transform the output plan before the final exporter prints anything.
+Finally run `circt-opt examples/circt/files.mlir --strip-emit`.
+The hardware module remains, but the comment, explicit output path
+and named list are gone. Run this only where those collateral files
+are no longer part of the required output. Functional equivalence
+of two modules does not guarantee their build directories can be
+used interchangeably.
 
-## How To Read Emit IR
+## Sources and tests
 
-Start with `emit.file` operations. Each one is an output artifact. Its file name tells you where the contents should go, and its body tells you what will be printed there.
-
-Next, look for `emit.file_list`. It tells you how emitted files are grouped for downstream tools.
-
-Then inspect `emit.fragment` operations and `emit.fragments` attributes. They reveal reusable pieces of output that will be inserted before selected operations.
-
-Finally, distinguish literal text from referenced IR. `emit.verbatim` is direct text. `emit.ref` asks the exporter to print another symbol in the current file. That distinction is what lets CIRCT mix generated collateral with normal hardware emission without collapsing everything into strings too early.
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/Emit/Emit.td)
+- [File bodies and named file lists](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/ExportVerilog/emit.mlir)
+- [Shared preambles in single and split output](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/ExportVerilog/emit-fragment.mlir)
+- [Unresolved fragments](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/ExportVerilog/emit-fragment-errors.mlir)
+- [Discarding output structure](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Emit/strip-emit.mlir)

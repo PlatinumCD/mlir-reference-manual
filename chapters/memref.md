@@ -1,104 +1,101 @@
 # `memref` Dialect
 
-## Beginner Summary
+An image editor selects alternate columns of a small rectangle. A
+filter writes one pixel in this selection. When the editor reads
+the original image, should it see the update?
 
-The `memref` dialect is MLIR's core dialect for memory references.
+For a `memref.subview` the answer is yes. The selection has its own
+shape and indexing rules but refers to the same storage. A
+**memory reference** describes how to find elements and what kind
+of storage they occupy. It is a value you can pass to a function;
+the memory it describes can change while that SSA value stays the
+same.
 
-It defines operations for:
+## Find one address two ways
 
-- Allocating and freeing memory.
-- Stack allocation scopes.
-- Loading and storing scalar elements.
-- Copying between buffers.
-- Creating views into existing buffers.
-- Querying dimensions and rank.
-- Representing globals.
-- Describing metadata such as offset, sizes, strides, layout, and memory space.
-- Lowering memory operations toward LLVM, EmitC, or SPIR-V.
+In [window.mlir](../examples/window.mlir), the image has four rows
+of six integers each. The first selected pixel is at row 1, column
+1. The selection has two rows and three columns. We keep every row
+and every second column.
 
-For beginners, `memref` is the dialect that usually appears after tensor values
-have been bufferized. Tensor IR says "this is a value." MemRef IR says "this is
-a reference to storage."
-
-## Why This Dialect Exists
-
-MLIR needs a target-independent memory model before it lowers to target ABI
-details.
-
-The `memref` dialect provides that model.
-
-A memref type carries more information than a raw pointer:
-
-```text
-element type
-shape
-dynamic sizes
-layout map or strided layout
-memory space
+```mlir
+func.func @in_window(%pixels: memref<4x6xi32>, %x: i32) -> i32 {
+  %tile = memref.subview %pixels[1, 1][2, 3][1, 2]
+      : memref<4x6xi32> to memref<2x3xi32, strided<[6, 2], offset: 7>>
+  %one = arith.constant 1 : index
+  %two = arith.constant 2 : index
+  %five = arith.constant 5 : index
+  memref.store %x, %tile[%one, %two] : memref<2x3xi32, strided<[6, 2], offset: 7>>
+  %v = memref.load %pixels[%two, %five] : memref<4x6xi32>
+  return %v : i32
+}
 ```
 
-That information lets MLIR optimize memory accesses while still knowing enough
-to lower later to:
+Start with the three groups after `%pixels`: source offsets `[1, 1]`,
+view sizes `[2, 3]` and steps through the source axes `[1, 2]`.
+The six visible coordinates in the original image are:
 
-- LLVM pointers and memref descriptors.
-- C or C++ allocation and subscript code through EmitC.
-- SPIR-V storage classes and access chains.
-- GPU memory spaces and target-specific memory operations.
+| Tile row | Column 0 | Column 1 | Column 2 |
+|---|---|---|---|
+| 0 | (1, 1) | (1, 3) | (1, 5) |
+| 1 | (2, 1) | (2, 3) | (2, 5) |
 
-Without `memref`, a compiler would have to choose raw pointer-level details too
-early. That would make shape, layout, aliasing, and boundary reasoning much
-harder.
+The store targets tile position (1, 2). The load reads image position
+(2, 5). They reach the same pixel. Barring outside interference, the
+function returns `%x` whatever value the pixel held on entry.
 
-## When It Matters
-
-The `memref` dialect matters whenever the IR is about storage instead of pure
-values.
-
-It appears in pipelines that:
-
-- Bufferize tensor programs.
-- Lower `linalg` operations to loops over buffers.
-- Represent stack or heap allocation.
-- Represent globals and constant buffers.
-- Lower memory accesses to LLVM or EmitC.
-- Map memory spaces for GPU or SPIR-V targets.
-- Preserve view metadata through `memref.subview`,
-  `memref.extract_strided_metadata`, `memref.collapse_shape`, and
-  `memref.expand_shape`.
-- Normalize layouts before affine or LLVM lowering.
-
-A common flow is:
+Now read the result *type* of the subview. The source has strides
+`[6, 1]` in elements. Its first selected element is `1 × 6 + 1 = 7`
+elements from the beginning. The first view axis steps by 6 elements
+and the second steps by 2. That gives `strided<[6, 2], offset: 7>`.
+Calculate the position in either system:
 
 ```text
-tensor / linalg / scf
-  -> bufferization
-  -> memref allocation, views, loads, stores, copies
-  -> memref metadata simplification and alias folding
-  -> convert memref to LLVM, EmitC, or SPIR-V
+view:   7 + 1 * 6 + 2 * 2 = 17
+source:     2 * 6 + 5 * 1 = 17
 ```
 
-## When To Use It
+The units are elements, not bytes. On a target with four-byte `i32`
+storage, that is 68 bytes from the aligned start of this identity
+layout. The view holds six logical elements. It does not describe
+six consecutive elements of memory.
 
-Use `memref` when the IR needs to talk about memory identity and memory effects.
+## Let a pass expose the alias
 
-Good uses include:
+```bash
+mlir-opt examples/window.mlir --fold-memref-alias-ops --canonicalize
+mlir-opt examples/window.mlir --expand-strided-metadata --canonicalize
+```
 
-- Allocating a temporary buffer with `memref.alloc`.
-- Allocating stack storage with `memref.alloca`.
-- Reading or writing one scalar element with `memref.load` and `memref.store`.
-- Passing buffers between functions after bufferization.
-- Representing a slice with `memref.subview`.
-- Representing a reshaped or collapsed view without copying data.
-- Asking for a runtime dimension with `memref.dim`.
-- Describing a global buffer with `memref.global` and `memref.get_global`.
-- Making layout metadata explicit before low-level conversion.
+The first command rewrites the store to refer directly to `%pixels`
+at (2, 5). That makes the dependence on the following load obvious.
+In this build both instructions remain. The pass made the addresses
+explicit; forwarding a stored value to a reader is another decision.
 
-Avoid using `memref` when the program is still best described as immutable
-tensor values. Moving to `memref` introduces aliasing, ownership, lifetime, and
-mutation concerns. That is useful, but it is also a different level of the
-compiler.
+The second command takes a different route. It expresses the view
+using `memref.reinterpret_cast` with offset 7, sizes 2 and 3, and
+strides 6 and 2. A subview's coordinates are relative to its
+**input view**. A reinterpret cast describes metadata relative to
+the underlying storage. If you build a second view starting from
+the tile, confusing those origins can silently point back into the
+wrong row.
 
-## Core Concepts
+## Choose a view or an independent copy
+
+Use a view for a filter that should modify the original image.
+For an undo history you need an independent snapshot or a scheme
+that preserves previous versions. Creating another subview with
+the same metadata does not preserve a single pixel. You can
+allocate a separate buffer with a compatible shape and copy the
+logical elements into it. It may use a different layout.
+
+This is the point where a decision about performance becomes a
+decision about correctness. A [tensor](tensor.md) describes which
+result you want. Once you choose overlapping views, the order of
+[reads and writes](terminology/memory-effects.md) is part of the
+answer.
+
+## Core concepts
 
 ### MemRef Types
 
@@ -117,7 +114,7 @@ The layout can be identity, strided, or an affine map. The memory space can
 identify target-specific storage such as GPU workgroup memory, SPIR-V storage
 classes, or custom backend spaces.
 
-### MemRef Values Are References
+### MemRef Values are References
 
 A memref SSA value is not the contents of the buffer. It is a reference to a
 buffer plus metadata.
@@ -132,7 +129,7 @@ tensor value: immutable shaped value
 memref value: mutable reference to storage
 ```
 
-### Ownership And Lifetime
+### Ownership and Lifetime
 
 `memref.alloc` allocates heap-like memory that must normally be paired with
 `memref.dealloc`.
@@ -144,7 +141,7 @@ makes that scope explicit.
 `memref.realloc` may allocate a new buffer, copy from the old buffer, and free
 the old storage depending on the requested size and lowering choices.
 
-### Views And Metadata
+### Views and Metadata
 
 Many MemRef ops do not move data. They only create a new view:
 
@@ -171,10 +168,13 @@ explicit pieces that later passes can analyze and lower more easily.
 
 ## Operations
 
-The current MemRef dialect in this LLVM checkout defines 32 generated
+::: {.op-index dialect="memref"}
+:::
+
+The MemRef dialect defines 32 generated
 operations.
 
-### Allocation And Lifetime
+### Allocation and Lifetime
 
 `memref.alloc`
 : Allocates a heap-like memory region described by a memref type. Dynamic
@@ -234,7 +234,7 @@ operations.
 These operations are older but still part of the dialect surface. They matter
 when a pipeline models explicit asynchronous memory transfers.
 
-### Shape And Queries
+### Shape and Queries
 
 `memref.dim`
 : Returns the size of one dimension of a ranked memref.
@@ -250,7 +250,7 @@ when a pipeline models explicit asynchronous memory transfers.
 `memref.get_global`
 : Produces the memref value for a named global.
 
-### Views, Casts, And Metadata
+### Views, Casts, and Metadata
 
 `memref.cast`
 : Casts between compatible memref types, often static and dynamic forms of the
@@ -379,7 +379,7 @@ explicitly. For example, `memref.multibuffer` expands an allocation by a factor
 to break loop-carried dependencies through a temporary buffer, while
 `memref.alloca_to_global` can move stack allocations into a module-level global.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 ### From Bufferization
 
@@ -483,9 +483,9 @@ The direct SPIR-V pattern set covers:
 SPIR-V has stricter storage-class and type rules than generic MemRef IR, so
 memory-space mapping and type legality matter more on this path.
 
-## Example IR
+## More examples
 
-### Heap Allocation, Load, Store, And Deallocation
+### Heap Allocation, Load, Store, and Deallocation
 
 ```mlir
 func.func @basic(%v: f32) -> f32 {
@@ -564,98 +564,58 @@ func.func @use_global() -> f32 {
 `memref.global` defines the storage. `memref.get_global` produces a memref value
 that can be loaded from.
 
-## Mental Model
+## Read the lifetime along with the layout
 
-Think of `memref` as "pointer plus shape metadata."
+Ask who allocated the image and which operation releases it. Here
+the caller supplied the full image, so this helper borrows the view.
+It neither allocates nor frees a buffer. Passing the tile onward
+does not extend the lifetime of the underlying allocation.
 
-The pointer tells the compiler where the storage begins. The metadata tells it
-how to interpret indices into that storage.
+For temporary storage, `memref.alloca` has the lifetime of its
+automatic allocation scope. Returning a subview does not turn that
+storage into a heap allocation. For `memref.alloc`, identify a
+unique release or transfer of ownership. Deallocate the original
+allocation, not an interior view. The
+[bufferization chapter](bufferization.md) shows where the compiler
+introduces ownership checks.
 
-For a ranked memref, an indexed access conceptually needs:
+## Common mistakes
 
-```text
-base pointer
-offset
-sizes
-strides
-indices
-element type
-memory space
-```
+- **Confusing a type change with a data move.** A transpose can
+  change the view without copying. An explicit `memref.copy` moves
+  elements. Check whether you need new contents or new indices.
+- **Inferring contiguity from shape.** An identity-layout `8 × 8`
+  view and one with element strides `[8, 1]` and offset zero
+  describe the same row-major addressing. Strides `[10, 1]` instead
+  leave two elements between consecutive rows. The shapes agree.
+- **Ignoring a dynamic stride.** A `?` in a layout means you need
+  the actual runtime metadata. Guessing one can misaddress every
+  element after the first.
+- **Lowering too soon.** Use `expand-strided-metadata` when a later
+  conversion requires the explicit sizes, offsets and strides.
+  Inspect memory spaces before target conversion; an address in
+  GPU workgroup storage cannot simply be treated as a host pointer.
 
-High-level MemRef IR keeps those details structured. Low-level lowering turns
-them into descriptors, pointer arithmetic, target storage classes, or C-like
-subscripts.
+## Source references
 
-The most important beginner shift is this:
+- [`mlir/include/mlir/Dialect/MemRef/IR/MemRefBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/MemRef/IR/MemRefBase.td)
+- [`mlir/include/mlir/Dialect/MemRef/IR/MemRefOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/MemRef/IR/MemRefOps.td)
+- [`mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp)
+- [`mlir/include/mlir/Dialect/MemRef/IR/MemoryAccessOpInterfaces.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/MemRef/IR/MemoryAccessOpInterfaces.td)
+- [`mlir/include/mlir/Dialect/MemRef/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/MemRef/Transforms/Passes.td)
+- [`mlir/include/mlir/Dialect/MemRef/TransformOps/MemRefTransformOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/MemRef/TransformOps/MemRefTransformOps.td)
+- [`mlir/lib/Dialect/MemRef/Transforms/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/MemRef/Transforms)
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td)
+- [`mlir/lib/Conversion/MemRefToLLVM/MemRefToLLVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/MemRefToLLVM/MemRefToLLVM.cpp)
+- [`mlir/lib/Conversion/MemRefToEmitC/MemRefToEmitC.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/MemRefToEmitC/MemRefToEmitC.cpp)
+- [`mlir/lib/Conversion/MemRefToSPIRV/MemRefToSPIRV.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/MemRefToSPIRV/MemRefToSPIRV.cpp)
+- [`mlir/lib/Conversion/BufferizationToMemRef/BufferizationToMemRef.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/BufferizationToMemRef/BufferizationToMemRef.cpp)
 
-```text
-Tensor transformations reason about values.
-MemRef transformations reason about storage, aliases, and effects.
-```
+To generate the operation reference from an LLVM source tree, set
+`LLVM_BUILD` to its build directory and run this at the source root.
 
-## Gotchas
-
-Views alias their source.
-
-`memref.subview`, `memref.cast`, `memref.reinterpret_cast`, `memref.transpose`,
-`memref.collapse_shape`, and `memref.expand_shape` usually produce new memref
-values that refer to the same underlying storage. Do not assume they copy data.
-
-`memref.alloc` needs lifetime management.
-
-Unless another pass owns deallocation, an allocated buffer should eventually
-have a matching `memref.dealloc`. Missing deallocation is a memory management
-bug in lowered IR.
-
-`memref.alloca` has scope-based lifetime.
-
-It is easier to use for temporary stack-like storage, but its lifetime is tied
-to control flow. Returning or storing an escaping view of stack storage is not a
-safe lowering strategy.
-
-Layouts are part of the type.
-
-Changing from `memref<8x8xf32>` to `memref<8x8xf32, strided<[8, 1]>>` is not
-just cosmetic. It changes how indices map to memory metadata.
-
-`memref.dim` may be dynamic or static.
-
-For static dimensions, canonicalization can often fold the result. For dynamic
-dimensions, the size is runtime metadata.
-
-`finalize-memref-to-llvm` is late.
-
-Run MemRef cleanup first when the IR still contains complex metadata operations.
-The pass description specifically calls out `expand-strided-metadata` as a
-preparation step for complex MemRef lowering.
-
-Memory spaces are target-sensitive.
-
-The MemRef dialect itself does not define all target memory-space semantics.
-Passes such as `map-memref-spirv-storage-class` interpret them for a particular
-target family.
-
-## Source Map
-
-Primary source files:
-
-- `mlir/include/mlir/Dialect/MemRef/IR/MemRefBase.td`
-- `mlir/include/mlir/Dialect/MemRef/IR/MemRefOps.td`
-- `mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp`
-- `mlir/include/mlir/Dialect/MemRef/IR/MemoryAccessOpInterfaces.td`
-- `mlir/include/mlir/Dialect/MemRef/Transforms/Passes.td`
-- `mlir/include/mlir/Dialect/MemRef/TransformOps/MemRefTransformOps.td`
-- `mlir/lib/Dialect/MemRef/Transforms/`
-- `mlir/include/mlir/Conversion/Passes.td`
-- `mlir/lib/Conversion/MemRefToLLVM/MemRefToLLVM.cpp`
-- `mlir/lib/Conversion/MemRefToEmitC/MemRefToEmitC.cpp`
-- `mlir/lib/Conversion/MemRefToSPIRV/MemRefToSPIRV.cpp`
-- `mlir/lib/Conversion/BufferizationToMemRef/BufferizationToMemRef.cpp`
-
-Generated op documentation source:
-
-```text
-mlir-tblgen --gen-op-doc -dialect=memref \
+```bash
+mlir-tblgen --gen-op-doc -dialect=memref -I mlir/include \
+  -I "$LLVM_BUILD/tools/mlir/include" \
   mlir/include/mlir/Dialect/MemRef/IR/MemRefOps.td
 ```

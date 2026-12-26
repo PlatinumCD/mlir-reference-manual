@@ -1,31 +1,88 @@
 # CIRCT `interop` Dialect
 
-The CIRCT `interop` dialect represents partially lowered interoperability layers between CIRCT backends, external simulators, generated C or C++ code, and other tools. Its job is to avoid custom pairwise glue for every combination of tool and backend. Instead, an instance-side lowering can describe "this external thing needs persistent state, initialization, update, and cleanup" in a common form, and a container-side lowering can decide how to embed that into the surrounding target.
+Imagine a stereo audio processor that runs the same filter on the
+left and right channels. You already have a simulator for the filter.
+Can both channels call the same C++ code? Yes. Can they share the
+same C++ **object**? Not if it remembers the last sample.
 
-For a beginner, the key idea is that `interop` is a bridge dialect. It is not a hardware dialect like `hw`, not a simulator dialect like `sim`, and not a C++ dialect like `systemc` or `emitc`. It is a common intermediate layer for partially lowered procedural interoperability. It lets CIRCT say: allocate state for an external instance, initialize that state, call an update body each time the surrounding container runs, and clean the state up later.
+This is the problem `interop` solves during conversion. An external
+instance knows how to construct a model, drive its inputs, evaluate it
+and read its outputs. The host knows where it can keep persistent
+objects and when its processes run. The two parts need to agree on a
+lifetime before the compiler can generate correct glue code.
 
-This matters because hardware tools often need to mix worlds. A design may be mostly lowered through CIRCT, while one instance is simulated by Verilator, another is exposed through a C ABI, and another is emitted as textual C++. Without a common interop layer, every pair of producer and container would need bespoke lowering code.
+## A bug with perfectly good types
 
-## Operation Inventory
+For a concrete thought experiment, take the simplest possible
+stateful filter: return the previous sample, then remember the
+current one. The initial sample is zero. Suppose the host always
+evaluates left before right.
 
-The `interop` dialect defines these operations:
+| Step | Inputs (L, R) | Two independent histories | One shared history |
+|--:|:--|:--|:--|
+| 1 | (10, 90) | (0, 0) | (0, 10) |
+| 2 | (20, 80) | (10, 90) | (90, 20) |
+| 3 | (30, 70) | (20, 80) | (80, 30) |
 
-```text
-interop.procedural.alloc
-interop.procedural.init
-interop.procedural.update
-interop.procedural.dealloc
-interop.return
+With one object, the right channel reads the sample the left channel
+just stored. Constructing a fresh object on every call is wrong too:
+both outputs would stay zero. The right lifetime is **one object per
+instance, shared across evaluations of that instance**.
+
+## Inspect the generated ownership
+
+[stereo.mlir](../examples/circt/stereo.mlir) declares a foreign
+module and uses it twice. The filter implementation is external:
+the table above describes an example behavior, not something the
+compiler can infer from these ports.
+
+```mlir
+hw.module.extern @Filter(in %sample: i32, out result: i32)
+
+hw.module @Stereo(in %left: i32, in %right: i32, out l: i32, out r: i32) {
+  %l = systemc.interop.verilated "leftFilter" @Filter
+      (sample: %left: i32) -> (result: i32)
+  %r = systemc.interop.verilated "rightFilter" @Filter
+      (sample: %right: i32) -> (result: i32)
+  hw.output %l, %r : i32, i32
+}
 ```
 
-It also defines an `InteropMechanism` enum attribute with these mechanisms:
-
-```text
-cffi
-cpp
+```bash
+circt-opt examples/circt/stereo.mlir --systemc-lower-instance-interop \
+  -o stereo-life.mlir
 ```
 
-`cffi` means C foreign function interface. `cpp` means textual C++.
+Find the two `interop.procedural.alloc` results. Both have type
+`!emitc.ptr<!emitc.opaque<"VFilter">>`, but they are **different
+values**. Follow the first through `init`, `update` and `dealloc`.
+The update signature, with names shortened, looks like this:
+
+```mlir
+%l = interop.procedural.update cpp [%state] (%left)
+    : [!emitc.ptr<!emitc.opaque<"VFilter">>] (i32) -> i32 {
+^bb0(%obj: !emitc.ptr<!emitc.opaque<"VFilter">>, %x: i32):
+  // Write obj->sample, call obj->eval(), read obj->result.
+  // Return the result with interop.return.
+}
+```
+
+In this excerpt the square brackets identify persistent state and
+the parentheses identify this evaluation's inputs. Both become
+block arguments, in that order. The return value is a sample, not a
+replacement object. The next evaluation can observe changes to the
+object through the pointer. Reassigning a local copy of the pointer
+would not replace the host's persistent handle.
+
+Inside the region, locate the assignment, the indirect call and the
+output read. A read before the call could report the previous
+evaluation. That extra delay is independent of whether the filter
+itself is meant to delay the audio.
+
+## Operation reference
+
+::: {.op-index dialect="interop"}
+:::
 
 ## The Procedural Lifecycle
 
@@ -51,67 +108,34 @@ With `cffi`, the intended boundary is a C foreign function interface. State is e
 
 The mechanism attribute is important because it prevents the IR from pretending that all tools accept the same types and operations. A C++ pointer to a Verilated class is meaningful in a C++ emission path. A C ABI may only be able to see it as an opaque pointer.
 
-## When To Use It
+## Where this pass stops
 
-Use `interop` when a dialect lowers an external instance but cannot or should not decide exactly how the surrounding container will host it. For example, a SystemC interop operation can lower a Verilated instance into the four procedural lifecycle operations. Later, a SystemC container lowering can move allocation into a module field, initialization into a constructor, update logic into a method, and deallocation into a destructor.
+The result contains the **instance side** of the conversion. It still
+needs a host. A C++ container could put the pointer in a member,
+construct the model in its constructor, update it from a method and
+release it in its destructor. Keeping those four operations separate
+allows them to move to different places in the final program.
 
-Do not use `interop` to describe normal hardware structure. Use `hw`, `comb`, `seq`, `sv`, `systemc`, or other target dialects for concrete structure and behavior. `interop` is the temporary contract between an instance lowering and a container lowering.
+This revision does not provide a general `interop` pass that turns
+every such container into a complete executable. In particular,
+appending `--convert-hw-to-systemc` to this example rejects
+`hw.module.extern`. The declaration is not a definition of a
+[SystemC](circt-systemc.md) module. A complete simulation would also
+need the external model, its generated header and an evaluation
+schedule. Neither the word `update` nor a call to `eval` means
+“advance the clock one cycle.”
 
-It is especially useful when a tool wants to support multiple external backends or testbench interfaces without writing a custom conversion for every pair. The dialect's rationale uses simulation as the motivating example: a testbench should not have to be rewritten for Verilator, LLHD simulation, and another simulator if CIRCT can generate standardized interface layers.
+To review a proposed lowering, trace **each** object from creation to
+cleanup. Check that unrelated instances cannot alias, that no update
+runs before initialization or after cleanup, and that the inputs
+match the block arguments. The verifier can reject a mismatched
+argument type. It cannot tell you that two correctly typed handles
+accidentally send both channels through the left filter.
 
-## SystemC Instance-Side Lowering
+## Sources and tests
 
-The concrete lowering in this checkout is `systemc-lower-instance-interop`. It lowers `systemc.interop.verilated` into Interop procedural operations.
-
-The lowering creates an `emitc` pointer type for the Verilated module class, using a name like `V<module>`. It emits an include for the generated Verilator header. Then it creates:
-
-```text
-interop.procedural.alloc
-interop.procedural.init
-interop.procedural.update
-interop.procedural.dealloc
-```
-
-The `alloc` op requests a persistent C++ pointer to the Verilated module. The `init` body creates the object with a C++ new-style operation and returns the pointer. The `update` body writes input values into Verilated module fields, calls the `eval` member, reads output fields, and returns them. The `dealloc` body deletes the object.
-
-This pass is an instance-side lowering. It does not fully decide where persistent state will live in the final SystemC module. It produces a structured interop representation that a later container-side lowering can embed properly.
-
-## Container-Side Lowering
-
-The rationale describes container-side lowering as the second half of the design. A container operation, such as a `systemc.module`, implements an interface that knows how to lower allocation, initialization, update, and deallocation in that container.
-
-For SystemC, this means allocation can become a C++ member variable, initialization can move into a constructor, update can become code inside a method, and deallocation can move into a destructor. The key is that the closest surrounding container decides where each lifecycle piece belongs.
-
-The rationale also explains why the dialect uses separate lifecycle operations instead of one operation with multiple regions. Separate operations can be moved independently. Allocation can be hoisted to a top-level field, initialization can be moved to a constructor, update can remain inside an executable method, and deallocation can move to a destructor.
-
-## Transformations And Conversions
-
-The Interop dialect itself does not define local passes in this checkout. Its transformations are provided by dialects that produce or consume Interop operations.
-
-The visible producer pass is:
-
-```text
-systemc-lower-instance-interop
-```
-
-That pass uses `populateSystemCLowerInstanceInteropPatterns` and converts `systemc.interop.verilated` into the Interop procedural lifecycle.
-
-The rationale describes a broader architecture:
-
-```text
-instance-side lowering -> interop procedural ops -> container-side lowering
-```
-
-Instance-side lowering belongs to the dialect that knows the external instance. Container-side lowering belongs to the dialect that knows how to host lifecycle code. Bridging patterns can translate between interop mechanisms, such as from `cpp` to `cffi`, when the instance body and the container support different mechanisms.
-
-For a beginner, the important implication is that Interop operations are usually not the final target. They are coordination points. If they remain in the IR near the end of a flow, it usually means a needed container-side lowering or mechanism bridge has not run yet.
-
-## How To Read interop IR
-
-Start by finding `interop.procedural.alloc`. Its result values identify the persistent state for an external instance. Then find the matching `init`, `update`, and `dealloc` operations that consume those state values.
-
-Next, check the mechanism: `cpp` means the body is currently valid in a textual C++ world; `cffi` means the intended interface is C-compatible. If the surrounding container only supports another mechanism, a bridge is needed.
-
-Finally, inspect `interop.procedural.update`. Its inputs and results are the functional boundary of the external instance. The state operands tell you what persists, while the update inputs and outputs tell you what the surrounding design exchanges with the external tool on each execution.
-
-The dialect implies partial lowering. It says "we know the lifecycle and behavior of this interop instance, but the final hosting location still belongs to a later lowering stage."
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/Interop/Interop.td)
+- [The instance-side transformation](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/SystemC/Transforms/interop.mlir)
+- [How member accesses and calls are built](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/lib/Dialect/SystemC/Transforms/SystemCLowerInstanceInterop.cpp)
+- [Region and state mismatches](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/Interop/errors.mlir)
+- [The proposed separation of host, instance and calling convention](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/docs/Dialects/Interop/RationaleInterop.md)

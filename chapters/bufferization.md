@@ -1,75 +1,125 @@
 # `bufferization` Dialect
 
-## Beginner Summary
+A caller hands us space for eight output pixels. Our job is to fill
+them all with the same value. After lowering we find a second
+eight-pixel buffer, a fill, and a copy back to the caller. The
+answer is right, but why did we write every pixel twice?
 
-The `bufferization` dialect supports the move from tensor IR to buffer IR.
+[Bufferization as a compiler process](terminology/bufferization.md)
+is about finding storage for tensor values. The `bufferization`
+**dialect** gives the program ways to express where that storage
+can come from, where a result must end up and what aliases the
+compiler is allowed to assume. The order in which we supply those
+facts can determine whether we pay for a temporary.
 
-In MLIR, tensor values describe mathematical values. They are often immutable,
-SSA-style, and convenient for optimization. Real machine code eventually needs
-memory: allocations, reads, writes, copies, and deallocations. Bufferization is
-the process that maps tensor computations onto buffers, usually represented with
-`memref` types and `memref` operations.
+## Read the output requirement backward
 
-The dialect itself is small: it has seven operations. The surrounding
-infrastructure is large: One-Shot Bufferize, bufferization interfaces,
-deallocation passes, allocation hoisting passes, and Transform dialect ops.
+Open [paint.mlir](../examples/paint.mlir).
 
-## Why This Dialect Exists
+```mlir
+func.func @paint(%dst: memref<8xf32>, %v: f32) {
+  %empty = tensor.empty() : tensor<8xf32>
+  %painted = linalg.fill ins(%v : f32) outs(%empty : tensor<8xf32>) -> tensor<8xf32>
+  bufferization.materialize_in_destination %painted in restrict writable %dst
+      : (tensor<8xf32>, memref<8xf32>) -> ()
+  return
+}
+```
 
-Tensor IR is good for analysis because tensor values behave like immutable SSA
-values. Buffer IR is good for execution because it talks about memory. A
-compiler needs a controlled bridge between the two.
+Read the last operation before the return first. Whatever strategy
+we choose, the result must be in `%dst` when we finish.
+`bufferization.materialize_in_destination` states that requirement.
+The caller has already allocated the buffer.
 
-The `bufferization` dialect exists to make that bridge explicit:
+The fill uses `%empty` as a destination with the right shape.
+`tensor.empty` provides no useful initial pixel values. That is
+safe here because `linalg.fill` overwrites every position. A
+reduction that adds into its destination would need actual initial
+values instead.
 
-- It marks tensor values that should become fresh allocations.
-- It materializes boundaries between tensor and buffer worlds.
-- It records where a tensor should be written into a destination buffer.
-- It represents ownership-aware deallocation before lowering to raw
-  `memref.dealloc`.
-- It provides interfaces that tell One-Shot Bufferize how an op reads, writes,
-  aliases, and allocates buffers.
+## Compare three stopping points
 
-The dialect description states the central idea directly: bufferization is the
-process of converting `tensor` types to `memref` types.
+First, ask One-Shot Bufferize to work with the chain as written.
 
-## When It Matters
+```bash
+mlir-opt examples/paint.mlir --one-shot-bufferize
+```
 
-Bufferization matters whenever an MLIR pipeline starts with tensor-level IR and
-needs to reach executable lower-level IR.
+The pass finds the fill's immediate destination, allocates storage
+for it, fills that allocation, and emits a copy into `%dst`. There
+is no proof in the final copy alone that we wanted an *independent*
+intermediate value. We might be able to arrange a more useful
+destination earlier.
 
-It is common in:
+```bash
+mlir-opt examples/paint.mlir --eliminate-empty-tensors
+```
 
-- Linalg-on-tensors pipelines.
-- Tensor programs that eventually lower to loops, LLVM, GPU code, or another
-  low-level target.
-- Pipelines that need to decide whether tensor results can reuse destination
-  buffers.
-- Pipelines that must insert deallocations and avoid memory leaks.
-- Compiler debugging sessions where unexpected copies or allocations appear.
+Look at the new input to `linalg.fill`. The compiler has worked
+backward from the required destination. It introduces a tensor
+view of the caller's buffer.
 
-If you are learning MLIR lowering, bufferization is one of the key transitions:
-it is where value semantics meet memory semantics.
+```mlir
+%t = bufferization.to_tensor %dst restrict writable
+    : memref<8xf32> to tensor<8xf32>
+```
 
-## When To Use It
+The old empty operation can still appear before cleanup. Check its
+**users**. The fill now targets `%t`, giving bufferization a concrete
+storage candidate. Finish the experiment.
 
-Use bufferization infrastructure when:
+```bash
+mlir-opt examples/paint.mlir --eliminate-empty-tensors \
+  --one-shot-bufferize --canonicalize
+```
 
-- Your IR has tensors and you need memrefs.
-- Your dialect implements tensor operations and should participate in
-  One-Shot Bufferize.
-- You need to preserve partial tensor/buffer boundaries with `to_tensor` or
-  `to_buffer`.
-- You need to control where a tensor result materializes.
-- You need automatic deallocation after bufferization.
+```mlir
+func.func @paint(%dst: memref<8xf32>, %v: f32) {
+  linalg.fill ins(%v : f32) outs(%dst : memref<8xf32>)
+  return
+}
+```
 
-Do not use it as a replacement for `memref` once your program is fully in
-buffer form. After bufferization and deallocation cleanup, most
-`bufferization` ops should disappear or lower to `memref`/control-flow ops.
+The output has no extra allocation and no copy. Without the final
+cleanup you may see a copy from `%dst` to itself. That is a good
+reason to inspect intermediate IR: the pass that allowed storage
+reuse and the pass that removed the redundant operation are
+different passes.
 
-## Core Concepts
+## What the two keywords promise
 
-### Tensor Values Versus Buffers
+`writable` tells the compiler the buffer may be written. It is
+required for the buffer destination in this operation.
+`restrict` rules out competing restricted tensor boundaries for the
+same buffer or its aliases under the operation's contract. That
+lets empty-tensor elimination transfer the restriction to a newly
+created `to_tensor`. It does not make two overlapping subviews
+physically independent.
+
+Remove only `restrict` and run the full experiment again. This
+build retains the allocation and copy. The compiler has less
+evidence. Do not add the keyword just to get the faster output.
+Check the other ways that storage enters tensor IR, including
+[aliased views](memref.md), before making the promise.
+
+## Who frees the temporary?
+
+Run a version that deliberately keeps the first allocation.
+
+```bash
+mlir-opt examples/paint.mlir --one-shot-bufferize \
+  --buffer-deallocation-pipeline --canonicalize
+```
+
+Find `memref.dealloc` after the copy. It frees the temporary,
+not the caller's buffer. Eliminating a temporary and managing its
+lifetime are independent ways to improve a lowering. When a buffer
+escapes through a return or has aliases, lifetime decisions can be
+considerably more involved than this local example.
+
+## Core concepts
+
+### Tensor Values versus Buffers
 
 A tensor SSA value represents a value. A memref represents storage. Bufferization
 asks: which tensor values can share the same storage, and where must the
@@ -77,7 +127,8 @@ compiler allocate or copy?
 
 For example, an operation in destination-passing style already receives a
 destination tensor. If analysis proves it is safe, the result can reuse the
-destination buffer. If not, the compiler inserts a new allocation and copy.
+destination buffer. Otherwise, the compiler may need a new allocation. Whether it must copy
+old contents depends on what the operation reads and overwrites.
 
 ### One-Shot Bufferize
 
@@ -85,10 +136,11 @@ One-Shot Bufferize is the main analysis and rewrite pass. It analyzes SSA
 use-def chains of tensor values, decides which operands can bufferize in place,
 and rewrites tensor IR to buffer IR.
 
-The important beginner idea is "in-place versus out-of-place":
+Read the in-place decision on the destination operand:
 
 - In-place means a tensor result reuses an existing destination buffer.
-- Out-of-place means a new buffer allocation and copy are needed.
+- Out-of-place means the result uses different storage. A complete
+  overwrite can avoid copying initial values.
 
 Read-after-write conflicts are the classic reason an operand cannot bufferize
 in place.
@@ -109,7 +161,7 @@ buffer-based.
 They are usually temporary. A complete bufferization pipeline should fold or
 lower them away unless partial bufferization is intentionally being used.
 
-### Ownership And Deallocation
+### Ownership and Deallocation
 
 Allocating buffers is only half the problem. A compiler also needs to deallocate
 them exactly once and not before their last use.
@@ -136,12 +188,14 @@ This is why many dialects can participate in bufferization without being in the
 
 ## Operations
 
-The dialect has seven operations.
+::: {.op-index dialect="bufferization"}
+:::
+
+The six operations separate allocation, ownership and changes of representation.
 
 | Operation | Purpose |
 | --- | --- |
 | `bufferization.alloc_tensor` | Creates a tensor value that bufferizes to a fresh buffer allocation. |
-| `bufferization.clone` | Clones a memref-like buffer; later lowers to allocation plus copy. |
 | `bufferization.dealloc` | Ownership-aware deallocation of memrefs with retained-alias checks. |
 | `bufferization.dealloc_tensor` | Tensor-level deallocation marker, especially relevant for sparse storage. |
 | `bufferization.materialize_in_destination` | Requires a source tensor to materialize in a destination tensor or memref. |
@@ -165,15 +219,6 @@ Important details:
 - `size_hint` is used for sparse tensors.
 - If there is no `copy`, reading the result before writing to it observes
   undefined contents.
-
-### `bufferization.clone`
-
-`clone` takes a memref and returns another memref. Valid implementations may
-alias the input and output or make an actual copy, so mutating either side after
-the clone has undefined behavior.
-
-The cleanup conversion `-convert-bufferization-to-memref` lowers surviving
-`bufferization.clone` ops to `memref.alloc` plus `memref.copy`.
 
 ### `bufferization.dealloc`
 
@@ -244,7 +289,7 @@ returned buffer will not be written.
 | `-bufferization-lower-deallocations` | Lower `bufferization.dealloc` to `memref.dealloc` plus control flow/helper code. |
 | `-optimize-allocation-liveness` | Move deallocations closer to the last use of an allocation. |
 
-### Allocation Placement And Calling Convention Passes
+### Allocation Placement and Calling Convention Passes
 
 | Pass | Purpose |
 | --- | --- |
@@ -293,9 +338,9 @@ The bufferization extension to the Transform dialect provides:
 These are not operations in the `bufferization` dialect. They are Transform
 dialect operations that control bufferization passes.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
-### Tensor IR To Buffer IR
+### Tensor IR to Buffer IR
 
 The main path is:
 
@@ -309,7 +354,7 @@ Only operations that implement `BufferizableOpInterface` are bufferized. If
 `allow-unknown-ops` is enabled, unknown operations are wrapped with
 `bufferization.to_buffer` and `bufferization.to_tensor` at boundaries.
 
-### Bufferization Dialect To MemRef
+### Bufferization Dialect to MemRef
 
 The cleanup conversion is:
 
@@ -317,10 +362,12 @@ The cleanup conversion is:
 -convert-bufferization-to-memref
 ```
 
-This pass converts remaining bufferization operations into the MemRef dialect.
-In the current implementation, it handles surviving `bufferization.clone` and
-`bufferization.dealloc` operations. It is a cleanup pass; it does not perform
-memory analysis or fix leaks.
+At this [revision of the pass](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td#L298)
+the conversion lowers **only** `bufferization.dealloc`. Despite
+its broad name it does not bufferize a tensor program, analyze
+ownership or repair a leak. A surviving `bufferization.to_tensor`
+needs attention earlier in the pipeline. Check whether all its
+users were bufferized and both sides of a conversion agree.
 
 ### Deallocation Lowering
 
@@ -336,9 +383,9 @@ bufferization.dealloc
 The key idea is that `bufferization.dealloc` can express alias-aware ownership
 logic. `memref.dealloc` is the final primitive deallocation operation.
 
-## Example IR
+## More examples
 
-### Tensor And Buffer Boundary
+### Tensor and Buffer Boundary
 
 ```mlir
 func.func @tensor_buffer_boundary(%m: memref<4xf32>,
@@ -354,7 +401,7 @@ func.func @tensor_buffer_boundary(%m: memref<4xf32>,
 The `restrict writable` boundary tells One-Shot Bufferize that `%t` is the
 tensor view of `%m` and can be written through.
 
-### Forcing A Fresh Tensor Allocation
+### Forcing a Fresh Tensor Allocation
 
 ```mlir
 func.func @allocate_tensor(%d0: index,
@@ -368,7 +415,7 @@ func.func @allocate_tensor(%d0: index,
 `%scratch` bufferizes to a new uninitialized buffer. `%copy` bufferizes to a new
 buffer initialized from `%src`.
 
-### Materializing Into A Destination Buffer
+### Materializing into a Destination Buffer
 
 ```mlir
 func.func @materialize(%src: tensor<?xf32>, %dest: memref<?xf32>) {
@@ -395,19 +442,33 @@ func.func @dealloc_example(%a: memref<4xf32>,
 The deallocation happens only if `%own` is true and `%a` is not retained through
 an alias. The returned value is the updated ownership condition for `%retain`.
 
-### Clone Cleanup
+### Request an independent copy
+
+Older dumps can contain `bufferization.clone`. That operation
+is absent from the source revision used here. If you need a
+second, **independently writable** array after bufferization,
+express that stronger requirement with an allocation and copy:
 
 ```mlir
-func.func @clone_example(%m: memref<?xf32>) -> memref<?xf32> {
-  %copy = bufferization.clone %m : memref<?xf32> to memref<?xf32>
+func.func @independent(%m: memref<?xf32>) -> memref<?xf32> {
+  %c0 = arith.constant 0 : index
+  %n = memref.dim %m, %c0 : memref<?xf32>
+  %copy = memref.alloc(%n) : memref<?xf32>
+  memref.copy %m, %copy : memref<?xf32> to memref<?xf32>
   return %copy : memref<?xf32>
 }
 ```
 
-After `-convert-bufferization-to-memref`, this kind of clone becomes an
-allocation plus `memref.copy`.
+The load of the length is necessary because `?` is a property
+of the type, not a runtime allocation size. Changing the first
+element through the new reference cannot update the source.
+This function transfers responsibility for releasing the new
+allocation to its caller. In tensor IR, a fresh
+`bufferization.alloc_tensor` with a copy operand lets the
+bufferizer handle the transition. Don't add a copy just to
+change how the same storage is viewed.
 
-## A Practical Pipeline Shape
+## A practical pipeline
 
 A typical tensor-to-buffer pipeline has this shape:
 
@@ -429,23 +490,26 @@ The exact order varies by project, but two rules are stable:
 - Run deallocation after bufferization if One-Shot Bufferize introduced
   allocations.
 
-## Mental Model
+## Compare a fill with a partial update
 
-Think of bufferization as answering three questions:
+Replace the thought experiment with one corrected pixel out of eight.
+If the other seven must keep their previous values, filling a fresh
+allocation at one position is insufficient. You must start with the
+previous contents or arrange for safe in-place reuse. If the old image
+is still needed, reusing its only storage may be wrong as well.
 
-1. What buffer represents each tensor value?
-2. Which tensor results can reuse an existing buffer?
-3. Who owns each allocated buffer, and where is it deallocated?
+Use the [two-version experiment](terminology/bufferization.md) to
+inspect that conflict. When investigating a copy, distinguish a
+missing destination from a real need to preserve old data. They
+look alike in the lowered IR but call for different fixes.
 
-The `bufferization` dialect provides the markers and boundary operations. The
-interfaces and passes perform most of the analysis.
-
-## Gotchas
+## Common mistakes
 
 - One-Shot Bufferize does not insert final deallocations. Use the deallocation
   pipeline after it.
-- `tensor.empty` has no contents. It must be eliminated or turned into
-  `bufferization.alloc_tensor` before it can be fully bufferized.
+- `tensor.empty` has unspecified contents. It may bufferize directly
+  to an allocation here. Eliminating it first can avoid that allocation;
+  `empty-tensor-to-alloc-tensor` instead makes the allocation explicit.
 - `to_tensor restrict` is a promise. If the same buffer is exposed through
   another aliasing `to_tensor restrict`, bufferization can be wrong.
 - `writable` affects in-place decisions. Without it, writes through a tensor
@@ -459,32 +523,32 @@ interfaces and passes perform most of the analysis.
   graphs, external tensor-returning functions, and complex multi-block cases
   are not generally supported by the experimental path.
 
-## Source Map
+## Source references
 
 Important source files in the LLVM tree:
 
-- `mlir/include/mlir/Dialect/Bufferization/IR/BufferizationBase.td` defines the
+- [`mlir/include/mlir/Dialect/Bufferization/IR/BufferizationBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Bufferization/IR/BufferizationBase.td) defines the
   dialect and dialect-level attributes.
-- `mlir/include/mlir/Dialect/Bufferization/IR/BufferizationOps.td` defines the
+- [`mlir/include/mlir/Dialect/Bufferization/IR/BufferizationOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Bufferization/IR/BufferizationOps.td) defines the
   seven core operations.
-- `mlir/include/mlir/Dialect/Bufferization/IR/BufferizableOpInterface.td`
+- [`mlir/include/mlir/Dialect/Bufferization/IR/BufferizableOpInterface.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Bufferization/IR/BufferizableOpInterface.td)
   defines the core One-Shot Bufferize interface.
-- `mlir/include/mlir/Dialect/Bufferization/IR/AllocationOpInterface.td`
+- [`mlir/include/mlir/Dialect/Bufferization/IR/AllocationOpInterface.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Bufferization/IR/AllocationOpInterface.td)
   defines allocation-related hooks used by deallocation and hoisting.
-- `mlir/include/mlir/Dialect/Bufferization/IR/BufferizationTypeInterfaces.td`
+- [`mlir/include/mlir/Dialect/Bufferization/IR/BufferizationTypeInterfaces.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Bufferization/IR/BufferizationTypeInterfaces.td)
   defines tensor-like and buffer-like type interfaces.
-- `mlir/include/mlir/Dialect/Bufferization/Transforms/Passes.td` declares the
+- [`mlir/include/mlir/Dialect/Bufferization/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Bufferization/Transforms/Passes.td) declares the
   bufferization and deallocation passes.
-- `mlir/lib/Dialect/Bufferization/Transforms/OneShotAnalysis.cpp` implements
+- [`mlir/lib/Dialect/Bufferization/Transforms/OneShotAnalysis.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Bufferization/Transforms/OneShotAnalysis.cpp) implements
   One-Shot analysis.
-- `mlir/lib/Dialect/Bufferization/Transforms/Bufferize.cpp` implements common
+- [`mlir/lib/Dialect/Bufferization/Transforms/Bufferize.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Bufferization/Transforms/Bufferize.cpp) implements common
   bufferization rewriting support.
-- `mlir/lib/Dialect/Bufferization/Transforms/OwnershipBasedBufferDeallocation.cpp`
+- [`mlir/lib/Dialect/Bufferization/Transforms/OwnershipBasedBufferDeallocation.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Bufferization/Transforms/OwnershipBasedBufferDeallocation.cpp)
   implements ownership-based deallocation.
-- `mlir/lib/Dialect/Bufferization/Pipelines/BufferizationPipelines.cpp`
+- [`mlir/lib/Dialect/Bufferization/Pipelines/BufferizationPipelines.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Bufferization/Pipelines/BufferizationPipelines.cpp)
   registers `buffer-deallocation-pipeline`.
-- `mlir/include/mlir/Conversion/Passes.td` declares
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td) declares
   `convert-bufferization-to-memref`.
-- `mlir/include/mlir/Dialect/Bufferization/TransformOps/BufferizationTransformOps.td`
+- [`mlir/include/mlir/Dialect/Bufferization/TransformOps/BufferizationTransformOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Bufferization/TransformOps/BufferizationTransformOps.td)
   defines the Transform dialect operations for bufferization.
-- `mlir/test/Dialect/Bufferization/` contains operation and pass tests.
+- [`mlir/test/Dialect/Bufferization/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Bufferization) contains operation and pass tests.

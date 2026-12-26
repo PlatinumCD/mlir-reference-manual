@@ -1,74 +1,95 @@
 # `irdl` Dialect
 
-## Beginner Summary
+Your image editor emits an operation called `photo.brighten`.
+The input pixel is `f32`. A change to the importer accidentally
+declares its result to be `f64`. The operation's user expects
+`f64` too, so every SSA use agrees with its definition. How can
+the compiler know that the operation **itself** breaks a rule?
 
-`irdl` stands for Intermediate Representation Definition Language. It is a
-dialect for defining other MLIR dialects using MLIR itself.
+You could rebuild the tool with a new C++ dialect. For a prototype
+you can also give it a second MLIR file that describes the rules
+of the first. IRDL is the **IR Definition Language**. Its operations
+describe the allowed structure of *other* operations, types and
+attributes. The definition and the program both use MLIR syntax,
+but only one of the two files describes pixels.
 
-Most MLIR dialects are defined ahead of time with TableGen and C++. IRDL gives
-MLIR an IR-level way to describe dialects, operations, attributes, types, and
-their verifier constraints. That means a dialect definition can be parsed,
-inspected, transformed, loaded dynamically, or translated into C++.
+## Write the contract before writing a pass
 
-IRDL is not a computation dialect. It does not represent the user's program.
-It represents the definition of an IR.
+Suppose a pixel and an adjustment are two floating-point scalars.
+The format permits either single or double precision. All arguments
+and the result of **one** instruction must use the same precision.
+Here is [photo.mlir](../examples/photo.mlir):
 
-## Why This Dialect Exists
+```mlir
+irdl.dialect @photo {
+  irdl.operation @brighten {
+    %small = irdl.is f32
+    %large = irdl.is f64
+    %channel = irdl.any_of(%small, %large)
+    irdl.operands(pixel: %channel, delta: %channel)
+    irdl.results(output: %channel)
+  }
+}
+```
 
-MLIR is extensible, but normal dialect development requires C++ and TableGen.
-That is powerful, but it is not always portable or dynamic.
+The symbol names supply the two parts of `photo.brighten`. The
+`irdl.is` operations stand for exact type constraints. Think of
+`%channel` as one blank on a form. The verifier can fill it with
+either permitted type. Once filled for this instruction, it must
+agree everywhere it is referenced. A new instruction gets a fresh
+form. This lets one function use both single- and double-precision
+operations without allowing mixed precision within an operation.
 
-IRDL exists to make dialect definitions themselves into MLIR data. This helps
-with:
+Compare the contract with [adjust.mlir](../examples/adjust.mlir),
+written in [generic assembly](terminology/custom-assembly-syntax.md)
+because we supplied no custom parser:
 
-- portable dialect descriptions;
-- runtime loading of dialects;
-- dialect analysis and simplification;
-- generating C++ dialect definitions from IR;
-- testing dialect ideas without writing full C++ infrastructure;
-- tools that reason about verifier constraints, such as fuzzers or SMT-based
-  analyses.
+```text
+func.func @adjust(%x: f32, %d: f32) -> f32 {
+  %y = "photo.brighten"(%x, %d) : (f32, f32) -> f32
+  return %y : f32
+}
+```
 
-The key idea is that a dialect definition can be represented as structured IR
-instead of only as compiler source code.
+```bash
+mlir-opt --irdl-file=examples/photo.mlir examples/adjust.mlir
+```
 
-## When It Matters
+A round trip here means “well formed under this definition.” It
+doesn't mean any implementation knows how to brighten a pixel.
+Should a channel at 0.9 plus a delta of 0.2 saturate at 1.0 or
+return 1.1? Both answers have the right type. The operation author
+must document the numerical rule, and a lowering or interpreter
+must implement it. Even permission to remove an unused instruction
+requires knowing what effects it may have.
 
-IRDL matters when you want to define or inspect the structure of dialects.
+## Take just one rule away
 
-You are likely to see it when:
+In a scratch copy of `adjust.mlir`, change the function's result
+type, the operation's result type and the type on `return` to `f64`.
+Keep the inputs at `f32`. This is an important experimental
+control: changing just the type on `return` creates an ordinary
+SSA type error that would hide the question we want to ask.
 
-- loading a dynamic dialect with `mlir-opt --irdl-file=...`;
-- writing tests for dynamically defined operations or types;
-- translating IRDL definitions to C++ with `mlir-translate --irdl-to-cpp`;
-- generating IRDL from TableGen with `tblgen-to-irdl`;
-- using transform dialect support to match payload operations against an IRDL
-  definition;
-- experimenting with dialect definitions before committing to C++/TableGen.
+```bash
+mlir-opt --allow-unregistered-dialect mixed.mlir
+mlir-opt --irdl-file=examples/photo.mlir mixed.mlir
+```
 
-You are less likely to see IRDL in a normal lowering pipeline from tensor code
-to machine code.
+The first command can round-trip an opaque operation with this
+signature. The second reports `expected 'f32' but got 'f64'` at
+the operation. Allowing unknown dialects is useful for transporting
+generic IR, but it can mask an importer bug. In a test intended
+to catch such bugs, load the contract.
 
-## When To Use It
+Now change **all** channel types to `i32`. Equality alone is
+satisfied, yet neither branch of `any_of` accepts that type. You
+have separately tested membership in an allowed set and agreement
+between positions. Many real verifiers need both.
 
-Use IRDL when the thing you need to represent is a dialect definition.
+## Core concepts
 
-Good uses:
-
-- define a small dynamic dialect for tests or experiments;
-- ship a self-contained dialect description;
-- generate dialect metadata for tools;
-- check whether an operation matches a declarative definition;
-- translate supported IRDL dialect definitions into C++ declarations and
-  definitions.
-
-Avoid using IRDL to model normal program semantics. If you are trying to
-represent arithmetic, tensors, control flow, memory, GPU code, or LLVM-like
-code, use the relevant payload dialect instead.
-
-## Core Concepts
-
-### IRDL Definitions Are MLIR Operations
+### IRDL Definitions are MLIR Operations
 
 An IRDL dialect definition is written with ordinary MLIR operations:
 
@@ -111,7 +132,7 @@ irdl.results(res: %t)
 This does not merely say that all three positions can be anything. It says that
 they must agree on the same thing.
 
-### Types Are Wrapped As Attributes
+### Types are Wrapped as Attributes
 
 IRDL variables are handles to `mlir::Attribute`. MLIR types are represented
 through `TypeAttr`. This simplifies IRDL's internal model: constraints operate
@@ -129,9 +150,13 @@ mlir-opt --irdl-file=some-dialect.irdl.mlir input.mlir
 The IRDL file is parsed, and dialects defined by `irdl.dialect` are registered
 dynamically.
 
-### IRDL-To-C++
+### IRDL-to-C++
 
-IRDL can also be translated to C++:
+The C++ exporter supports a subset of IRDL. For example, running
+it on `photo.mlir` in this revision stops at the first `irdl.is`
+with an unsupported-operation diagnostic. This is a limit of the
+exporter, not a failure of dynamic registration. To test a definition
+against that subset, use:
 
 ```text
 mlir-translate --irdl-to-cpp dialect.irdl.mlir
@@ -141,6 +166,9 @@ This is not a replacement for all hand-written dialect code, but it is an
 important path from declarative IRDL definitions to compiled dialect support.
 
 ## Operations
+
+::: {.op-index dialect="irdl"}
+:::
 
 IRDL defines 17 core operations.
 
@@ -153,7 +181,7 @@ IRDL defines 17 core operations.
 | `irdl.attribute` | Defines a new attribute in the enclosing `irdl.dialect`. |
 | `irdl.operation` | Defines a new operation in the enclosing `irdl.dialect`. |
 
-### Type And Attribute Shape Operations
+### Type and Attribute Shape Operations
 
 | Operation | Purpose |
 |---|---|
@@ -192,7 +220,7 @@ The Transform dialect has an IRDL extension op:
 `transform.irdl.collect_matching` is not a payload `irdl` operation. It is a
 transform op that uses IRDL definitions as matching criteria.
 
-## Types And Attributes
+## Types and Attributes
 
 IRDL defines two types:
 
@@ -216,8 +244,8 @@ irdl.operands(lhs: single %t, extras: variadic %t, maybe: optional %t)
 
 ## Transformations
 
-IRDL has fewer optimization-style transformations than computation dialects.
-Its important "transformations" are definition-oriented.
+Three different consumers use definitions: a loader registers them,
+a matcher queries them and a generator produces them from another schema.
 
 ### Dynamic Dialect Loading
 
@@ -231,7 +259,7 @@ In `mlir-opt`, this is exposed through:
 --irdl-file=<filename>
 ```
 
-### IRDL Matching In Transform Dialect
+### IRDL Matching in Transform Dialect
 
 `transform.irdl.collect_matching` embeds an IRDL operation definition inside a
 transform script and returns handles to payload operations that satisfy it.
@@ -255,13 +283,13 @@ Example:
 This can match `test.whatever` operations with either `i32` or `i64` results,
 without registering the `test` dialect globally.
 
-### TableGen To IRDL
+### TableGen to IRDL
 
 The `tblgen-to-irdl` tool can generate IRDL definitions from TableGen dialect
 definitions in supported cases. This is useful when moving between existing
 ODS/TableGen dialect definitions and IRDL's self-describing form.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 IRDL is not normally lowered to machine code. Its conversions are about moving
 between dialect-definition formats.
@@ -290,9 +318,9 @@ TableGen dialect definition
 IRDL may also be used as input to analysis tools because verifier constraints
 are explicit IR.
 
-## Example IR
+## More examples
 
-### A Small Type And Operation Definition
+### A Small Type and Operation Definition
 
 ```mlir
 irdl.dialect @cmath {
@@ -348,15 +376,31 @@ irdl.dialect @example {
 This defines an operation with one region, whose entry block takes one `i32`
 argument and whose region has one block.
 
-## Mental Model
+## Decide where the new rule belongs
 
-Think of IRDL as "dialect definitions as IR."
+Imagine the next version accepts a wider delta than the pixel.
+Reusing `%channel` in all three positions is now too strict. If the
+delta can independently be either precision, give it a separate
+constraint variable, leaving the result tied to the pixel. If only
+*widening* is allowed, independence is too weak: it also permits a
+narrow delta for a wide pixel. Write the allowed pairs down before
+choosing a representation.
 
-Normal dialects describe programs. IRDL describes the rules for dialects. Its
-operations do not perform computation; they define names, parameters, operands,
-results, attributes, regions, and constraints.
+| Pixel | Delta | Same precision | Independent | Same or wider delta |
+|---|---|---|---|---|
+| `f32` | `f32` | yes | yes | yes |
+| `f32` | `f64` | no | yes | yes |
+| `f64` | `f32` | no | yes | no |
+| `f64` | `f64` | yes | yes | yes |
 
-## Gotchas
+A table like this is a compact verifier test plan. For a product
+dialect with elaborate relations, custom assembly, builders, effects
+and many optimizations, compare the cost of expressing them here
+with [ODS and a custom verifier](terminology/operation.md). A useful
+prototype definition does not commit you to keeping all behavior
+in a declarative language.
+
+## Common mistakes
 
 - IRDL is meant to be generated and analyzed; it is not optimized for pleasant
   hand-writing.
@@ -374,43 +418,43 @@ results, attributes, regions, and constraints.
   IRDL shape: one dialect with exactly one operation and no IRDL types or
   attributes.
 
-## Source Map
+## Source references
 
 Primary dialect files:
 
-- `mlir/docs/Dialects/IRDL.md`
-- `mlir/include/mlir/Dialect/IRDL/IR/IRDL.td`
-- `mlir/include/mlir/Dialect/IRDL/IR/IRDLOps.td`
-- `mlir/include/mlir/Dialect/IRDL/IR/IRDLTypes.td`
-- `mlir/include/mlir/Dialect/IRDL/IR/IRDLAttributes.td`
-- `mlir/include/mlir/Dialect/IRDL/IR/IRDLInterfaces.td`
-- `mlir/lib/Dialect/IRDL/IR/IRDL.cpp`
-- `mlir/lib/Dialect/IRDL/IR/IRDLOps.cpp`
+- [`mlir/docs/Dialects/IRDL.md`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/docs/Dialects/IRDL.md)
+- [`mlir/include/mlir/Dialect/IRDL/IR/IRDL.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/IRDL/IR/IRDL.td)
+- [`mlir/include/mlir/Dialect/IRDL/IR/IRDLOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/IRDL/IR/IRDLOps.td)
+- [`mlir/include/mlir/Dialect/IRDL/IR/IRDLTypes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/IRDL/IR/IRDLTypes.td)
+- [`mlir/include/mlir/Dialect/IRDL/IR/IRDLAttributes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/IRDL/IR/IRDLAttributes.td)
+- [`mlir/include/mlir/Dialect/IRDL/IR/IRDLInterfaces.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/IRDL/IR/IRDLInterfaces.td)
+- [`mlir/lib/Dialect/IRDL/IR/IRDL.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/IRDL/IR/IRDL.cpp)
+- [`mlir/lib/Dialect/IRDL/IR/IRDLOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/IRDL/IR/IRDLOps.cpp)
 
 Dynamic loading and verification:
 
-- `mlir/include/mlir/Dialect/IRDL/IRDLLoading.h`
-- `mlir/lib/Dialect/IRDL/IRDLLoading.cpp`
-- `mlir/include/mlir/Dialect/IRDL/IRDLVerifiers.h`
-- `mlir/lib/Dialect/IRDL/IRDLVerifiers.cpp`
-- `mlir/include/mlir/Dialect/IRDL/IRDLSymbols.h`
-- `mlir/lib/Dialect/IRDL/IRDLSymbols.cpp`
-- `mlir/lib/Tools/mlir-opt/MlirOptMain.cpp`
+- [`mlir/include/mlir/Dialect/IRDL/IRDLLoading.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/IRDL/IRDLLoading.h)
+- [`mlir/lib/Dialect/IRDL/IRDLLoading.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/IRDL/IRDLLoading.cpp)
+- [`mlir/include/mlir/Dialect/IRDL/IRDLVerifiers.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/IRDL/IRDLVerifiers.h)
+- [`mlir/lib/Dialect/IRDL/IRDLVerifiers.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/IRDL/IRDLVerifiers.cpp)
+- [`mlir/include/mlir/Dialect/IRDL/IRDLSymbols.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/IRDL/IRDLSymbols.h)
+- [`mlir/lib/Dialect/IRDL/IRDLSymbols.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/IRDL/IRDLSymbols.cpp)
+- [`mlir/lib/Tools/mlir-opt/MlirOptMain.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Tools/mlir-opt/MlirOptMain.cpp)
 
 Transform extension:
 
-- `mlir/include/mlir/Dialect/Transform/IRDLExtension/IRDLExtensionOps.td`
-- `mlir/lib/Dialect/Transform/IRDLExtension/IRDLExtensionOps.cpp`
+- [`mlir/include/mlir/Dialect/Transform/IRDLExtension/IRDLExtensionOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Transform/IRDLExtension/IRDLExtensionOps.td)
+- [`mlir/lib/Dialect/Transform/IRDLExtension/IRDLExtensionOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Transform/IRDLExtension/IRDLExtensionOps.cpp)
 
 Translation:
 
-- `mlir/include/mlir/Target/IRDLToCpp/IRDLToCpp.h`
-- `mlir/lib/Target/IRDLToCpp/IRDLToCpp.cpp`
-- `mlir/lib/Target/IRDLToCpp/TranslationRegistration.cpp`
+- [`mlir/include/mlir/Target/IRDLToCpp/IRDLToCpp.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Target/IRDLToCpp/IRDLToCpp.h)
+- [`mlir/lib/Target/IRDLToCpp/IRDLToCpp.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/IRDLToCpp/IRDLToCpp.cpp)
+- [`mlir/lib/Target/IRDLToCpp/TranslationRegistration.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/IRDLToCpp/TranslationRegistration.cpp)
 
 Tests:
 
-- `mlir/test/Dialect/IRDL/`
-- `mlir/test/Dialect/Transform/test-interpreter-irdl.mlir`
-- `mlir/test/tblgen-to-irdl/`
-- `mlir/test/mlir-irdl-to-cpp/`
+- [`mlir/test/Dialect/IRDL/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/IRDL)
+- [`mlir/test/Dialect/Transform/irdl.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Transform/irdl.mlir)
+- [`mlir/test/tblgen-to-irdl/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/tblgen-to-irdl)
+- [`mlir/test/lib/Dialect/TestIRDLToCpp/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/lib/Dialect/TestIRDLToCpp)

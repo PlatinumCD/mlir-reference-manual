@@ -1,86 +1,92 @@
 # `cf` Dialect
 
-## Beginner Summary
+A lookup should return the requested element when the index is
+valid and a fallback value otherwise. A tempting implementation
+loads the element, tests the index and chooses the answer with
+`arith.select`. Try that on an empty array. The program has already
+performed the invalid load before the select can choose the fallback.
 
-The `cf` dialect is MLIR's low-level control-flow dialect.
+This is where the control-flow dialect, `cf`, earns its place.
+A branch chooses **which instructions will execute**. It can also
+carry values to the next block. When a program has several ways to
+reach the same point, the combination lets us say both how we got
+there and what data arrived with us.
 
-It defines unstructured control flow over SSA blocks:
+## Trace a guarded load
 
-- `cf.br`: unconditional branch.
-- `cf.cond_br`: conditional branch.
-- `cf.switch`: multi-way branch.
-- `cf.assert`: runtime assertion.
+The input in [read-or.mlir](../examples/read-or.mlir) is a valid
+rank-one memref. The length is known at runtime. The position is
+interpreted as an unsigned index.
 
-For beginners, `cf` is the dialect you see when structured control flow such as
-`scf.if` or `scf.for` has been lowered toward a control-flow graph.
-
-## Why This Dialect Exists
-
-MLIR has both structured and unstructured control flow.
-
-Structured control flow uses operations with regions:
-
-```text
-scf.if
-scf.for
-scf.while
+```mlir
+func.func @read_or(%data: memref<?xi32>, %pos: index, %fallback: i32) -> i32 {
+  %c0 = arith.constant 0 : index
+  %n = memref.dim %data, %c0 : memref<?xi32>
+  %inside = arith.cmpi ult, %pos, %n : index
+  cf.cond_br %inside, ^read, ^done(%fallback : i32)
+^read:
+  %v = memref.load %data[%pos] : memref<?xi32>
+  cf.br ^done(%v : i32)
+^done(%answer: i32):
+  return %answer : i32
+}
 ```
 
-Unstructured control flow uses blocks and branches:
+The first block has no printed label. It reads the length of
+dimension zero, then checks `pos < length`. The comparison uses
+`ult`, strictly less than under unsigned interpretation. The first
+invalid position is the length itself. A negative position
+represented by the high end of the unsigned range also fails this
+check for an ordinary nonnegative, signed-representable length.
 
-```text
-^bb0:
-  cf.cond_br %cond, ^bb1, ^bb2
-^bb1:
-  cf.br ^bb3
-^bb2:
-  cf.br ^bb3
-^bb3:
+There are two paths into `^done`, and they do **not** enter from two
+copies of `cf.br`. One comes directly from the false edge of
+`cf.cond_br`. That edge carries `%fallback`. The other comes from
+`^read` and carries the loaded value. Both supply the single `i32`
+needed by `%answer`. No slot in memory is required to hold a shared
+temporary result.
+
+| Data | Position | Path | Answer with fallback -1 |
+|---|---|---|---|
+| `[8, 3, 5]` | 2 | Entry, read, done | 5 |
+| `[8, 3, 5]` | 3 | Entry, done | -1 |
+| `[]` | 0 | Entry, done | -1 |
+
+The two invalid cases are different tests. The first catches an
+inclusive upper bound. The second catches implementations that load
+element zero unconditionally to initialize their result.
+
+## Recover structure or move toward a target
+
+Try both directions on the original input.
+
+```bash
+mlir-opt examples/read-or.mlir --lift-cf-to-scf --canonicalize
+mlir-opt examples/read-or.mlir --convert-to-llvm
 ```
 
-The `cf` dialect exists for the unstructured form. This is useful because many
-low-level targets and compiler analyses operate on control-flow graphs rather
-than nested structured regions.
+In the first output, the two arrows into `^done` become two yields
+from an `scf.if`. The load stays inside the true region. The result
+is useful to a pass that expects explicit then and else regions.
+Arbitrary graphs need not have such a simple structured description.
 
-The dialect is still target-independent. A `cf.cond_br` is lower than `scf.if`,
-but it is not yet an LLVM branch, a SPIR-V branch, or machine code.
+In the second output, look past the instructions that unpack the
+[memref descriptor](memref.md). Find `llvm.cond_br` and follow the
+true destination. That block computes the address and loads the
+element. Follow the false destination and verify that it skips
+both instructions. This is the behavior to preserve across all the
+extra target detail.
 
-## When It Matters
+Choose `cf` when edges are the useful unit, for example when importing
+a graph with shared exits or connecting blocks produced by a lowering.
+Choose [`scf`](scf.md) when the next transformation needs the loop
+bounds or the two arms of a conditional as a unit. If both candidate
+values have already been computed safely and no control decision
+remains, [`arith.select`](arith.md) can express just the data choice.
 
-The `cf` dialect matters when a pipeline crosses the boundary between structured
-MLIR and CFG-style IR.
+## Core concepts
 
-You often see it:
-
-- After `convert-scf-to-cf`.
-- Before `convert-cf-to-llvm`.
-- Before some SPIR-V lowering paths.
-- In low-level code that already looks like basic blocks.
-- In canonicalization or CFG cleanup.
-- Around code that needs block arguments and explicit branch operands.
-
-You may also see it temporarily when a lowering pass needs to express control
-flow that no longer fits a structured `scf` operation.
-
-## When To Use It
-
-Use `cf` when the IR needs explicit block-to-block jumps.
-
-Good uses include:
-
-- Lowering `scf.if`, `scf.while`, or `scf.for` toward a CFG.
-- Representing arbitrary branches that are not naturally structured.
-- Passing values to successor blocks through block arguments.
-- Modeling low-level switch dispatch.
-- Preserving target-independent control flow before LLVM or SPIR-V conversion.
-- Emitting runtime checks with `cf.assert`.
-
-Prefer `scf` when the control flow is naturally structured and you still want
-loop and region structure for analysis, transformations, or readability.
-
-## Core Concepts
-
-### Blocks And Terminators
+### Blocks and Terminators
 
 `cf.br`, `cf.cond_br`, and `cf.switch` are terminators. They end a block and
 choose the next block.
@@ -97,7 +103,7 @@ cf.br ^done(%x : i32)
 
 The branch operand `%x` becomes the block argument `%y` in `^done`.
 
-### Structured Versus Unstructured
+### Structured versus Unstructured
 
 Structured control flow nests regions:
 
@@ -133,8 +139,11 @@ weights.
 
 ## Operations
 
-The current ControlFlow dialect in this LLVM checkout defines four generated
-operations.
+::: {.op-index dialect="cf"}
+:::
+
+Three operations choose successors. The fourth, `cf.assert`, checks a
+condition without requiring the programmer to spell out the failure block.
 
 ### `cf.assert`
 
@@ -186,18 +195,14 @@ control-flow representations.
 
 ### Canonicalization
 
-The operations provide canonicalization hooks:
+An always-true `cf.assert` can disappear. A `cf.cond_br` with a
+known condition can become an unconditional branch. A switch with
+a constant flag needs only its chosen destination. Check the operands
+as well as the label: two cases can target the same block while
+supplying different answers. In the switch example below, flag 42
+and flag 43 share a destination but must return different inputs.
 
-- `cf.assert` has canonicalization.
-- `cf.br` has canonicalization.
-- `cf.cond_br` has canonicalization.
-- `cf.switch` has canonicalization and verification.
-
-Typical cleanups include simplifying branches whose conditions are known,
-removing unnecessary branch operands, or simplifying switches when cases become
-unreachable or redundant.
-
-### Bufferization And Type Conversion Support
+### Bufferization and Type Conversion Support
 
 The ControlFlow dialect has support files for:
 
@@ -209,7 +214,7 @@ This matters because branch operands and block arguments form type boundaries.
 If a conversion changes the type of a value, it must update both the branch
 operand and the successor block argument consistently.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 ### From SCF
 
@@ -264,7 +269,7 @@ The direct pattern set covers:
 This path is useful after the surrounding IR has been shaped into forms SPIR-V
 can represent legally.
 
-## Example IR
+## More examples
 
 ### Direct Branch
 
@@ -321,67 +326,51 @@ func.func @assert_cf(%ok: i1) {
 
 This keeps a runtime check in the IR until it is canonicalized away or lowered.
 
-## Mental Model
+## Repair a broken edge
 
-Think of `cf` as "MLIR basic-block control flow."
+Delete `(%fallback : i32)` from the false destination in the opening
+example. The destination still declares one block argument. The edge
+now supplies none. A common attempted repair is to return `%v`
+directly from `^done` instead. That name has no definition along
+the false path. Even when the parser can resolve a name, the
+[dominance check](terminology/analysis.md) can reject its use.
 
-It is lower-level than `scf`, because it talks directly about branches and
-successor blocks.
+The correct repair gives each incoming edge a value and uses the
+block argument after the merge. For a lowering that changes the
+element type, repeat this check on **every incoming edge**, not
+only on the block where the conversion happened.
 
-It is higher-level than LLVM IR, because it still uses MLIR block arguments,
-MLIR types, and dialect conversion infrastructure.
+## Branches and assertions at a boundary
 
-The main question is:
+A branch terminates its block. Put any work that must run before
+the decision above the branch. Put work needed by only one path in
+a successor. The entry block of an ordinary SSA control-flow region
+does not admit predecessors. For a loop, use a separate header as
+the destination of the backedge.
 
-```text
-Do I want structured regions or explicit CFG edges?
-```
+`cf.assert` describes a different policy from the lookup in this
+chapter. A failed check aborts instead of returning a fallback.
+Use it only when aborting is the behavior you intend. If a failed
+check is recoverable, the error path needs a real successor and
+an explicit result or return.
 
-If you want structured regions, use `scf`. If you want explicit edges between
-basic blocks, use `cf`.
+## Source references
 
-## Gotchas
+- [`mlir/include/mlir/Dialect/ControlFlow/IR/ControlFlowOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/ControlFlow/IR/ControlFlowOps.td)
+- [`mlir/lib/Dialect/ControlFlow/IR/ControlFlowOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/ControlFlow/IR/ControlFlowOps.cpp)
+- [`mlir/include/mlir/Dialect/ControlFlow/Transforms/StructuralTypeConversions.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/ControlFlow/Transforms/StructuralTypeConversions.h)
+- [`mlir/lib/Dialect/ControlFlow/Transforms/StructuralTypeConversions.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/ControlFlow/Transforms/StructuralTypeConversions.cpp)
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td)
+- [`mlir/lib/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.cpp)
+- [`mlir/lib/Conversion/ControlFlowToSCF/ControlFlowToSCF.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ControlFlowToSCF/ControlFlowToSCF.cpp)
+- [`mlir/lib/Conversion/ControlFlowToSPIRV/ControlFlowToSPIRV.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ControlFlowToSPIRV/ControlFlowToSPIRV.cpp)
+- [`mlir/lib/Conversion/SCFToControlFlow/SCFToControlFlow.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/SCFToControlFlow/SCFToControlFlow.cpp)
 
-`cf` branches are terminators.
+To generate the operation reference from an LLVM source tree, set
+`LLVM_BUILD` to its build directory and run this at the source root.
 
-After `cf.br`, `cf.cond_br`, or `cf.switch`, the current block is done.
-
-Branch operands must match successor block arguments.
-
-If `cf.br ^bb1(%x : i32)` targets `^bb1(%y: f32)`, verification fails because
-the types do not match.
-
-`cf.cond_br` cannot target the entry block of a region.
-
-This restriction prevents invalid control-flow shapes inside MLIR regions.
-
-`lift-cf-to-scf` is best-effort.
-
-Not every CFG has clean structured control flow. The pass can leave some
-ControlFlow operations behind when the region cannot be fully lifted.
-
-`cf.assert` has runtime behavior.
-
-It is not just a compile-time hint. If the condition is false at runtime, the
-lowered program is expected to abort.
-
-## Source Map
-
-Primary source files:
-
-- `mlir/include/mlir/Dialect/ControlFlow/IR/ControlFlowOps.td`
-- `mlir/lib/Dialect/ControlFlow/IR/ControlFlowOps.cpp`
-- `mlir/include/mlir/Dialect/ControlFlow/Transforms/StructuralTypeConversions.h`
-- `mlir/lib/Dialect/ControlFlow/Transforms/StructuralTypeConversions.cpp`
-- `mlir/include/mlir/Conversion/Passes.td`
-- `mlir/lib/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.cpp`
-- `mlir/lib/Conversion/ControlFlowToSCF/ControlFlowToSCF.cpp`
-- `mlir/lib/Conversion/ControlFlowToSPIRV/ControlFlowToSPIRV.cpp`
-- `mlir/lib/Conversion/SCFToControlFlow/SCFToControlFlow.cpp`
-
-Generated op documentation source:
-
-```text
-mlir-tblgen --gen-op-doc -dialect=cf \
+```bash
+mlir-tblgen --gen-op-doc -dialect=cf -I mlir/include \
+  -I "$LLVM_BUILD/tools/mlir/include" \
   mlir/include/mlir/Dialect/ControlFlow/IR/ControlFlowOps.td
 ```

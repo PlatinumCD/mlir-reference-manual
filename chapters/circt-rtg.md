@@ -1,26 +1,94 @@
 # CIRCT `rtg` Dialect
 
-The CIRCT `rtg` dialect is a Random Test Generation dialect. It describes tests, targets, reusable instruction sequences, random choices, virtual registers, memory resources, validation hooks, and ISA-assembly-oriented output. It is useful when a compiler or verification flow wants to generate many legal test programs from a compact randomized specification.
+A processor test fails once in several hundred runs. The failing
+input came from a generator that made a different choice on every
+run. Repeating “generate another random test” is not much help to
+the engineer who needs to single-step the failing instructions.
 
-For a beginner, the core idea is that RTG is not hardware design IR like `hw`, and it is not a normal software function dialect. It is a test-template dialect. A test can contain random choices over sets and bags, sequence references, context switches, virtual registers, labels, and memory allocations. RTG passes then elaborate those choices into a concrete test that can be emitted as assembly-like text.
+Random Test Generation (`rtg`) represents **the program that builds
+the test**. The choices, target resources and reusable sequences
+are visible in IR. Elaboration makes those choices concrete. The
+remaining instructions describe a second program, the one intended
+to run on the processor. Keep the two execution times separate.
 
-## When RTG Is Important
+## One template, three possible results
 
-Use `rtg` when you are reading CIRCT flows for instruction-level random testing, target-specific test generation, or validation against a simulator. The dialect is designed to let users write reusable sequence families and target constraints, then let the compiler produce concrete tests.
+[choices.mlir](../examples/circt/choices.mlir) uses a target that
+supplies a starting value of 40. Its test chooses an increment
+from the set {1, 2, 4}. The instruction vocabulary comes from
+[RTGTest](circt-rtgtest.md), CIRCT's example target.
 
-The dialect is important when a test must adapt to target capabilities. A target may describe available memory blocks, contexts, supported modes, or other resources. A test can be matched with targets, elaborated with a random seed, and then lowered toward files containing ISA assembly.
+```mlir
+rtg.target @tiny : !rtg.dict<base: index> {
+  %v = index.constant 40
+  rtg.yield %v : index
+}
 
-You normally do not use RTG for synthesizable hardware. It is a verification and test-generation tool that can interact with ISA payload dialects, such as the local `rtgtest` dialect in this repository.
+rtg.test @add(base = %base: index) {
+  %one = index.constant 1
+  %two = index.constant 2
+  %four = index.constant 4
+  %choices = rtg.set_create %one, %two, %four : index
+  %pick = rtg.set_select_random %choices : !rtg.set<index>
+  %init = rtg.isa.int_to_immediate %base : i12
+  %delta = rtg.isa.int_to_immediate %pick : i12
+  %zero = rtg.constant #rtgtest.zero
+  %out = rtg.constant #rtgtest.a0
+  rtgtest.addi %out, %zero, %init
+  rtgtest.addi %out, %out, %delta
+}
+```
 
-## Why It Is Needed
+The dictionary key `base` and its type `index` connect `@tiny` to the
+test template. The template does not need to know where the target
+got the number. The set contains generator values, not three data
+words that will be loaded from processor memory. Only the chosen
+value and the base are converted into 12-bit immediates.
 
-Random test generation has different requirements from normal IR lowering. A test template may say "pick one element from this set", "bias this choice by duplicating elements in a bag", "randomize this sequence once and embed the same result twice", or "allocate a virtual register from this allowed register class." Those operations are not ordinary runtime instructions. They are compile-time generation instructions.
+```bash
+circt-opt examples/circt/choices.mlir --rtg-elaborate=seed=1
+```
 
-RTG separates the random specification from the concrete result. Before elaboration, the IR may contain sets, bags, random scopes, sequence handles, virtual registers, memory blocks, and validation operations. After elaboration and lowering passes, the random choices, sequence references, and resource abstractions are replaced by concrete instructions, labels, registers, memory addresses, or emitted files.
+Look for `@add_tiny`. The set and selection have disappeared from
+the test. You can now read two concrete `rtgtest.addi` instructions:
+write 40 into register `a0` using the zero register, then add 2 to
+`a0`. It is tempting to say “the pass computed 42.” It didn't.
+It computed **which program to run**. The processor or emulator
+does the addition.
+
+## Separate reproducibility from coverage
+
+Repeat with several seeds. These are the observations for this
+source revision and template:
+
+| Seed | Chosen immediate | Expected final `a0` |
+|--:|--:|--:|
+| 0 | 1 | 41 |
+| 1 | 2 | 42 |
+| 2 | 1 | 41 |
+| 3 | 4 | 44 |
+
+Four seeds did not produce four different tests. Nor would three
+seeds guarantee all three choices. If all three cases are mandatory,
+run three **directed** tests or measure which values have actually
+been covered. For a debugging report, retain the seed, input,
+compiler revision and generated assembly. Even the same seed can
+lead to different choices after changes to a template or generator.
+
+```bash
+circt-opt examples/circt/choices.mlir --rtg-randomization-pipeline='seed=1' \
+  --rtg-emission-pipeline='split-output=false path=./trial.s' -o /dev/null
+```
+
+Read `trial.s`. The assembly file is a side effect of the emission
+pipeline, separate from the final MLIR output. It should contain
+`addi a0, zero, 40` and `addi a0, a0, 2`. No runtime random-number
+generator is required. The next chapter runs this file and shows
+how to observe the result.
 
 ## Type Inventory
 
-The local RTG type definitions include:
+The generator uses several different kinds of values:
 
 - `!rtg.sequence<...>` is a handle to a sequence or sequence family. If it has remaining element types, those are arguments that still need substitution.
 - `!rtg.randomized_sequence` is a handle to a sequence whose random constructs have already been resolved.
@@ -32,7 +100,9 @@ The local RTG type definitions include:
 - `!rtg.tuple<...>` is a tuple that may have zero or more fields.
 - `!rtg.string` is a string value.
 - `!rtg.isa.label` is an assembly label reference.
-- `!rtg.isa.immediate<N>` is an ISA immediate of fixed bit width.
+- A fixed-width immediate uses a signless integer such as `i12`.
+- `!rtg.struct` and `!rtg.variant` describe named records and tagged alternatives. `!rtg.env` hides the concrete type of a closure environment.
+- `!rtg.mut` represents a mutable generator cell; `!rtg.continuation` represents the suspended computation in an effect handler.
 - `!rtg.isa.memory<N>` is a handle to an allocated memory region with address width `N`.
 - `!rtg.isa.memory_block<N>` is a handle to a memory block from which memories can be allocated.
 
@@ -47,15 +117,16 @@ The main RTG attributes are:
 - `#rtg.set<...>` stores an unordered constant set.
 - `#rtg.map<...>` stores a constant map.
 - `#rtg.tuple<...>` stores a tuple constant.
-- `#rtg.isa.immediate<...>` stores an ISA immediate value.
+- `#rtg.env`, `#rtg.struct` and `#rtg.variant` encode constant environments, records and variants.
 - `#rtg.virtual_register_config[...]` stores the allowed concrete registers for a virtual register.
 - `#rtg.isa.label<...>` stores a label name.
 
 The dialect also defines enum attributes used in operation syntax, including label visibility values `local`, `global`, and `external`, and segment kinds `data` and `text`.
 
-## Operation Inventory
+## Operation reference
 
-The local RTG dialect defines fifty-nine operations. The easiest way to learn them is by role.
+::: {.op-index dialect="rtg"}
+:::
 
 ### Test and Target Structure
 
@@ -161,6 +232,25 @@ The local RTG dialect defines fifty-nine operations. The easiest way to learn th
 
 `rtg.comment` emits a comment in the instruction stream.
 
+### Generator state, alternatives and handlers
+
+Use `rtg.struct.decl`, `rtg.struct_create` and `rtg.struct_extract` to
+keep related choices together. A `rtg.variant.decl` instead describes
+alternatives: construct one with `rtg.variant_create` and handle its
+case with `rtg.match`. `rtg.env_box` and `rtg.env_unbox` carry an
+opaque environment whose underlying type must agree at both ends.
+
+`rtg.mut_create`, `rtg.mut_read` and `rtg.mut_write` let the generator
+keep state, such as the next unused slot. These are not stores in
+the emitted processor program. `rtg.effect` declares a request and
+`rtg.perform` makes it. `rtg.with_handlers` supplies a policy, such
+as how to choose a legal register, and `rtg.resume` passes the result
+back to the suspended computation. A different policy can serve the
+same template.
+
+`rtg.string_to_ascii_array` exposes string bytes as generator data.
+It does not by itself reserve storage in the emitted assembly.
+
 ### ISA Helper Operations
 
 `rtg.isa.int_to_immediate` converts an index to a fixed-width immediate.
@@ -189,9 +279,9 @@ The local RTG dialect defines fifty-nine operations. The easiest way to learn th
 
 `rtg.isa.segment` defines a `data` or `text` segment.
 
-## Transformations and Conversions
+## Transformations and conversions
 
-The RTG transform directory defines thirteen passes.
+The `rtg-randomization-pipeline` and `rtg-emission-pipeline` group the following passes into generation and output stages.
 
 `rtg-elaborate` interprets most randomization operations. After it runs, tests should no longer contain random constructs. It accepts a seed and can delete tests that do not match any target.
 
@@ -219,44 +309,28 @@ The RTG transform directory defines thirteen passes.
 
 `rtg-materialize-constraints` materializes implicit constraints.
 
-## What It Implies
+## Avoid bias by accident
 
-When you see `rtg.set_select_random`, `rtg.bag_select_random`, or `rtg.random_number_in_range`, the IR still contains compile-time random choices. Those operations are not instructions in the final test. They are generation steps that `rtg-elaborate` should resolve.
+Suppose you want twice as many increments of 1 as of 4. Listing 1
+twice in `rtg.set_create` does not express that distribution: a set
+does not preserve duplicate elements. Use a bag with the intended
+multiplicities. If a pair of registers must be distinct, consider
+selecting the second from the set difference after the first choice,
+instead of drawing twice and hoping an equality constraint is rare.
 
-When you see `rtg.sequence`, think reusable test fragment. When you see `rtg.randomize_sequence`, the compiler is choosing the concrete contents of that fragment. When you see `rtg.embed_sequence`, it is placing the chosen fragment into a larger test.
+A generator can be correct and still make a poor test. Here the
+initial value is positive and small. Nothing checks sign extension,
+overflow or hazards involving a delayed result. Write down which
+behaviors need directed boundary cases and which interactions are
+worth exploring randomly. `rtg.validate` and a reference execution
+can help check generated results; successful emission by itself
+only says you obtained an instruction stream.
 
-When you see `rtg.virtual_reg`, the test still has abstract registers. Register allocation will choose concrete target registers later.
+## Sources and tests
 
-When you see `rtg.validate`, the flow may split into validation and final generation runs. One run can emit labels for a simulator to report values; another can embed those values back into the test.
-
-## How To Read RTG IR
-
-Start with `rtg.target` operations. They tell you which resources and capabilities exist.
-
-Then read `rtg.test` operations. The test arguments correspond to entries in the target dictionary. Inside the body, look for sequence operations, random selections, virtual registers, memory allocations, and validation.
-
-Next, inspect `rtg.sequence` operations. A test often gets a sequence with `rtg.get_sequence`, substitutes arguments, randomizes it, and embeds it.
-
-Finally, check how far the lowering has progressed. If random operations remain, the test is still a template. If sequences are gone and labels/registers/memories have been lowered, it is much closer to final assembly emission.
-
-## Minimal Example
-
-This sketch shows the typical sequence flow:
-
-```mlir
-rtg.sequence @one_instr() {
-  %r = rtg.virtual_reg [#rtgtest.t0, #rtgtest.t1]
-  %imm = rtg.constant #rtg.isa.immediate<12, 7>
-      : !rtg.isa.immediate<12>
-  "rtgtest.addi"(%r, %r, %imm)
-      : (!rtgtest.ireg, !rtgtest.ireg, !rtg.isa.immediate<12>) -> ()
-}
-
-rtg.test @test_sequence() {
-  %seq = rtg.get_sequence @one_instr : !rtg.sequence
-  %chosen = rtg.randomize_sequence %seq
-  rtg.embed_sequence %chosen
-}
-```
-
-Before elaboration, the test contains a reusable sequence and a virtual register. After RTG lowering, the sequence can be inlined, random choices can be fixed, and the virtual register can be allocated to a concrete register.
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/RTG/IR/RTG.td)
+- [Target matching, selection and random scopes](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/RTG/Transform/elaboration.mlir)
+- [Register assignment and assembly output](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/RTG/Transform/emission-pipeline.mlir)
+- [Effect handlers during generation](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/RTG/Transform/elaboration-effects.mlir)
+- [Mutable generator state](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/RTG/Transform/elaboration-mutable.mlir)
+- [Generator types and resources](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/RTG/IR/RTGTypes.td)

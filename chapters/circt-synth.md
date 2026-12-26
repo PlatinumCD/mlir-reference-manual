@@ -1,88 +1,86 @@
 # CIRCT `synth` Dialect
 
-## Beginner Summary
+A design contains one OR gate. A synthesis pass replaces it with
+two operations whose names both contain `and`. Did it change the
+function? Does the new circuit use two gates? These questions need
+different evidence.
 
-The CIRCT `synth` dialect represents logic during synthesis.
+The `synth` dialect represents Boolean networks in forms that are
+convenient for comparing implementations. Instead of maintaining a
+different rewrite for every source-language spelling of a Boolean
+function, an optimizer can express many of them using a small set
+of gates, complemented inputs and shared intermediate results.
+The tradeoff is that you must learn to read a network whose shape
+can look quite different from the source.
 
-In hardware compilation, "synthesis" means turning a circuit into a better,
-lower-level logic network that can be mapped to gates, lookup tables, or other
-implementation resources. The `synth` dialect is CIRCT's place for representing
-that synthesis-oriented logic directly.
+## Where did the OR go?
 
-The most important operation is `synth.aig.and_inv`, an and-inverter graph
-node. It represents an AND whose inputs may be individually inverted. This is a
-classic form used by logic synthesis tools because many Boolean functions can be
-normalized, optimized, and mapped efficiently as AIGs.
+[either.mlir](../examples/circt/either.mlir) explicitly requests
+two-state Boolean behavior with `bin`. There are only four input
+pairs, so we can check every one ourselves.
 
-The dialect also includes richer three-input gates such as `synth.majority`,
-`synth.dot`, `synth.mux_inv`, `synth.onehot`, and `synth.gamble`, plus meta
-operations used by synthesis algorithms such as `synth.choice` and
-`synth.cut_rewrite_pattern`.
-
-## Why This Dialect Exists
-
-CIRCT already has the `comb` dialect for combinational hardware operations such
-as add, and, or, xor, compare, concat, and extract. That is a good structural
-hardware IR, but it is not always the best representation for synthesis
-algorithms.
-
-Logic synthesis often wants a graph of very small Boolean primitives with
-domain-specific properties:
-
-- inputs can be inverted without adding separate NOT nodes;
-- equivalent choices can be represented explicitly;
-- Boolean nodes can report area and delay costs;
-- cut enumeration can rewrite a subgraph using a cheaper implementation;
-- external tools such as ABC can consume and return AIG-like networks;
-- timing and resource analyses can reason about the synthesis graph.
-
-The `synth` dialect exists to hold those ideas. It is lower level than `comb`
-in some ways, but higher level than a final technology netlist because it can
-still contain variadic and word-level forms used for scalable optimization.
-
-## When It Matters
-
-You will usually see `synth` in the middle of a CIRCT logic synthesis flow.
-
-A typical path looks like this:
-
-```text
-hw + comb
-  -> comb and datapath cleanup
-  -> convert-comb-to-synth
-  -> synth AIG / three-input / choice operations
-  -> synth optimization passes
-  -> optional ABC or AIGER round trip
-  -> convert-synth-to-comb for verification or further lowering
+```mlir
+hw.module @Either(in %a: i1, in %b: i1, out y: i1) {
+  %y = comb.or bin %a, %b : i1
+  hw.output %y : i1
+}
 ```
 
-The `circt-synth` tool uses this style of flow. Its documentation describes
-lowering combinational HW and Comb IR to an AIG represented by the `synth`
-dialect, with an option to optimize for area or timing.
+```bash
+circt-opt examples/circt/either.mlir --convert-comb-to-synth -o either-synth.mlir
+circt-opt either-synth.mlir --synth-print-resource-usage-analysis
+```
 
-## When To Use It
+Inside `@Either` the useful part becomes:
 
-Use `synth` when writing or debugging CIRCT logic synthesis passes.
+```mlir
+%neither = synth.aig.and_inv not %a, not %b : i1
+%either = synth.aig.and_inv not %neither : i1
+hw.output %either : i1
+```
 
-Use it for:
+The first node is true when **neither** input is set. The second
+has just one operand. AND of one value is that value, and the
+operand is complemented. This is De Morgan's law made explicit.
 
-- AIG-style and-inverter graphs;
-- majority-inverter and other three-input logic representations;
-- optimizing area and timing with cut rewriting;
-- representing proven equivalent choices;
-- lowering word-level logic to bit-level logic;
-- structural hashing of synthesis graphs;
-- mapping logic to LUTs or technology cells;
-- invoking external AIGER or ABC-based flows;
-- running longest-path and resource-usage analyses.
+| a | b | NOT a AND NOT b | Complement of that result | a OR b |
+|--:|--:|--:|--:|--:|
+| 0 | 0 | 1 | 0 | 0 |
+| 0 | 1 | 0 | 1 | 1 |
+| 1 | 0 | 0 | 1 | 1 |
+| 1 | 1 | 0 | 1 | 1 |
 
-Do not use `synth` as a frontend hardware dialect. Frontends normally emit
-`hw`, `comb`, `seq`, `sv`, or other higher-level CIRCT dialects.
+The resource analysis reports `synth.aig.and_inv: 1` even though
+the IR contains two such operations. There is one binary AND in the
+network. In the analysis's cost model, a complemented connection is
+not an additional binary AND. This number is **not** an area report
+for a particular FPGA or standard-cell library.
 
-Do not use it as a complete final physical netlist. It is an optimization and
-mapping dialect, not a full placement, routing, or cell-library netlist format.
+## Check equivalence separately
 
-## Core Concepts
+For a width of 32, enumerating all pairs by hand would mean
+examining `2^64` combinations. A logical equivalence checker can
+instead ask whether **any** shared input makes the outputs differ.
+In a JIT-enabled CIRCT build, set `LIBZ3` to the path to the
+compatible Z3 shared library:
+
+```bash
+circt-lec examples/circt/either.mlir either-synth.mlir \
+  --c1=Either --c2=Either --shared-libs="$LIBZ3"
+```
+
+The result is `c1 == c2`. In a scratch copy of the original,
+change `comb.or` to `comb.and`. Use that file as the second input
+instead. The result is `c1 != c2`. Rows two and three in the table
+give witnesses; a test using only all-zero and all-one inputs
+would have missed both.
+
+This checks a combinational Boolean function, not physical timing,
+area, power, or the treatment of unknown simulator values. It also
+assumes the two modules have corresponding ports and that the first
+one is the specification you meant to preserve.
+
+## Core concepts
 
 ### Invertible Operands
 
@@ -100,7 +98,7 @@ This means "AND the inverse of `%a` with `%b`." The inversion is part of the
 gate representation. This is useful because AIGs are defined around AND nodes
 with optional input inversions.
 
-### AIG And MIG
+### AIG and MIG
 
 An AIG, or and-inverter graph, represents Boolean logic with AND nodes and
 input inversions. CIRCT's `synth.aig.and_inv` is the AIG node.
@@ -111,7 +109,7 @@ and inversions. CIRCT's `synth.majority` is the main MIG-style node.
 The dialect also includes experimental or specialized three-input gates that
 can help synthesis algorithms search for smaller or faster logic networks.
 
-### Variadic And Word-Level Forms
+### Variadic and Word-Level Forms
 
 The final AIG representation may need binary single-bit nodes, but it is often
 more efficient to keep larger forms temporarily. `synth.aig.and_inv` and
@@ -137,13 +135,13 @@ on area or timing.
 `synth.cut_rewrite_pattern` and `synth.yield` provide a declarative way to
 describe rewrite patterns and their costs.
 
-## Types And Attributes
+## Types and attributes
 
-The inspected Synth source does not define custom Synth types. The operations
+The dialect does not define custom Synth types. The operations
 work mostly over integer-like hardware values, including `i1` and wider integer
 types.
 
-Synth does define several attributes used by timing and mapping:
+The dialect defines several attributes used by timing and mapping:
 
 | Attribute | Meaning |
 | --- | --- |
@@ -153,26 +151,15 @@ Synth does define several attributes used by timing and mapping:
 | `#synth.linear_timing_arc` | Simplified linear timing arc. |
 | `#synth.mapping_cost` | Area and timing cost used by technology mapping and cut rewriting. |
 
-## Operation Inventory
+## Operation reference
 
-The Synth dialect currently defines 10 operations.
+::: {.op-index dialect="synth"}
+:::
 
-| Operation | Purpose |
-| --- | --- |
-| `synth.aig.and_inv` | AIG AND node with optional per-input inversion; may be variadic and word-level before later lowering. |
-| `synth.xor_inv` | XOR/parity node with optional per-input inversion. |
-| `synth.dot` | Ordered three-input Boolean gate for area-oriented synthesis research. |
-| `synth.choice` | Marks multiple functionally equivalent values as legal alternatives. |
-| `synth.majority` | Three-input majority gate with optional per-input inversion. |
-| `synth.onehot` | Three-input one-hot gate with optional per-input inversion. |
-| `synth.mux_inv` | Three-input multiplexer gate with optional per-input inversion. |
-| `synth.gamble` | Three-input gate true when all inputs agree, with optional per-input inversion. |
-| `synth.cut_rewrite_pattern` | Declarative rewrite pattern for cut-based mapping. |
-| `synth.yield` | Terminator for Synth pattern regions. |
+The operation index includes the logic nodes and the pattern and yield
+operations used to describe candidate replacements.
 
-## Transformations And Conversions
-
-Synth has a small operation set but a large pass surface.
+## Transformations and conversions
 
 ### Conversion Passes
 
@@ -185,7 +172,7 @@ Synth has a small operation set but a large pass surface.
 forcing AIG-only lowering, and controlling how many unknown bits to emulate in
 table lookup lowering.
 
-### Synth Transform And Analysis Passes
+### Synth Transform and Analysis Passes
 
 | Pass | What it does |
 | --- | --- |
@@ -201,11 +188,15 @@ table lookup lowering.
 | `synth-structural-hash` | Performs structural hashing and synthesis-aware CSE. |
 | `synth-maximum-and-cover` | Collapses single-fanout and-inverter nodes into users where profitable. |
 | `synth-sop-balancing` | Uses sum-of-products balancing for delay optimization. |
+| `synth-exact-synthesis` | Searches for implementations of small `comb.truth_table` operations. |
 | `synth-functional-reduction` | Uses simulation and SAT solving to prove equivalent values and materialize `synth.choice`. |
 
-### Registered Pipelines
+### Pipeline definitions in the source
 
-The Synth source registers two named pipelines:
+The source defines two pipeline registrations. A driver must call
+the registration function to expose these names. The `circt-opt`
+build used here exposes the individual passes but not these two
+pipeline flags:
 
 | Pipeline | Purpose |
 | --- | --- |
@@ -216,58 +207,30 @@ The optimization pipeline can lower word-level logic to bits, lower variadic
 ops, run structural hashing, run maximum-and-cover, optionally run SOP
 balancing, optionally run functional reduction, and optionally run ABC.
 
-## How To Read Synth IR
+## Read the return path
 
-Start by looking for inversion markers.
-
-```mlir
-%0 = synth.aig.and_inv not %a, %b : i1
+```bash
+circt-opt either-synth.mlir --convert-synth-to-comb
 ```
 
-This is a single AIG node. It is not a separate NOT followed by an AND. The
-input inversion is part of the node.
+In this example the result uses XOR with a true constant to express
+each inversion and `comb.and` for the binary node. It does not
+recreate the original `comb.or`. Converting back to a dialect is
+not an undo operation. This is a reason to use equivalence checking
+instead of comparing files line by line.
 
-Next, check whether the operation is structural logic or a synthesis decision.
-`synth.aig.and_inv`, `synth.xor_inv`, and `synth.majority` compute Boolean
-functions. `synth.choice` does not compute a new function in the usual sense;
-it records equivalent options. `synth.cut_rewrite_pattern` is not design logic;
-it is pattern data for mapping.
+For a larger circuit, decide which measurement you want before
+choosing a rewrite. Structural hashing shares identical logic;
+functional reduction can identify expressions that behave the same
+despite different structure. Sharing may reduce node count while
+increasing the load on a signal. A timing-driven mapping decision
+can therefore disagree with a minimum-node decision.
 
-Finally, check the bit width. A `synth.aig.and_inv` over `i8` is a word-level
-batch representation. A later pass may split it into eight `i1` nodes.
+## Sources and tests
 
-## What It Implies
-
-Using Synth implies that the design is in a synthesis-oriented phase.
-
-It also implies that later passes may legally restructure the logic as long as
-they preserve Boolean behavior. That is different from a source-level hardware
-dialect where preserving readable structure may still matter.
-
-Important consequences:
-
-- operation shape is chosen for optimization, not source readability;
-- inversion flags are semantically meaningful and should not be ignored;
-- choices may be replaced by any equivalent operand;
-- wide or variadic nodes may later become bit-level binary nodes;
-- mapping costs and timing arcs can guide replacement decisions;
-- external tools such as ABC may rewrite the network.
-
-Synth is therefore the dialect to study when you want to understand how CIRCT
-turns hardware logic into a synthesis graph and improves it before final
-lowering or verification.
-
-## Source Files Inspected
-
-This chapter was written from the local CIRCT source:
-
-- `circt/include/circt/Dialect/Synth/Synth.td`
-- `circt/include/circt/Dialect/Synth/SynthOps.td`
-- `circt/include/circt/Dialect/Synth/SynthAttributes.td`
-- `circt/include/circt/Dialect/Synth/SynthEnums.td`
-- `circt/include/circt/Dialect/Synth/Transforms/SynthPasses.td`
-- `circt/include/circt/Dialect/Synth/Transforms/SynthesisPipeline.h`
-- `circt/lib/Dialect/Synth/Transforms/SynthesisPipeline.cpp`
-- `circt/include/circt/Conversion/Passes.td`
-- `circt/docs/Dialects/Synth/RationaleSynth.md`
-- `circt/docs/Tools/circt-synth.md`
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/Synth/Synth.td)
+- [Basic Boolean conversions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/CombToSynth/comb-to-aig.mlir)
+- [How the resource report is calculated](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/lib/Dialect/Synth/Analysis/ResourceUsageAnalysis.cpp)
+- [Equivalence testing at larger widths](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/integration_test/circt-synth/comb-lowering-add.mlir)
+- [Source-level pipeline registration and ordering](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/lib/Dialect/Synth/Transforms/SynthesisPipeline.cpp)
+- [Available transformation options](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/Synth/Transforms/SynthPasses.td)

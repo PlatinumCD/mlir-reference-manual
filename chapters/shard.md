@@ -1,86 +1,113 @@
 # `shard` Dialect
 
-## Beginner Summary
+Two workers own half a matrix each. After a change of layout they
+still own half each. Can the compiler remove the communication?
+Not until it knows **which half**.
 
-The `shard` dialect describes how tensor values are split, replicated, moved,
-and synchronized across a logical grid of devices or processes.
+The `shard` dialect describes the relationship between logical
+tensor coordinates and a grid of processes. A sharding can say
+which axis is split, which values are replicated, or which values
+still need to be combined. Local tensor sizes alone tell you none
+of that. We can see the difference by changing one axis in a
+gather-and-slice pair.
 
-It is easiest to think of `shard` as the MLIR dialect for distributed tensor
-placement. A compiler can use it to say:
+## Start with an ownership diagram
 
-- this tensor is split across these device-grid axes;
-- this operation should run in SPMD form;
-- this result needs an all-gather, all-reduce, all-to-all, halo exchange, or
-  other communication step;
-- this distributed program can later be lowered to a message-passing runtime
-  such as MPI.
+Let the global matrix contain the integers 0 through 15 in row order.
+At the start, worker 0 owns the first two rows. Worker 1 owns the
+last two. Both local tensors have shape `2 × 4`.
 
-The dialect is inspired by GSPMD-style compilation. The important beginner
-idea is that `shard` does not start from explicit send and receive buffers. It
-starts from tensor sharding and lets compiler passes derive the communication
-needed to make the program correct on many devices.
+```text
+worker 0         worker 1
+ 0  1  2  3       8  9 10 11
+ 4  5  6  7      12 13 14 15
+```
 
-## Why This Dialect Exists
+An all-gather along tensor axis zero places the four rows in rank
+order on **both** workers. If each immediately keeps just its own
+two rows again, it gets the local input back. The first function
+in [ownership.mlir](../examples/ownership.mlir) expresses that
+round trip.
 
-Large tensor programs often cannot run efficiently on one device. They need
-model parallelism, data parallelism, tensor parallelism, or domain
-decomposition. Those strategies all require the compiler to know where pieces
-of a tensor live and how operations communicate between devices.
+```mlir
+module {
+  shard.grid @workers(shape = 2)
+  func.func @same_rows(%part: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %all = shard.all_gather %part on @workers grid_axes = [0] gather_axis = 0
+        : tensor<2x4xf32> -> tensor<4x4xf32>
+    %mine = shard.all_slice %all on @workers grid_axes = [0] slice_axis = 0
+        : tensor<4x4xf32> -> tensor<2x4xf32>
+    return %mine : tensor<2x4xf32>
+  }
+}
+```
 
-Without a dialect like `shard`, this information tends to be hidden in runtime
-calls, framework-specific metadata, or opaque attributes. That makes it hard for
-MLIR passes to propagate layouts, change layouts, optimize collectives, or
-lower distributed work in stages.
+There are two kinds of axes here. `grid_axes = [0]` chooses the
+participants along the only axis of our process grid.
+`gather_axis = 0` says where to concatenate their data in the
+matrix. The equal numbers are incidental. A one-dimensional
+process grid can distribute a two-dimensional tensor by rows or
+by columns.
 
-The `shard` dialect gives the compiler first-class IR for:
+## Change the slice, keep the same participants
 
-- device/process grids;
-- tensor sharding annotations;
-- current process indices;
-- distributed tensor shapes;
-- collective communication;
-- halo exchange;
-- SPMD partitioning;
-- lowering to MPI.
+The second function in the file instead takes its share of
+**columns** after gathering the rows. Its result is `4 × 2` on
+each worker. Both still own eight elements. Work out which ones.
 
-## When It Matters
+```text
+worker 0      worker 1
+ 0  1          2  3
+ 4  5          6  7
+ 8  9         10 11
+12 13         14 15
+```
 
-The `shard` dialect matters when a program is being compiled for multiple
-devices or processes and the tensor distribution is part of the compiler's job.
+Worker 0 cannot produce 8, 9, 12 and 13 from its original input.
+It needs data that started on worker 1. A local reshape would keep
+the same eight numbers in a new shape, which is wrong.
 
-It is especially important for:
+```bash
+mlir-opt examples/ownership.mlir --shard-simplify
+```
 
-- distributed ML workloads where tensors are partitioned across accelerators;
-- SPMD lowering, where every process runs the same program on a local shard;
-- resharding between different tensor layouts;
-- reductions that cross device boundaries;
-- halo exchange in stencil-like or domain-decomposed computations;
-- lowering high-level tensor communication into MPI operations.
+The first function now returns its argument. The second keeps the
+gather and slice. The key change is `slice_axis = 1`. The
+[simplification tests](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Shard/simplify.mlir)
+also cover mismatched grids and process axes. Matching the tensor
+axis alone cannot justify cancellation if the participants differ.
 
-It is less relevant for a single-device compiler pipeline. A single GPU kernel,
-for example, usually uses `gpu`, `nvgpu`, `nvvm`, `amdgpu`, `rocdl`, `xegpu`,
-or `xevm` rather than `shard`.
+## See what the communication costs
 
-## When To Use It
+```bash
+mlir-opt examples/ownership.mlir --shard-simplify --convert-shard-to-mpi
+```
 
-Use `shard` when the IR still talks about tensors, but those tensors already
-have distributed placement semantics.
+Follow `@my_columns`. A query checks that the communicator contains
+two ranks. Each process contributes a `2 × 4` buffer to
+`mpi.allgather`. The receive buffer has shape `2 × 2 × 4`, with
+the leading dimension recording which rank supplied a block. The
+first two axes collapse to recover a `4 × 4` matrix. The current
+rank times two selects the starting column for `tensor.extract_slice`.
 
-Typical uses are:
+This particular route temporarily holds all sixteen elements per
+worker to recover eight. An implementation that exchanges only
+the missing pieces could have a different cost. The IR tells you
+which strategy the pass chose, not that it was optimal. Before
+running distributed code you still need [MPI](mpi.md) initialization,
+a matching runtime and the remaining tensor and memory lowerings.
 
-- represent a logical device grid with `shard.grid`;
-- annotate tensor values with `shard.sharding` and `shard.shard`;
-- propagate those annotations through supported operations with
-  `sharding-propagation`;
-- partition a tensor function into SPMD form with `shard-partition`;
-- simplify communication with `shard-simplify`;
-- lower implemented communication patterns with `convert-shard-to-mpi`.
+## Where to make the decision
 
-Do not use `shard` as a generic replacement for `memref` or `mpi`. `shard`
-explains distributed tensor intent. `mpi` models the lower-level communication
-runtime. `memref` models concrete buffers.
+Annotate the computation while the compiler still sees the global
+tensor operations. Propagate known shardings through compatible
+producers and consumers. Partition when you need per-process code
+and expose the communication required by disagreements. Simplify
+before committing a redundant gather to an allocation and a
+runtime call. Once those details obscure the ownership relation,
+recovering the same proof is much harder.
 
-## Core Concepts
+## Core concepts
 
 ### Device Grids
 
@@ -99,7 +126,7 @@ shard.grid @dynamic_grid(shape = 2x?)
 
 Most other `shard` operations refer to a grid by symbol, for example `@grid`.
 
-### Grid Axes And Device Groups
+### Grid Axes and Device Groups
 
 Communication operations use `grid_axes` to say which axes participate in a
 collective. Devices with the same coordinates outside those axes form one
@@ -154,7 +181,7 @@ That is why the dialect has both high-level tensor communication ops such as
 `shard.all_reduce` and process-query ops such as
 `shard.process_multi_index`.
 
-### Halos And Uneven Shards
+### Halos and Uneven Shards
 
 `shard.sharding` can include `halo_sizes` for data that overlaps neighboring
 shards:
@@ -175,9 +202,12 @@ Those two forms are mutually exclusive in the same `shard.sharding`.
 
 ## Operations
 
-The local LLVM checkout defines 22 `shard` operations.
+::: {.op-index dialect="shard"}
+:::
 
-### Placement And Grid Operations
+This revision defines 22 `shard` operations.
+
+### Placement and Grid Operations
 
 | Operation | Purpose |
 | --- | --- |
@@ -221,7 +251,7 @@ The reduction kind for `all_reduce`, `reduce`, and `reduce_scatter` is one of:
 `sum`, `max`, `min`, `product`, `average`, `bitwise_and`, `bitwise_or`,
 `bitwise_xor`, or `generic`.
 
-### Point-To-Point And Halo Operations
+### Point-to-Point and Halo Operations
 
 | Operation | Purpose |
 | --- | --- |
@@ -233,7 +263,7 @@ The reduction kind for `all_reduce`, `reduce`, and `reduce_scatter` is one of:
 point-to-point movement. `update_halo` is a higher-level halo exchange that the
 MPI lowering expands into neighbor communication and subview copies.
 
-## Attributes, Types, And Interfaces
+## Attributes, Types, and Interfaces
 
 ### Type
 
@@ -295,7 +325,7 @@ block arguments. Direct descendant operations must either implement
 results.
 
 The pass changes types to local shard types and inserts communication for
-resharding. In the local implementation, the resharding patterns include:
+resharding. The resharding patterns include:
 
 - split a newly sharded axis with `shard.all_slice`;
 - unsplit axes with `shard.all_gather`;
@@ -314,7 +344,7 @@ definition and implementation include:
   `shard.reduce_scatter` when grid and axes match;
 - folding inverse `shard.all_gather` and `shard.all_slice` pairs when legal.
 
-### Lowering Patterns Used By Passes
+### Lowering Patterns Used by Passes
 
 The Shard transform library also provides rewrite patterns, used by tests and
 by the MPI conversion:
@@ -325,11 +355,11 @@ by the MPI conversion:
 | `populateAllSliceOpLoweringPatterns` | Rewrites `shard.all_slice` into process-index queries, shape checks, and tensor slicing. |
 | `populateAllOpLoweringPatterns` | Adds both of the above groups. |
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
-### Shard To MPI
+### Shard to MPI
 
-The main conversion path in this checkout is:
+One route from annotations to explicit communication is:
 
 ```text
 shard tensor IR
@@ -369,9 +399,9 @@ conversion in this pass. Some operations are high-level modeling operations,
 some are produced by partitioning, and some require custom or later lowering in
 a complete pipeline.
 
-### Rank Specialization With DLTI
+### Rank Specialization with DLTI
 
-If a module contains the DLTI attribute `MPI:comm_world-rank`, the
+If a module contains the DLTI attribute `MPI:comm_world_rank`, the
 `convert-shard-to-mpi` pass can use that integer value as the current MPI rank
 instead of emitting an `MPI_Comm_rank` query. That can expose constants for
 shape propagation and fusion.
@@ -382,7 +412,7 @@ After `convert-shard-to-mpi`, the next stage is usually the MPI dialect's own
 lowering path, eventually reaching LLVM-compatible IR and runtime calls. That
 belongs to the `mpi` chapter, not the `shard` chapter.
 
-## Example IR
+## More examples
 
 This example declares a 1D grid, says that the first dimension of a tensor is
 split across that grid, and annotates the tensor:
@@ -427,21 +457,20 @@ module {
 }
 ```
 
-## Mental Model
+## Decide whether you need a gather or a reduction
 
-Think of `shard` as a contract between tensor IR and distributed execution.
+Suppose two workers each hold a `2 × 2` matrix. If those are
+different rows of a `4 × 2` input, concatenation can recover the
+input. If they are partial sums for the *same* four output
+positions of a [matrix product](linalg.md), concatenating them
+would create eight numbers instead of four. A reduction must
+combine corresponding entries.
 
-At the top of the contract, tensors have global shapes and sharding annotations.
-The compiler can propagate those annotations, reason about how operations map
-to local shards, and insert communication when layouts do not line up.
+Track global coordinates and partial contributions next to local
+types. The same `tensor<2x2xf32>` can represent either case, and a
+shape-only test cannot choose between them.
 
-At the bottom of the contract, communication becomes explicit: MPI ranks,
-communicators, buffers, reductions, gathers, and halo sends/receives.
-
-The dialect is valuable because it keeps distribution visible long enough for
-compiler transformations to optimize it.
-
-## Gotchas
+## Common mistakes
 
 - `shard.shard` is an annotation operation, not a data copy by itself.
 - `annotate_for_users` changes whether a sharding describes a value's producer
@@ -461,23 +490,23 @@ compiler transformations to optimize it.
 - Dynamic grid sizes and uneven shards often require shape computations to stay
   in the IR until enough constants are available.
 
-## Source Map
+## Source references
 
 Use these files in the LLVM repo when you need exact behavior:
 
 | Topic | Files |
 | --- | --- |
-| Dialect base, type, attributes, reduction enum | `mlir/include/mlir/Dialect/Shard/IR/ShardBase.td` |
-| Operation definitions | `mlir/include/mlir/Dialect/Shard/IR/ShardOps.td` |
-| Operation implementation | `mlir/lib/Dialect/Shard/IR/ShardOps.cpp` |
-| Main dialect documentation | `mlir/docs/Dialects/Shard.md` |
-| Sharding interface | `mlir/include/mlir/Dialect/Shard/Interfaces/ShardingInterface.td`, `mlir/lib/Dialect/Shard/Interfaces/ShardingInterface.cpp` |
-| Transform pass definitions | `mlir/include/mlir/Dialect/Shard/Transforms/Passes.td` |
-| Partition pass and resharding patterns | `mlir/lib/Dialect/Shard/Transforms/Partition.cpp`, `mlir/include/mlir/Dialect/Shard/Transforms/ReshardingPartitionDoc.md` |
-| Sharding propagation | `mlir/lib/Dialect/Shard/Transforms/ShardingPropagation.cpp` |
-| Simplification patterns | `mlir/lib/Dialect/Shard/Transforms/Simplify.cpp` |
-| Lowering helper patterns | `mlir/lib/Dialect/Shard/Transforms/Transforms.cpp` |
-| Shard to MPI pass declaration | `mlir/include/mlir/Conversion/Passes.td` |
-| Shard to MPI implementation | `mlir/lib/Conversion/ShardToMPI/ShardToMPI.cpp` |
-| Dialect tests | `mlir/test/Dialect/Shard` |
-| Conversion tests | `mlir/test/Conversion/ShardToMPI` |
+| Dialect base, type, attributes, reduction enum | [`mlir/include/mlir/Dialect/Shard/IR/ShardBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Shard/IR/ShardBase.td) |
+| Operation definitions | [`mlir/include/mlir/Dialect/Shard/IR/ShardOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Shard/IR/ShardOps.td) |
+| Operation implementation | [`mlir/lib/Dialect/Shard/IR/ShardOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Shard/IR/ShardOps.cpp) |
+| Main dialect documentation | [`mlir/docs/Dialects/Shard.md`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/docs/Dialects/Shard.md) |
+| Sharding interface | [`mlir/include/mlir/Dialect/Shard/Interfaces/ShardingInterface.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Shard/Interfaces/ShardingInterface.td), [`mlir/lib/Dialect/Shard/Interfaces/ShardingInterface.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Shard/Interfaces/ShardingInterface.cpp) |
+| Transform pass definitions | [`mlir/include/mlir/Dialect/Shard/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Shard/Transforms/Passes.td) |
+| Partition pass and resharding patterns | [`mlir/lib/Dialect/Shard/Transforms/Partition.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Shard/Transforms/Partition.cpp), [`mlir/include/mlir/Dialect/Shard/Transforms/ReshardingPartitionDoc.md`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Shard/Transforms/ReshardingPartitionDoc.md) |
+| Sharding propagation | [`mlir/lib/Dialect/Shard/Transforms/ShardingPropagation.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Shard/Transforms/ShardingPropagation.cpp) |
+| Simplification patterns | [`mlir/lib/Dialect/Shard/Transforms/Simplify.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Shard/Transforms/Simplify.cpp) |
+| Lowering helper patterns | [`mlir/lib/Dialect/Shard/Transforms/Transforms.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Shard/Transforms/Transforms.cpp) |
+| Shard to MPI pass declaration | [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td) |
+| Shard to MPI implementation | [`mlir/lib/Conversion/ShardToMPI/ShardToMPI.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ShardToMPI/ShardToMPI.cpp) |
+| Dialect tests | [`mlir/test/Dialect/Shard`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Shard) |
+| Conversion tests | [`mlir/test/Conversion/ShardToMPI`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/ShardToMPI) |

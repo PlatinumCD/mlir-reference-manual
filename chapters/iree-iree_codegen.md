@@ -1,35 +1,97 @@
 # IREE `iree_codegen` Dialect
 
-The IREE `iree_codegen` dialect is the shared control dialect for IREE code generation. It does not model a user program by itself. Instead, it records the decisions that drive lowering from dispatch-level tensor code into CPU, GPU, SPIR-V, VMVX, or other backend-specific forms.
+A kernel processes four elements at a time. The host launches
+two workgroups for ten elements. Every instruction the kernel
+executes could be correct, yet the last two elements never
+change. Generating a working executable requires agreement
+between the **shape of the work** and the **code that does it**.
 
-For a beginner, the key idea is that code generation has two different kinds of IR. The first kind is computation: `linalg.matmul`, `vector.transfer_read`, `scf.forall`, `memref.load`, and so on. The second kind is policy: which pipeline should lower this dispatch, what tile sizes should be used, what workgroup size should be requested, whether a microkernel should be called, and what swizzle or tuning hints should guide later passes. `iree_codegen` mostly represents the second kind.
+IREE's `iree_codegen` dialect carries that agreement through
+the part of compilation where an abstract dispatch acquires a
+target-specific implementation. Some operations do real work,
+such as querying tile sizes or invoking a microkernel. Some
+attributes tell another pass which algorithm to run. A useful
+first distinction is between configuration for an **entry
+point** and configuration for an **operation inside it**.
 
-This dialect is especially important in IREE because backend heuristics are intentionally staged. A target may select a lowering configuration early, attach it as attributes, and then later passes simply follow those attributes. That makes the compiler easier to debug and makes external tuning possible: changing an attribute can change the generated kernel without rewriting the whole pipeline.
+## Follow a dispatch into its implementation
 
-## When Codegen Is Important
+Compile [channel-bias.mlir](../examples/ecosystem/channel-bias.mlir)
+to two adjacent stages. These files can be much smaller than
+a dump after every pass.
 
-Use `iree_codegen` when reading IR inside `hal.executable.variant`, executable entry points, dispatch workgroup functions, or backend-specific lowering tests. If a `linalg` op has a `lowering_config`, or an export has `translation_info`, the compiler has already made important lowering choices.
+```bash
+iree-compile examples/ecosystem/channel-bias.mlir \
+  --iree-hal-target-backends=vmvx --compile-to=executable-configurations -o configured.mlir
+iree-compile examples/ecosystem/channel-bias.mlir \
+  --iree-hal-target-backends=vmvx --compile-to=executable-targets -o translated.mlir
+```
 
-This dialect is important when you need to answer questions such as:
+In the first file, find the nested function implementing the
+addition. It still contains a `linalg.generic`, but its
+`translation_info` points to `#iree_codegen.vmvx_pipeline`.
+This is a choice of translation strategy, not a VM instruction.
+A nearby `iree_codegen.dispatch_config` names the same entry
+and yields three counts. A placeholder can still appear in the
+count calculation.
 
-- Which pass pipeline will lower this dispatch?
-- What tile sizes does the compiler intend to use?
-- What workgroup size and subgroup size are expected?
-- Does this operation lower to a microkernel?
-- Are workgroup ids or local ids mapped to loop dimensions?
-- Is a swizzle, index hint, or SMT tuning constraint influencing lowering?
+In the second file the target has had a chance to implement
+the strategy. In this build, two `vm.buffer.load.f32` operations
+feed `vm.add.f32`, which feeds a `vm.buffer.store.f32`. Trace
+the indices: the matrix and result use a flattened position;
+the bias uses just the column. This is the same broadcast
+[Flow](iree-flow.md) encoded in a Linalg indexing map. A change
+of representation needn't change the proof that column 2
+uses the third bias value.
 
-You usually do not write this dialect as application IR. You see it after IREE has formed dispatches and selected target-specific codegen strategies.
+## Make the grid calculation visible
 
-## Why It Is Needed
+The [count-blocks.mlir](../examples/ecosystem/count-blocks.mlir)
+fixture contains an empty kernel and a deliberately simple HAL
+export. Its only purpose is to isolate how launch information
+gets into the module that code generation is about to transform.
 
-Without `iree_codegen`, every backend pass would have to rediscover lowering decisions from scratch. That would make the pipeline harder to reason about and harder to tune. IREE instead records decisions in attributes such as `#iree_codegen.translation_info`, `#iree_codegen.lowering_config`, and `#iree_codegen.compilation_info`.
+```mlir
+hal.executable private @blocks {
+  hal.executable.variant public @example target(#hal.executable.target<"", "">) {
+    hal.executable.export public @step layout(#hal.pipeline.layout<constants = 1, bindings = []>)
+        count(%dev: !hal.device, %n: index) -> (index, index, index) {
+      %one = arith.constant 1 : index
+      %four = arith.constant 4 : index
+      %count = arith.ceildivui %n, %four : index
+      hal.return %count, %one, %one : index, index, index
+    }
+    builtin.module {
+      func.func @step() {
+        return
+      }
+    }
+  }
+}
+```
 
-The dialect also gives common names to codegen helper operations. A backend can emit `iree_codegen.inner_tiled` to represent an operation organized around an intrinsic tile. It can use `iree_codegen.workgroup_count_hint` to communicate desired workgroup counts. It can wrap a microkernel call with `iree_codegen.ukernel.generic` before lowering that wrapper to an actual function call.
+```bash
+iree-opt examples/ecosystem/count-blocks.mlir \
+  --pass-pipeline='builtin.module(hal.executable(hal.executable.variant(iree-codegen-create-dispatch-config)))'
+```
 
-The result is a separation of concerns. Selection passes decide. Lowering passes implement. Tuning tools can override or verify the decisions.
+The pass clones the export's count calculation into
+`iree_codegen.dispatch_config @step` inside the nested module.
+Compare the two terminators. The export returns counts via
+`hal.return`; the clone uses `iree_codegen.yield`. Code
+generation can now work with the same calculation inside its
+own scope. The pipeline nesting makes the pass run on the
+executable variant that owns both the export and the module.
 
-## Type Inventory
+For `n = 10` the unsigned ceiling division produces 3. The
+logical responsibilities of workgroups 0, 1 and 2 are
+`[0,4)`, `[4,8)` and `[8,10)`. Rounding down loses two values.
+Rounding up fixes coverage but creates a different obligation:
+a real kernel must mask or shorten the final tile so it doesn't
+touch positions 10 and 11. The empty fixture tests neither
+loads nor masks. It lets you inspect the count in isolation.
+
+## Microkernel argument type
 
 The dialect defines one type:
 
@@ -37,7 +99,7 @@ The dialect defines one type:
 
 The corresponding operation is `iree_codegen.null_pointer`, which produces a value of this type.
 
-## Attribute Inventory
+## Configuration attributes
 
 The dialect contains many attributes because most of its meaning is configuration.
 
@@ -60,9 +122,10 @@ The dialect contains many attributes because most of its meaning is configuratio
 
 The dialect also defines the discardable operation attribute `iree_codegen.specialization_ranges`, which lets a root operation describe workload ranges for specialized kernel variants.
 
-## Operation Inventory
+## Operation reference
 
-The local `iree_codegen` dialect defines seventeen operations.
+::: {.op-index dialect="iree_codegen"}
+:::
 
 ### `iree_codegen.query_tile_sizes`
 
@@ -150,9 +213,9 @@ Several interfaces make the dialect extensible.
 
 `InnerTileDescAttrInterface` and `InnerTiledSemanticsAttrInterface` describe intrinsic tile layouts for `iree_codegen.inner_tiled`. They separate the invariant intrinsic description from lowering state such as opaque shape handling or distribution.
 
-## Transformations and Conversions
+## Transformations and conversions
 
-The IREE codegen tree defines many passes. The most important beginner point is that most of them do not create a new user-level abstraction. They read `iree_codegen` attributes and operations, perform a lowering step, and leave the IR closer to vectors, memrefs, GPU/SPIR-V/LLVM dialects, or runtime ABI calls.
+The following passes consume configuration at different stages. Check the dispatch before configuration, after selection, and again after translation to distinguish a missing decision from a decision the compiler has already used.
 
 Configuration passes include `iree-codegen-materialize-user-configs`, `iree-codegen-lowering-config-interpreter`, `iree-codegen-reconcile-translation-info`, `iree-codegen-propagate-dispatch-config`, and `iree-codegen-strip-compilation-info`. These passes attach, interpret, propagate, reconcile, or remove configuration attributes such as `#iree_codegen.compilation_info`, `#iree_codegen.lowering_config`, and `#iree_codegen.translation_info`.
 
@@ -170,46 +233,46 @@ SMT and tuning passes include `iree-codegen-insert-smt-constraints`, `iree-codeg
 
 Target conversion passes include `iree-convert-to-llvm`, `iree-convert-to-nvvm`, `iree-convert-to-rocdl`, and `iree-convert-to-spirv`, along with target families such as `iree-llvmcpu-*`, `iree-llvmgpu-*`, and `iree-spirv-*`. Those are not all part of the Codegen dialect itself, but they are where Codegen's attributes and helper ops finally turn into target-specific IR.
 
-## What It Implies
+## One matrix product, three policies
 
-When you see `#iree_codegen.translation_info`, the dispatch is no longer relying on generic lowering defaults. The export has a selected pipeline and often a chosen workgroup or subgroup size.
+[product.mlir](../examples/ecosystem/product.mlir) multiplies
+a `128x64` matrix by a `64x96` matrix. The result has 128 rows
+and 96 columns, and every dot product has 64 terms. Use a
+compiler with the corresponding targets enabled:
 
-When you see `#iree_codegen.lowering_config`, an operation has tile-size instructions. Later tiling, distribution, vectorization, and bufferization passes are expected to follow that information.
-
-When you see `iree_codegen.inner_tiled`, the compiler is exposing intrinsic tile structure. This is deeper than ordinary `linalg` lowering: the operation is already shaped around the native or modeled inner tile of the target computation.
-
-When you see `iree_codegen.ukernel.generic`, codegen has chosen a library-style implementation path. The operation is a temporary wrapper around a function-call ABI, not a final runtime operation.
-
-## How To Read Codegen IR
-
-Start with the executable export. Look for `#iree_codegen.translation_info`, workgroup size, subgroup size, and any referenced transform dialect codegen spec.
-
-Then inspect the root compute operations. Look for `#iree_codegen.lowering_config`, `#iree_codegen.compilation_info`, `#iree_codegen.ukernel_descriptor`, or `iree_codegen.specialization_ranges`. These attributes tell you why later passes tile or specialize the kernel the way they do.
-
-Next, scan helper operations. `iree_codegen.workgroup_count_hint` affects dispatch counts. `iree_codegen.swizzle_hint` affects memory access layout. `iree_codegen.index_hint` guides lane-aware optimization. `iree_codegen.load_from_buffer` and `iree_codegen.store_to_buffer` mark tensor-buffer bridges. SMT operations mean you are looking at tuning or constraint-generation IR rather than normal executable code.
-
-## Minimal Example
-
-This simplified sketch shows the policy role of the dialect:
-
-```mlir
-#pipeline = #iree_codegen.pass_pipeline<"builtin.module(func.func(canonicalize))">
-#translation = #iree_codegen.translation_info<
-  pipeline = #pipeline
-  workgroup_size = [64, 1, 1]
-  subgroup_size = 32>
-#level0 = #iree_codegen.lowering_config_level<tile_sizes = [16, 16, 4]>
-#config = #iree_codegen.lowering_config<tile_sizes = [#level0]>
-
-hal.executable.export @matmul {
-  translation_info = #translation
-}
-
-%0 = linalg.matmul
-    ins(%a, %b : tensor<?x?xf32>, tensor<?x?xf32>)
-    outs(%c : tensor<?x?xf32>)
-    {lowering_config = #config}
-    -> tensor<?x?xf32>
+```bash
+iree-compile examples/ecosystem/product.mlir \
+  --iree-hal-target-backends=llvm-cpu --iree-llvmcpu-target-cpu=host \
+  --compile-to=executable-configurations -o cpu.mlir
+iree-compile examples/ecosystem/product.mlir \
+  --iree-hal-target-backends=cuda --iree-cuda-target=sm_80 \
+  --compile-to=executable-configurations -o cuda.mlir
+iree-compile examples/ecosystem/product.mlir \
+  --iree-hal-target-backends=rocm --iree-rocm-target=gfx942 \
+  --compile-to=executable-configurations -o rocm.mlir
 ```
 
-The important part is not the exact syntax. The mental model is that `translation_info` controls the dispatch-level pipeline, while `lowering_config` controls how the root operation should be tiled and lowered inside that pipeline.
+At the entry point compare `translation_info`. In a 3.16.0rc20261225
+compiler run here, the CPU used a double-tiling pipeline and
+both GPUs used a tile-and-fuse pipeline. Now find the root
+contraction, possibly written as `linalg.generic`, and compare
+`lowering_config`. The same GPU pipeline made **different**
+choices of workgroup, subgroup and reduction tiling. The
+same pipeline name does not imply the same generated code.
+
+Read the [CPU](iree-iree_cpu.md), [GPU](iree-iree_gpu.md)
+and [ROCm](iree-rocm.md) chapters for the numbers behind
+those choices. Exact strategies depend on the compiler and
+target. Keep the original shapes, input element types, flags
+and compiler revision alongside any tuning comparison. These
+commands inspect compiler output; they do not benchmark a
+device.
+
+## Sources and tests
+
+- [Dialect definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenOps.td)
+- [Additional operation definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/Codegen/IR/UKernelOps.td)
+- [Configuration attributes and interfaces](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenAttrs.td)
+- [Creating a configuration from an export](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Common/test/create_dispatch_config.mlir)
+- [Returning the count calculation to the executable interface](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Common/test/propagate_dispatch_config.mlir)
+- [How user configuration reaches the root operation](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Codegen/Common/test/materialize_user_configs.mlir)

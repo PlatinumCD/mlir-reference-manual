@@ -1,97 +1,88 @@
 # `llvm` Dialect
 
-## Beginner Summary
+You wrote a function with three arguments. A colleague tries to
+call the compiled function from C, passing a pointer, an index and
+an increment. The first load reads the wrong address. The code
+compiled and linked. What went wrong?
 
-The `llvm` dialect is MLIR's representation of LLVM IR. It is the main target
-dialect used when lowering MLIR programs to code that LLVM can optimize and
-compile.
+A [memref](memref.md) is more than a pointer. At some point the
+compiler must decide how to pass its layout to another function.
+The LLVM dialect is an excellent place to **inspect that decision**.
+It still has MLIR operations, attributes, blocks and verifiers, but
+now the types and instructions describe a program close to LLVM IR.
+A high-level buffer has become a particular representation. Callers
+must use the same one.
 
-Most MLIR pipelines do not start in the `llvm` dialect. They start in
-higher-level dialects such as `func`, `arith`, `memref`, `scf`, `cf`, `vector`,
-`math`, `complex`, `gpu`, or domain-specific dialects. Those dialects are then
-progressively converted into the `llvm` dialect and related LLVM-intrinsic
-dialects such as `rocdl`, `nvvm`, `x86`, `arm_neon`, `arm_sve`, and `arm_sme`.
+## Follow a single update to native code
 
-For a beginner, the `llvm` dialect means:
+[record.mlir](../examples/record.mlir) adds a deposit to a counter
+and returns its **previous** value. Starting with `[3, 10, 2, 6]`,
+a deposit of 7 at index 1 should return 10 and leave 17 in memory.
+Returning 17 is a plausible bug: checking just the buffer will not
+catch it. Assume a valid, writable, contiguous buffer, an in-bounds
+index and no conflicting concurrent access.
 
-- You are close to the backend.
-- Types and operations should now look like LLVM IR.
-- `func.func` has usually become `llvm.func`.
-- Structured control flow has usually become branches and blocks.
-- `memref` values have usually become descriptors, pointers, and explicit
-  loads/stores.
-- Translation to real LLVM IR is now mostly mechanical.
-
-## Why This Dialect Exists
-
-MLIR and LLVM IR have different structure. MLIR uses dialects, regions, blocks,
-block arguments, attributes, and operations. LLVM IR has functions, basic
-blocks, instructions, metadata, global values, target triples, and data layouts.
-
-The `llvm` dialect exists to bridge those worlds without immediately depending
-on LLVM IR objects. It gives MLIR a thread-safe, structured way to represent
-LLVM IR concepts before exporting them to an `llvm::Module`.
-
-It also lets MLIR perform lowering in stages:
-
-```text
-high-level dialects
-  -> mid-level MLIR dialects
-  -> llvm dialect plus target-specific LLVM dialects
-  -> LLVM IR
-  -> object code
+```mlir
+func.func @record(%p: memref<?xi32>, %i: index, %inc: i32) -> i32 {
+  %old = memref.load %p[%i] : memref<?xi32>
+  %new = arith.addi %old, %inc : i32
+  memref.store %new, %p[%i] : memref<?xi32>
+  return %old : i32
+}
 ```
 
-That staged design matters because many conversions are not one operation at a
-time. For example, a `memref` type becomes a descriptor struct; a function with
-multiple results may become an LLVM function returning a struct; structured
-loops and conditionals must first become block-based control flow.
+```bash
+mlir-opt examples/record.mlir --convert-to-llvm -o record-llvm.mlir
+mlir-translate --mlir-to-llvmir record-llvm.mlir -o record.ll
+```
 
-## When It Matters
+Stop after the first command. The type `!llvm.ptr` and the
+operation `llvm.func` tell you that `record-llvm.mlir` is **still
+MLIR**. The second command changes representation, producing a
+`define` in LLVM IR. It doesn't decide how to represent the
+memref; by then that choice has already been made.
 
-The `llvm` dialect matters when:
+### Where the four extra arguments came from
 
-- You are building a CPU lowering pipeline.
-- You are lowering host-side GPU launch code.
-- You are lowering `func`, `cf`, `arith`, `memref`, `vector`, `math`, `complex`,
-  `index`, `ub`, OpenMP, or SPIR-V into LLVM-compatible IR.
-- You need to reason about ABI details, pointer address spaces, function
-  calling conventions, linkage, visibility, globals, or data layout.
-- You need to inspect the last MLIR form before `mlir-translate --mlir-to-llvmir`.
-- You are debugging failed LLVM export, usually from illegal types, unsupported
-  operations, bad metadata, or a missing legalization pass.
+Here is the default lowering observed for this case with 64-bit
+indices. The function in `record.ll` begins like this:
 
-It is less useful as a first IR for a frontend. If your source language has
-loops, arrays, tensors, or structured control flow, you usually get better
-optimization by starting higher up and lowering later.
+```llvm
+define i32 @record(ptr %0, ptr %1, i64 %2, i64 %3, i64 %4, i64 %5, i32 %6) {
+```
 
-## When To Use It
+| Incoming argument | Meaning | In our call |
+|---|---|---|
+| `%0` | Pointer to the allocation, needed for ownership operations | `a` |
+| `%1` | Aligned pointer used as the address base | `a` |
+| `%2` | Offset in elements | 0 |
+| `%3` | Size of the only dimension | 4 |
+| `%4` | Stride in elements | 1 |
+| `%5` | The explicit index `%i` | 1 |
+| `%6` | The explicit increment `%inc` | 7 |
 
-Use the `llvm` dialect when you need LLVM IR semantics in MLIR.
+The first five together implement **one** argument. The lowered
+body reconstructs an aggregate with `llvm.insertvalue`. It can
+start from poison because it fills the required fields before
+reading them. Look for `extractvalue` of field 1, then follow the
+pointer through `getelementptr` to the load. The address operation
+calculates a pointer; only the load reads the data. With `i32`
+elements on this target, index 1 advances four bytes, not one.
 
-Good uses:
+Why doesn't the generated function multiply the index by argument
+4? The original identity layout already promised unit stride and
+zero offset. The calling convention carries fields this particular
+body need not consult. Passing 2 as the stride doesn't change the
+type's contract. If a slice really skips every other element, give
+the memref a compatible strided layout before converting it.
 
-- Final CPU lowering.
-- Host-side lowering for accelerators.
-- Interfacing with external C or LLVM functions.
-- Writing tests for conversion and export.
-- Modeling LLVM-specific details: atomics, linkage, calling conventions,
-  global variables, pointer arithmetic, exception handling, inline assembly,
-  and metadata.
-- Writing backend passes that need to run before LLVM IR export but after most
-  MLIR abstraction has been removed.
+The size field is not an automatic bounds check, either. This
+lowering can use `inbounds` because the original access required a
+valid index. Supplying 4 for the index of a four-element array is
+not a valid way to test out-of-range behavior. Test the check
+that guards the access instead; see [SMT](smt.md).
 
-Avoid using it too early when:
-
-- You still need structured loop, tensor, vector, or memory-layout
-  transformations.
-- You want target-independent IR.
-- You can express the program in `func`, `arith`, `memref`, `scf`, `cf`,
-  `vector`, or `math`.
-- You are tempted to manually build memref descriptors instead of using the
-  memref-to-LLVM conversion.
-
-## Core Concepts
+## Core concepts
 
 ### LLVM Dialect Mirrors LLVM IR
 
@@ -132,10 +123,10 @@ dialect therefore has no `llvm.phi` operation.
 
 The block argument `%v` plays the role that a PHI node would play in LLVM IR.
 
-### `llvm.mlir.*` Operations Are MLIR Modeling Helpers
+### `llvm.mlir.*` Operations are MLIR Modeling Helpers
 
-Some LLVM IR values are context-level things in LLVM IR, such as constants,
-undef, poison, null/zero values, and global addresses. MLIR models them as
+Constants, `undef`, poison, null pointers and global addresses can
+appear directly as operands in LLVM IR. MLIR models them as
 ordinary SSA-producing operations. These helper operations are prefixed with
 `llvm.mlir.`:
 
@@ -150,7 +141,7 @@ ordinary SSA-producing operations. These helper operations are prefixed with
 They are not normal LLVM IR instruction names; they are MLIR's way to model
 LLVM IR values safely.
 
-### Data Layout And Target Triple
+### Data Layout and Target Triple
 
 LLVM modules can carry target information:
 
@@ -197,8 +188,13 @@ not cover:
 
 ## Operations
 
-The generated operation documentation in this checkout contains 83 base
-`llvm` operations and 212 `llvm.intr.*` intrinsic operations.
+::: {.op-index dialect="llvm"}
+:::
+
+The lookup contains 323 operations. Of these, 83 are base operations
+and 240 are named `llvm.intr.*` wrappers. These counts describe
+the MLIR operation definitions, not the number of possible calls
+or the number of instructions on a target processor.
 
 ### Essential Operation Groups
 
@@ -216,316 +212,52 @@ The generated operation documentation in this checkout contains 83 base
 | Metadata and module entities | `llvm.module_flags`, `llvm.named_metadata`, `llvm.linker_options`, `llvm.mlir.metadata_as_value`, `llvm.comdat`, `llvm.comdat_selector`, `llvm.mlir.global_ctors`, `llvm.mlir.global_dtors` |
 | MLIR modeling helpers | `llvm.mlir.constant`, `llvm.mlir.undef`, `llvm.mlir.poison`, `llvm.mlir.zero`, `llvm.mlir.none` |
 
-### Base Operation Inventory
+### One intrinsic, two ways to express it
 
-```text
-llvm.add
-llvm.addrspacecast
-llvm.alloca
-llvm.and
-llvm.ashr
-llvm.atomicrmw
-llvm.bitcast
-llvm.blockaddress
-llvm.blocktag
-llvm.br
-llvm.call
-llvm.call_intrinsic
-llvm.cmpxchg
-llvm.comdat
-llvm.comdat_selector
-llvm.cond_br
-llvm.dso_local_equivalent
-llvm.extractelement
-llvm.extractvalue
-llvm.fadd
-llvm.fcmp
-llvm.fdiv
-llvm.fence
-llvm.fmul
-llvm.fneg
-llvm.fpext
-llvm.fptosi
-llvm.fptoui
-llvm.fptrunc
-llvm.freeze
-llvm.frem
-llvm.fsub
-llvm.func
-llvm.getelementptr
-llvm.icmp
-llvm.indirectbr
-llvm.inline_asm
-llvm.insertelement
-llvm.insertvalue
-llvm.inttoptr
-llvm.invoke
-llvm.landingpad
-llvm.linker_options
-llvm.load
-llvm.lshr
-llvm.mlir.addressof
-llvm.mlir.alias
-llvm.mlir.constant
-llvm.mlir.global
-llvm.mlir.global_ctors
-llvm.mlir.global_dtors
-llvm.mlir.ifunc
-llvm.mlir.metadata_as_value
-llvm.mlir.none
-llvm.mlir.poison
-llvm.mlir.undef
-llvm.mlir.zero
-llvm.module_flags
-llvm.mul
-llvm.named_metadata
-llvm.or
-llvm.ptrtoaddr
-llvm.ptrtoint
-llvm.resume
-llvm.return
-llvm.sdiv
-llvm.select
-llvm.sext
-llvm.shl
-llvm.shufflevector
-llvm.sitofp
-llvm.srem
-llvm.store
-llvm.sub
-llvm.switch
-llvm.trunc
-llvm.udiv
-llvm.uitofp
-llvm.unreachable
-llvm.urem
-llvm.va_arg
-llvm.xor
-llvm.zext
+How many bits are set in 13? Its binary representation ends
+in `1101`, so the answer is 3. LLVM calls this operation
+*population count*. Here is the general intrinsic call form:
+
+```mlir
+llvm.func @population(%x: i32) -> i32 {
+  %n = llvm.call_intrinsic "llvm.ctpop"(%x) : (i32) -> i32
+  llvm.return %n : i32
+}
 ```
 
-### Intrinsic Operation Inventory
+For the named wrapper, replace just the assignment with:
 
-The dialect also defines wrappers for LLVM IR intrinsics. These are still in
-the `llvm` dialect, unlike target-specific intrinsics that live in dialects
-such as `rocdl`, `nvvm`, `x86`, or `arm_neon`.
-
-```text
-llvm.intr.abs
-llvm.intr.acos
-llvm.intr.annotation
-llvm.intr.asin
-llvm.intr.assume
-llvm.intr.atan
-llvm.intr.atan2
-llvm.intr.bitreverse
-llvm.intr.bswap
-llvm.intr.ceil
-llvm.intr.copysign
-llvm.intr.coro.align
-llvm.intr.coro.begin
-llvm.intr.coro.end
-llvm.intr.coro.free
-llvm.intr.coro.id
-llvm.intr.coro.promise
-llvm.intr.coro.resume
-llvm.intr.coro.save
-llvm.intr.coro.size
-llvm.intr.coro.suspend
-llvm.intr.cos
-llvm.intr.cosh
-llvm.intr.ctlz
-llvm.intr.ctpop
-llvm.intr.cttz
-llvm.intr.dbg.declare
-llvm.intr.dbg.label
-llvm.intr.dbg.value
-llvm.intr.debugtrap
-llvm.intr.eh.typeid.for
-llvm.intr.exp
-llvm.intr.exp10
-llvm.intr.exp2
-llvm.intr.expect
-llvm.intr.expect.with.probability
-llvm.intr.experimental.constrained.fadd
-llvm.intr.experimental.constrained.fdiv
-llvm.intr.experimental.constrained.fma
-llvm.intr.experimental.constrained.fmul
-llvm.intr.experimental.constrained.fmuladd
-llvm.intr.experimental.constrained.fpext
-llvm.intr.experimental.constrained.fptrunc
-llvm.intr.experimental.constrained.frem
-llvm.intr.experimental.constrained.fsub
-llvm.intr.experimental.constrained.sitofp
-llvm.intr.experimental.constrained.uitofp
-llvm.intr.experimental.noalias.scope.decl
-llvm.intr.experimental.vp.strided.load
-llvm.intr.experimental.vp.strided.store
-llvm.intr.fabs
-llvm.intr.fake.use
-llvm.intr.floor
-llvm.intr.fma
-llvm.intr.fmuladd
-llvm.intr.frexp
-llvm.intr.fshl
-llvm.intr.fshr
-llvm.intr.get.active.lane.mask
-llvm.intr.invariant.end
-llvm.intr.invariant.start
-llvm.intr.is.constant
-llvm.intr.is.fpclass
-llvm.intr.launder.invariant.group
-llvm.intr.ldexp
-llvm.intr.lifetime.end
-llvm.intr.lifetime.start
-llvm.intr.llrint
-llvm.intr.llround
-llvm.intr.log
-llvm.intr.log10
-llvm.intr.log2
-llvm.intr.lrint
-llvm.intr.lround
-llvm.intr.masked.compressstore
-llvm.intr.masked.expandload
-llvm.intr.masked.gather
-llvm.intr.masked.load
-llvm.intr.masked.scatter
-llvm.intr.masked.store
-llvm.intr.matrix.column.major.load
-llvm.intr.matrix.column.major.store
-llvm.intr.matrix.multiply
-llvm.intr.matrix.transpose
-llvm.intr.maximum
-llvm.intr.maxnum
-llvm.intr.memcpy
-llvm.intr.memcpy.inline
-llvm.intr.memmove
-llvm.intr.memset
-llvm.intr.memset.inline
-llvm.intr.minimum
-llvm.intr.minnum
-llvm.intr.nearbyint
-llvm.intr.pow
-llvm.intr.powi
-llvm.intr.prefetch
-llvm.intr.ptr.annotation
-llvm.intr.ptrmask
-llvm.intr.rint
-llvm.intr.round
-llvm.intr.roundeven
-llvm.intr.sadd.sat
-llvm.intr.sadd.with.overflow
-llvm.intr.scmp
-llvm.intr.sin
-llvm.intr.sincos
-llvm.intr.sinh
-llvm.intr.smax
-llvm.intr.smin
-llvm.intr.smul.with.overflow
-llvm.intr.sqrt
-llvm.intr.ssa.copy
-llvm.intr.sshl.sat
-llvm.intr.ssub.sat
-llvm.intr.ssub.with.overflow
-llvm.intr.stackrestore
-llvm.intr.stacksave
-llvm.intr.stepvector
-llvm.intr.strip.invariant.group
-llvm.intr.tan
-llvm.intr.tanh
-llvm.intr.threadlocal.address
-llvm.intr.trap
-llvm.intr.trunc
-llvm.intr.uadd.sat
-llvm.intr.uadd.with.overflow
-llvm.intr.ubsantrap
-llvm.intr.ucmp
-llvm.intr.umax
-llvm.intr.umin
-llvm.intr.umul.with.overflow
-llvm.intr.ushl.sat
-llvm.intr.usub.sat
-llvm.intr.usub.with.overflow
-llvm.intr.vacopy
-llvm.intr.vaend
-llvm.intr.var.annotation
-llvm.intr.vastart
-llvm.intr.vector.deinterleave2
-llvm.intr.vector.extract
-llvm.intr.vector.insert
-llvm.intr.vector.interleave2
-llvm.intr.vector.reduce.add
-llvm.intr.vector.reduce.and
-llvm.intr.vector.reduce.fadd
-llvm.intr.vector.reduce.fmax
-llvm.intr.vector.reduce.fmaximum
-llvm.intr.vector.reduce.fmin
-llvm.intr.vector.reduce.fminimum
-llvm.intr.vector.reduce.fmul
-llvm.intr.vector.reduce.mul
-llvm.intr.vector.reduce.or
-llvm.intr.vector.reduce.smax
-llvm.intr.vector.reduce.smin
-llvm.intr.vector.reduce.umax
-llvm.intr.vector.reduce.umin
-llvm.intr.vector.reduce.xor
-llvm.intr.vp.add
-llvm.intr.vp.and
-llvm.intr.vp.ashr
-llvm.intr.vp.fadd
-llvm.intr.vp.fdiv
-llvm.intr.vp.fma
-llvm.intr.vp.fmul
-llvm.intr.vp.fmuladd
-llvm.intr.vp.fneg
-llvm.intr.vp.fpext
-llvm.intr.vp.fptosi
-llvm.intr.vp.fptoui
-llvm.intr.vp.fptrunc
-llvm.intr.vp.frem
-llvm.intr.vp.fsub
-llvm.intr.vp.inttoptr
-llvm.intr.vp.load
-llvm.intr.vp.lshr
-llvm.intr.vp.merge
-llvm.intr.vp.mul
-llvm.intr.vp.or
-llvm.intr.vp.ptrtoint
-llvm.intr.vp.reduce.add
-llvm.intr.vp.reduce.and
-llvm.intr.vp.reduce.fadd
-llvm.intr.vp.reduce.fmax
-llvm.intr.vp.reduce.fmin
-llvm.intr.vp.reduce.fmul
-llvm.intr.vp.reduce.mul
-llvm.intr.vp.reduce.or
-llvm.intr.vp.reduce.smax
-llvm.intr.vp.reduce.smin
-llvm.intr.vp.reduce.umax
-llvm.intr.vp.reduce.umin
-llvm.intr.vp.reduce.xor
-llvm.intr.vp.sdiv
-llvm.intr.vp.select
-llvm.intr.vp.sext
-llvm.intr.vp.shl
-llvm.intr.vp.sitofp
-llvm.intr.vp.smax
-llvm.intr.vp.smin
-llvm.intr.vp.srem
-llvm.intr.vp.store
-llvm.intr.vp.sub
-llvm.intr.vp.trunc
-llvm.intr.vp.udiv
-llvm.intr.vp.uitofp
-llvm.intr.vp.umax
-llvm.intr.vp.umin
-llvm.intr.vp.urem
-llvm.intr.vp.xor
-llvm.intr.vp.zext
-llvm.intr.vscale
+```mlir
+%n = llvm.intr.ctpop(%x) : (i32) -> i32
 ```
 
-## Attributes, Types, And Enums
+Run either complete function through
+`mlir-translate --mlir-to-llvmir`. Both produce a call to
+`@llvm.ctpop.i32`. The type suffix identifies the overload.
+The two ways to spell the operation in MLIR are not two
+different algorithms. A transformation matching the concrete
+`llvm.intr.ctpop` operation, however, will not automatically
+match every `llvm.call_intrinsic` by name. When a pattern
+misses its target, check the operation **before** translation.
+
+Do not infer an MLIR operation name by prepending `llvm.intr.`
+to an arbitrary LLVM intrinsic. Search the lookup first.
+Useful groupings are:
+
+| Search term | Question to ask |
+|:--|:--|
+| `coro.` | Which part of a coroutine's frame, suspension or destruction is being modeled? |
+| `experimental.constrained.` | Which exception behavior and, where applicable, rounding mode have to survive lowering? |
+| `vector.reduce.` | Which elements contribute to this scalar and what arithmetic combines them? |
+| `vp.reduce.` | How do the mask and explicit vector length limit the contributing lanes? |
+| `maximumnum` | Does the operation order signed zeros while preferring a number to a single NaN? Compare [Arith](arith.md). |
+
+A target-specific lowering can introduce another namespace
+such as [NVVM](nvvm.md) or [ROCDL](rocdl.md). Both use
+LLVM-compatible types, but the target contributes its own
+translation rules and hardware restrictions.
+
+## Attributes, Types, and Enums
 
 The LLVM dialect has many attributes because LLVM IR uses metadata and flags
 heavily. Beginners should first recognize these categories:
@@ -542,7 +274,7 @@ heavily. Beginners should first recognize these categories:
 | Module metadata | `ModuleFlagAttr`, `ModuleFlagCGProfileEntryAttr`, `ModuleFlagProfileSummaryAttr`, `DependentLibrariesAttr`, `TargetAttr` |
 | MLIR helper values | `PoisonAttr`, `UndefAttr`, `ZeroAttr`, `MDNodeAttr`, `MDStringAttr`, `MDConstantAttr` |
 
-Generated attribute definitions in this checkout:
+Generated attribute definitions in this revision:
 
 ```text
 CConvAttr
@@ -689,7 +421,7 @@ for export.
 | `mem2reg` | Promotes eligible LLVM `alloca` memory slots to SSA values through memory slot interfaces. |
 | `sroa` | Breaks aggregate LLVM memory slots into smaller slots when safe. |
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 A common CPU lowering path looks like this:
 
@@ -734,9 +466,10 @@ mlir-translate --mlir-to-llvmir input.mlir
 The translation registers the LLVM dialect to LLVM IR translation interface,
 then builds an LLVM `Module`.
 
-## Example IR
+## More examples
 
-This is a small LLVM dialect function:
+The target triple names a particular platform. This function adds one
+without making a no-wrap promise:
 
 ```mlir
 module attributes {
@@ -751,7 +484,8 @@ module attributes {
 }
 ```
 
-This example shows a global and an address-of helper:
+The symbol names storage. Taking its address and loading through
+that pointer are separate steps:
 
 ```mlir
 llvm.mlir.global internal @counter(0 : i32) : i32
@@ -763,7 +497,8 @@ llvm.func @load_counter() -> i32 {
 }
 ```
 
-This example shows block arguments acting like PHI nodes:
+Follow each branch to `^merge`. The value received there depends on
+which predecessor ran:
 
 ```mlir
 llvm.func @select_branch(%cond: i1, %a: i32, %b: i32) -> i32 {
@@ -780,20 +515,43 @@ llvm.func @select_branch(%cond: i1, %a: i32, %b: i32) -> i32 {
 }
 ```
 
-## Mental Model
+## Link the result and check both answers
 
-Think of the `llvm` dialect as LLVM IR in MLIR clothing.
+The small [C++ caller](../examples/check-update.cpp) declares
+`record` with the seven arguments above and C linkage. It also
+calls a source-level implementation from [EmitC](emitc.md). Use
+the two intermediate files from the start of this chapter, a
+host-targeting `llc`, and a C++ compiler on a compatible 64-bit
+host. Run from a working copy of the examples:
 
-It still uses MLIR syntax, MLIR attributes, MLIR regions, and MLIR block
-arguments, but its concepts are LLVM concepts. This dialect is where the
-compiler stops carrying high-level source structure and starts carrying ABI,
-pointer, memory, calling convention, control-flow, and backend semantics.
+```bash
+llc -filetype=obj record.ll -o record.o
+mlir-translate --mlir-to-cpp examples/deposit.mlir -o deposit.cpp
+c++ -std=c++17 examples/check-update.cpp deposit.cpp record.o -o check-update
+./check-update
+```
 
-The most important beginner rule is: lower to `llvm` late enough that you have
-already used the useful MLIR optimizations, but early enough that final backend
-translation has the exact LLVM semantics it needs.
+Expected output:
 
-## Gotchas
+```text
+record: 10 -> 17; deposit: 10 -> 17
+```
+
+The caller checks the return values and all four elements of both
+arrays. The two interfaces are intentionally different, and the
+experiment uses small positive values so both implementations
+agree. It is a demonstration of one ABI, not a portable declaration
+for every function lowered from a memref.
+
+If a change in target, index width, wrapper generation or calling
+convention changes the emitted signature, reconsider the caller
+before running it. For a public API, a C wrapper or an explicit
+stable interface is usually preferable to asking callers to know
+this internal layout. See the
+[conversion conventions](https://mlir.llvm.org/docs/TargetLLVMIR/#calling-conventions)
+and compare the [data layout](dlti.md) in your own build.
+
+## Common mistakes
 
 - There is no `llvm.phi`. Use block arguments on destination blocks.
 - `llvm.mlir.constant`, `llvm.mlir.undef`, `llvm.mlir.poison`, and
@@ -813,25 +571,25 @@ translation has the exact LLVM semantics it needs.
 - Target-specific intrinsics usually do not belong in the base `llvm` dialect.
   Look for `rocdl`, `nvvm`, `x86`, `arm_neon`, `arm_sve`, or `arm_sme`.
 
-## Source Map
+## Source references
 
 Use these files in the LLVM repo when you need exact behavior:
 
 | Topic | Files |
 | --- | --- |
-| Dialect definition | `mlir/include/mlir/Dialect/LLVMIR/LLVMDialect.td` |
-| Base operations | `mlir/include/mlir/Dialect/LLVMIR/LLVMOps.td` |
-| Intrinsic operations | `mlir/include/mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td` |
-| Operation base classes | `mlir/include/mlir/Dialect/LLVMIR/LLVMOpBase.td` |
-| Types | `mlir/include/mlir/Dialect/LLVMIR/LLVMTypes.td`, `mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp`, `mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp` |
-| Attributes and enums | `mlir/include/mlir/Dialect/LLVMIR/LLVMAttrDefs.td`, `mlir/include/mlir/Dialect/LLVMIR/LLVMEnums.td`, `mlir/lib/Dialect/LLVMIR/IR/LLVMAttrs.cpp` |
-| Dialect implementation | `mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp` |
-| Memory slot support | `mlir/lib/Dialect/LLVMIR/IR/LLVMMemorySlot.cpp` |
-| LLVM dialect transforms | `mlir/include/mlir/Dialect/LLVMIR/Transforms/Passes.td`, `mlir/lib/Dialect/LLVMIR/Transforms` |
-| Conversion pass declarations | `mlir/include/mlir/Conversion/Passes.td` |
-| LLVM IR export | `mlir/include/mlir/Target/LLVMIR/Export.h`, `mlir/lib/Target/LLVMIR/ModuleTranslation.cpp` |
-| LLVM dialect translation | `mlir/include/mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h`, `mlir/lib/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.cpp` |
-| LLVM IR import | `mlir/include/mlir/Target/LLVMIR/Import.h`, `mlir/lib/Target/LLVMIR/ModuleImport.cpp` |
-| Main docs | `mlir/docs/Dialects/LLVM.md`, `mlir/docs/TargetLLVMIR.md` |
-| Dialect tests | `mlir/test/Dialect/LLVMIR` |
-| Conversion tests | `mlir/test/Conversion/*ToLLVM`, `mlir/test/Conversion/LLVMCommon` |
+| Dialect definition | [`mlir/include/mlir/Dialect/LLVMIR/LLVMDialect.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/LLVMIR/LLVMDialect.td) |
+| Base operations | [`mlir/include/mlir/Dialect/LLVMIR/LLVMOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/LLVMIR/LLVMOps.td) |
+| Intrinsic operations | [`mlir/include/mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td) |
+| Operation base classes | [`mlir/include/mlir/Dialect/LLVMIR/LLVMOpBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/LLVMIR/LLVMOpBase.td) |
+| Types | [`mlir/include/mlir/Dialect/LLVMIR/LLVMTypes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/LLVMIR/LLVMTypes.td), [`mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp), [`mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp) |
+| Attributes and enums | [`mlir/include/mlir/Dialect/LLVMIR/LLVMAttrDefs.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/LLVMIR/LLVMAttrDefs.td), [`mlir/include/mlir/Dialect/LLVMIR/LLVMEnums.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/LLVMIR/LLVMEnums.td), [`mlir/lib/Dialect/LLVMIR/IR/LLVMAttrs.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/LLVMIR/IR/LLVMAttrs.cpp) |
+| Dialect implementation | [`mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp) |
+| Memory slot support | [`mlir/lib/Dialect/LLVMIR/IR/LLVMMemoryOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/LLVMIR/IR/LLVMMemoryOps.cpp) |
+| LLVM dialect transforms | [`mlir/include/mlir/Dialect/LLVMIR/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/LLVMIR/Transforms/Passes.td), [`mlir/lib/Dialect/LLVMIR/Transforms`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/LLVMIR/Transforms) |
+| Conversion pass declarations | [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td) |
+| LLVM IR export | [`mlir/include/mlir/Target/LLVMIR/Export.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Target/LLVMIR/Export.h), [`mlir/lib/Target/LLVMIR/ModuleTranslation.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/LLVMIR/ModuleTranslation.cpp) |
+| LLVM dialect translation | [`mlir/include/mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h), [`mlir/lib/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.cpp) |
+| LLVM IR import | [`mlir/include/mlir/Target/LLVMIR/Import.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Target/LLVMIR/Import.h), [`mlir/lib/Target/LLVMIR/ModuleImport.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/LLVMIR/ModuleImport.cpp) |
+| Main docs | [`mlir/docs/Dialects/LLVM.md`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/docs/Dialects/LLVM.md), [`mlir/docs/TargetLLVMIR.md`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/docs/TargetLLVMIR.md) |
+| Dialect tests | [`mlir/test/Dialect/LLVMIR`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/LLVMIR) |
+| Conversion tests | `mlir/test/Conversion/*ToLLVM`, [`mlir/test/Conversion/LLVMCommon`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/LLVMCommon) |

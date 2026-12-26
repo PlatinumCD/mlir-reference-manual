@@ -1,6 +1,24 @@
 project:
   type: book
   output-dir: _book
+  resources:
+    - examples/check.sh
+    - examples/*.mlir
+    - examples/*.wat
+    - examples/*.cpp
+    - examples/ecosystem/*.mlir
+    - examples/ecosystem/*.py
+    - examples/ecosystem/*.c
+    - examples/circt/*
+    - examples/maximum/*.cpp
+    - examples/maximum/*.mlir
+    - examples/maximum/CMakeLists.txt
+    - examples/maximum/test.sh
+    - examples/picture/*.cpp
+    - examples/picture/*.td
+    - examples/picture/*.mlir
+    - examples/picture/CMakeLists.txt
+    - examples/picture/test.sh
 
 book:
   title: "MLIR Reference Manual"
@@ -116,6 +134,7 @@ book:
         - chapters/arm_neon.md
         - chapters/arm_sve.md
         - chapters/arm_sme.md
+        - chapters/vcix.md
     - part: "Third-Party MLIR Ecosystem"
       chapters:
         - chapters/external-ecosystem.md
@@ -132,6 +151,7 @@ book:
         - chapters/stablehlo-chlo.md
         - chapters/stablehlo-vhlo.md
         - chapters/stablehlo-interpreter.md
+        - chapters/stablehlo-check.md
     - part: "IREE Compiler and Runtime Dialects"
       chapters:
         - chapters/iree-flow.md
@@ -148,6 +168,7 @@ book:
         - chapters/iree-iree_vector_ext.md
         - chapters/iree-iree_map.md
         - chapters/iree-rocm.md
+        - chapters/iree-iree_hexagon.md
         - chapters/iree-vmvx.md
         - chapters/iree-pcf.md
         - chapters/iree-check.md
@@ -175,13 +196,17 @@ book:
         - chapters/circt-interop.md
         - chapters/circt-systemc.md
         - chapters/circt-esi.md
+        - chapters/circt-axi4.md
         - chapters/circt-msft.md
         - chapters/circt-om.md
         - chapters/circt-dc.md
         - chapters/circt-dbg.md
+        - chapters/circt-probe.md
         - chapters/circt-arc.md
         - chapters/circt-ltl.md
+        - chapters/circt-pir.md
         - chapters/circt-rtg.md
+        - chapters/circt-rtgtest.md
         - chapters/circt-ssp.md
         - chapters/circt-synth.md
         - chapters/circt-emit.md
@@ -202,6 +227,9 @@ format:
       light: cosmo
       dark: darkly
     css: styles.css
+    filters:
+      - reference/operations.lua
+    include-after-body: reference/filter.html
     toc: true
     toc-depth: 3
     number-sections: true

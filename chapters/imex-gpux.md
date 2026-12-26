@@ -1,31 +1,80 @@
 # Intel IMEX `gpux` Dialect
 
-The Intel IMEX `gpux` dialect extends MLIR's upstream `gpu` dialect with explicit device, context, and stream handles. It exists because the upstream `gpu` dialect can describe GPU allocation, copies, memset, waits, and kernel launches, but it does not expose a first-class stream argument on those operations. GPUX makes the stream visible in IR.
+A program copies input into a scratch buffer and immediately
+copies the scratch buffer back out. If you submit the second
+copy to another queue, what ensures the first one has finished?
 
-For a beginner, the important idea is that GPUX is not a full replacement for the GPU dialect. It is a narrow extension for runtime control. A normal `gpu.launch_func` says "launch this kernel." A `gpux.launch_func` says "launch this kernel on this particular stream." The same pattern applies to `alloc`, `dealloc`, `memcpy`, `memset`, and `wait`: the operation remains GPU-like, but the stream is explicit.
+An upstream [GPU](gpu.md) operation can express dependencies
+with async tokens. IMEX's `gpux` makes another choice visible:
+**which runtime stream receives the command**. A stream is a
+handle to a place to submit work. A dependency identifies work
+that must finish first. Neither a device number nor a pair of
+equal buffer shapes answers both questions.
 
-This is important for runtimes such as Level Zero and SYCL, where queues, streams, devices, and contexts are real runtime objects. If a compiler pipeline needs to control or preserve those runtime objects, hiding the stream until late LLVM lowering is too late. GPUX introduces a middle-level IR stage where stream choice is still visible and optimizable.
+Use this dialect when inspecting host code that allocates
+buffers, moves data or launches a kernel. To change the
+arithmetic each thread executes, look inside the kernel
+instead. Changing the stream does not rewrite that arithmetic.
 
-## Operation Inventory
+## Two copies and a single lifetime
 
-The `gpux` dialect defines these operations:
+[copy-back.mlir](../examples/ecosystem/copy-back.mlir) has
+three ordinary contiguous buffers. Their pointers come from
+the caller. No allocation or particular device is implied by
+their names. The function attribute requests a C entry point
+for the experiment below.
 
-```text
-gpux.create_device
-gpux.create_context
-gpux.create_stream
-gpux.destroy_device
-gpux.destroy_context
-gpux.destroy_stream
-gpux.launch_func
-gpux.alloc
-gpux.dealloc
-gpux.wait
-gpux.memcpy
-gpux.memset
+```mlir
+func.func @roundtrip(%in: memref<3x7xf32>, %scratch: memref<3x7xf32>,
+                      %out: memref<3x7xf32>) attributes {llvm.emit_c_interface} {
+  gpu.memcpy %scratch, %in : memref<3x7xf32>, memref<3x7xf32>
+  gpu.memcpy %out, %scratch : memref<3x7xf32>, memref<3x7xf32>
+  return
+}
 ```
 
-It also defines these runtime-handle types:
+Read `gpu.memcpy` as **destination first**, then source.
+For input values 1 through 21, the last element has coordinate
+`[2,6]`. Its linear index is `2 * 7 + 6 = 20`. The first copy
+puts 21 in the last slot of scratch; the second must read that
+slot before the caller can expect to find 21 in the output.
+
+```bash
+imex-opt examples/ecosystem/copy-back.mlir --convert-gpu-to-gpux \
+  -o streams.mlir
+```
+
+In `streams.mlir` the two copies share one SSA value. The
+compiler prints these operations in generic syntax. With the
+arguments numbered in input order, the body contains:
+
+```mlir
+%0 = "gpux.create_stream"() : () -> !gpux.StreamType
+"gpux.memcpy"(%0, %arg1, %arg0)
+    : (!gpux.StreamType, memref<3x7xf32>, memref<3x7xf32>) -> ()
+"gpux.memcpy"(%0, %arg2, %arg1)
+    : (!gpux.StreamType, memref<3x7xf32>, memref<3x7xf32>) -> ()
+"gpux.destroy_stream"(%0) : (!gpux.StreamType) -> ()
+```
+
+Follow two different values through this listing. `%0` enters
+each command and is destroyed once. `%arg1` switches from
+destination to source. If the output is stale, the first
+trace tells you where to investigate queue semantics; the
+second tells you whether the compiler actually connected the
+buffers in the intended order.
+
+A stream operand alone is not proof of asynchronous overlap.
+For example, the pinned IMEX SYCL wrapper calls `.wait()` on
+the result of its memory copy. Check the runtime behind the
+call before inferring concurrency from printed IR.
+
+## Operation reference
+
+::: {.op-index dialect="gpux"}
+:::
+
+The dialect defines these runtime-handle types:
 
 ```text
 !gpux.OpaqueType
@@ -36,7 +85,7 @@ It also defines these runtime-handle types:
 
 During lowering to LLVM, these GPUX handle types are converted to opaque LLVM pointers.
 
-## Device, Context, And Stream Ops
+## Device, Context, and Stream Ops
 
 `gpux.create_device` creates a GPU device handle from an input device value and returns `!gpux.DeviceType`. The RFC describes this as creating a SYCL or Level Zero device handle.
 
@@ -44,7 +93,7 @@ During lowering to LLVM, these GPUX handle types are converted to opaque LLVM po
 
 `gpux.create_stream` creates a stream or queue. It takes optional device and context operands and returns `!gpux.StreamType`. In the conversion implementation, if a function does not already contain a `gpux.create_stream`, the `convert-gpu-to-gpux` pass inserts one at the start of the single-block function and inserts `gpux.destroy_stream` before the terminator.
 
-`gpux.destroy_device`, `gpux.destroy_context`, and `gpux.destroy_stream` release the corresponding runtime handles. In the current GPU-to-GPUX conversion, only stream creation and destruction are automatically inserted. Device and context operations are part of the dialect surface but are not the main path used by the conversion patterns in this checkout.
+`gpux.destroy_device`, `gpux.destroy_context`, and `gpux.destroy_stream` release the corresponding runtime handles. In the current GPU-to-GPUX conversion, only stream creation and destruction are automatically inserted. Device and context operations are part of the dialect surface but are not the main path used by the conversion patterns in this revision.
 
 ## Stream-Aware GPU Ops
 
@@ -60,15 +109,7 @@ During lowering to LLVM, these GPUX handle types are converted to opaque LLVM po
 
 These six stream-aware operations are the core reason GPUX exists. They preserve the upstream GPU programming model while making stream scheduling explicit.
 
-## When To Use It
-
-Use `gpux` after a program has already been represented with MLIR GPU operations and before lowering to runtime calls. It is useful when a backend or integration layer needs explicit control over which stream or queue receives allocation, copy, memset, wait, and launch work.
-
-You should inspect GPUX IR when debugging IMEX GPU lowering, SYCL or Level Zero runtime integration, stream creation, or runtime call generation. It is also useful when checking whether a pass inserted only one stream per function or accidentally created multiple independent streams.
-
-Do not use `gpux` for GPU kernel bodies. Kernel bodies still use normal MLIR dialects inside `gpu.module` and `gpu.func`, such as `arith`, `memref`, `scf`, vector dialects, SPIR-V-oriented dialects, or target-specific dialects. GPUX describes host-side runtime orchestration around those kernels.
-
-## Conversion Into GPUX
+## Conversion into GPUX
 
 The pass `convert-gpu-to-gpux` converts selected upstream GPU operations into GPUX operations. It is implemented as greedy rewrite patterns, not a full dialect conversion target.
 
@@ -89,7 +130,7 @@ For `gpu.launch_func`, the converter looks up the referenced `gpu.module` and `g
 
 This conversion implies that all converted host-side GPU activity in the function is queued on one visible stream unless the IR already introduced a stream.
 
-## Conversion Out Of GPUX
+## Conversion Out of GPUX
 
 The pass `convert-gpux-to-llvm` lowers GPUX operations to LLVM dialect plus GPU runtime wrapper calls. It also calls MLIR's existing `populateGpuToLLVMConversionPatterns`, then adds GPUX-specific type conversions and patterns through `populateGpuxToLLVMPatternsAndLegality`.
 
@@ -126,14 +167,60 @@ The conversion also removes `gpu.module` operations after their binary contents 
 
 ## Coverage Notes
 
-The declared GPUX dialect surface is larger than the lowering patterns visible in this checkout. The LLVM lowering explicitly adds patterns for stream create and destroy, allocation, deallocation, memcpy, launch, and GPU module removal. It uses `gpuWait` internally for non-async launches. I do not see standalone lowering patterns here for `gpux.wait`, `gpux.memset`, `gpux.create_device`, `gpux.create_context`, `gpux.destroy_device`, or `gpux.destroy_context`. Since the conversion target marks the GPUX dialect illegal, those operations would need patterns or be absent for a successful full pipeline.
+The declared GPUX dialect surface is larger than the lowering patterns visible in this revision. The LLVM lowering explicitly adds patterns for stream create and destroy, allocation, deallocation, memcpy, launch, and GPU module removal. It uses `gpuWait` internally for non-async launches. The registered list has no standalone patterns for `gpux.wait`, `gpux.memset`, `gpux.create_device`, `gpux.create_context`, `gpux.destroy_device`, or `gpux.destroy_context`. Since the conversion target marks the GPUX dialect illegal, those operations would need patterns or be absent for a successful full pipeline.
 
-That detail matters for readers: a dialect can declare operations that are planned or useful at the IR level, while a particular lowering path may only support the subset used by current pipelines.
+For example, a pass can successfully produce `gpux.memset` without this particular LLVM conversion being able to consume it. Check both conversion boundaries.
 
-## How To Read gpux IR
+## Check the generated calls without a GPU
 
-Start by finding `gpux.create_stream`. Then trace the stream value through `gpux.alloc`, `gpux.memcpy`, `gpux.memset`, `gpux.launch_func`, `gpux.wait`, and `gpux.dealloc`. That tells you the host-side ordering and queue association for GPU work.
+Lower the host function before converting GPUX. This gives
+the conversion the LLVM representation of its buffer arguments.
 
-Next, inspect async tokens. GPUX keeps the GPU async interface, so dependencies can still express ordering separate from plain operation order. The stream operand and async dependencies answer different questions: the stream tells where work is queued; async dependencies tell what work must complete first.
+```bash
+imex-opt streams.mlir --convert-func-to-llvm --convert-gpux-to-llvm \
+  --reconcile-unrealized-casts -o calls.mlir
+```
 
-Finally, look at the lowering target. If the next stage is `convert-gpux-to-llvm`, the GPUX operations are about to become calls to the runtime wrapper API. At that point, stream visibility is no longer just an MLIR modeling convenience; it becomes an actual pointer passed to allocation, copy, launch, wait, and stream destruction calls.
+Find both `llvm.call @gpuMemCopy` instructions. The order is
+stream, destination pointer, source pointer, **number of bytes**.
+Each copy moves `3 * 7 * 4 = 84` bytes. Do not expect to find
+a literal 84: the wrapper can multiply dimensions extracted
+from memref descriptors by the size of an `f32`.
+
+The [C harness](../examples/ecosystem/check-copy.c) provides
+three stand-in runtime functions. It requires a native 64-bit
+build with 64-bit descriptor indices. Use matching LLVM tools
+and a C compiler on Linux, keeping assertions enabled.
+
+```bash
+mlir-translate --mlir-to-llvmir calls.mlir |
+  llc -filetype=obj -relocation-model=pic -o copies.o
+cc -std=c11 examples/ecosystem/check-copy.c copies.o -o check-copy
+./check-copy
+```
+
+Expected: `1 stream, 2 copies of 84 bytes, 21 matching values`.
+The harness checks the identity of the stream, the direction
+of each transfer, the size and destruction order before
+comparing all 21 elements. It performs the copies with host
+`memcpy`. This tests the **calling convention** and generated
+arguments, not device accessibility, queue scheduling or GPU
+performance.
+
+For a negative test, change the scratch type in all three
+places to `memref<3x7xf32, 1>`. The first conversion can still
+thread a stream through both copies. In this build the second
+conversion produces an operand type mismatch: `!llvm.ptr<1>`
+does not match the wrapper's `!llvm.ptr`. The problem is now
+the address-space agreement between compiler and runtime.
+Removing a real device's address space to silence that error
+would not establish that the host can dereference its pointer.
+
+## Sources and tests
+
+- [Dialect definitions](https://github.com/intel/mlir-extensions/blob/5ffe22e0705cea0024c6040395df276b25c3f60e/include/imex/Dialect/GPUX/IR/GPUXOps.td)
+- [Where the conversion finds or creates the stream](https://github.com/intel/mlir-extensions/blob/5ffe22e0705cea0024c6040395df276b25c3f60e/lib/Conversion/GPUToGPUX/GPUToGPUX.cpp#L36)
+- [Memory-space example at the first boundary](https://github.com/intel/mlir-extensions/blob/5ffe22e0705cea0024c6040395df276b25c3f60e/test/Conversion/GPUToGPUX/gpux-memcpy.mlir)
+- [Byte calculation and call generation](https://github.com/intel/mlir-extensions/blob/5ffe22e0705cea0024c6040395df276b25c3f60e/lib/Conversion/GPUXToLLVM/GPUXToLLVMPass.cpp#L212)
+- [The SYCL implementation of the copy](https://github.com/intel/mlir-extensions/blob/5ffe22e0705cea0024c6040395df276b25c3f60e/lib/ExecutionEngine/SYCLRUNTIME/SyclRuntimeWrappers.cpp#L206)
+- [Stream lifetime in LLVM IR](https://github.com/intel/mlir-extensions/blob/5ffe22e0705cea0024c6040395df276b25c3f60e/test/Conversion/GPUXToLLVM/create-destroy-stream.mlir)

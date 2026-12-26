@@ -1,36 +1,79 @@
 # CIRCT `ltl` Dialect
 
-The `ltl` dialect is CIRCT's dialect for Linear Temporal Logic, temporal
-sequences, and temporal properties. It is mainly used for hardware verification:
-assertions, assumptions, coverage, and formal checks that talk about behavior
-over time instead of only values in one cycle.
+“When a request arrives, acknowledge it within three cycles.”
+Does an acknowledgement on the same edge count? Does the deadline
+start when the requester raises its signal or when the receiver
+accepts it? A designer and a testbench author can agree with the
+sentence and still disagree on every one of those points.
 
-For a beginner, the most important idea is that normal hardware IR usually
-describes what a circuit computes now. LTL describes what must happen across
-cycles. A property might say that if a request is seen now, an acknowledge must
-eventually appear, or that a signal must remain true until another signal fires.
-The `ltl` dialect gives CIRCT a structured way to represent those statements
-inside MLIR.
+CIRCT uses `ltl` to express temporal behavior in terms of sampled
+events. For this example, take `req` to be a one-cycle indication
+that a request **was accepted**. We require an acknowledgement at
+one of the **next three** rising edges. The same edge does not count.
+[Verif](circt-verif.md) says what to do with that rule: assert it,
+assume it, or look for a covering trace.
 
-## Why This Dialect Exists
+## Test the boundary on paper
 
-SystemVerilog Assertions are the common hardware-verification language for
-temporal behavior, but SVA has a lot of syntax, special cases, and legacy
-surface details. CIRCT's LTL dialect is not intended to be a direct SVA syntax
-tree. Its purpose is to capture the core temporal formalism underneath SVA in a
-clean IR.
+Each column is a rising edge. Assume there are no other requests.
 
-This matters because hardware tools need to do more than print assertions back
-out. They may canonicalize temporal formulas, lower simple pieces to gates,
-preserve rich properties for Verilog emission, or feed formal tooling. A
-dedicated LTL dialect gives these tools typed operations for sequences,
-properties, delays, repetitions, implications, clocks, and temporal
-quantifiers.
+| Signal or trace | 0 | 1 | 2 | 3 | 4 | Verdict for the request at 0 |
+|:--|--:|--:|--:|--:|--:|:--|
+| `req` | 1 | 0 | 0 | 0 | 0 | Opens the window |
+| Early `ack` | 1 | 0 | 0 | 0 | 0 | Fails |
+| Prompt `ack` | 0 | 1 | 0 | 0 | 0 | Passes |
+| Last possible `ack` | 0 | 0 | 0 | 1 | 0 | Passes |
+| Late `ack` | 0 | 0 | 0 | 0 | 1 | Fails |
 
-The dialect depends on CIRCT's `hw` and `comb` dialects because temporal
-properties are usually built over hardware values. It also works closely with
-the `verif` dialect, whose assertion and assumption operations can carry
-`!ltl.sequence` and `!ltl.property` values.
+It is worth writing these traces before writing the IR. They
+distinguish an off-by-one error from a genuine misunderstanding of
+what the protocol promised.
+
+## Encode the deadline
+
+[deadline.mlir](../examples/circt/deadline.mlir) has three inputs and
+no output signal. It describes a check, not an acknowledgement
+generator.
+
+```mlir
+hw.module @Deadline(in %clk: i1, in %req: i1, in %ack: i1) {
+  %response = ltl.delay %ack, 1, 2 : i1
+  %rule = ltl.implication %req, %response : i1, !ltl.sequence
+  verif.clocked_assert %rule, posedge %clk : !ltl.property
+  hw.output
+}
+```
+
+The first constant of `ltl.delay` is the earliest offset. The
+second is the **additional** range, not the last offset. Here the
+valid offsets run from 1 through `1 + 2 = 3`. The implication begins
+checking its right side at the end of a matching left side. Our
+left side is a single Boolean, so that point is the request edge.
+The enclosing assertion supplies the clock.
+
+```bash
+firtool examples/circt/deadline.mlir --format=mlir --verilog --strip-debug-info
+```
+
+The emitted SystemVerilog assertion makes the window explicit:
+
+```systemverilog
+assert property (@(posedge clk) req |-> ##[1:3] ack);
+```
+
+Change just the numbers on `ltl.delay` and regenerate the assertion:
+
+| Delay arguments | Acceptable offsets | Emitted delay |
+|:--|:--|:--|
+| `0, 0` | The request edge only | `##0` |
+| `1, 0` | Exactly the following edge | `##1` |
+| `1, 2` | One, two or three edges later | `##[1:3]` |
+| `1` | Any finite offset starting at one | `##[+]` |
+
+An omitted range does **not** mean a fixed delay. Also, emitting
+the text is not proof that the circuit meets it. A downstream
+checker must support the assertion syntax and evaluate it against
+a design.
 
 ## Types
 
@@ -50,29 +93,10 @@ verification flow.
 The difference is conceptual. A sequence matches behavior. A property states
 that behavior must satisfy a temporal claim.
 
-## Operation Inventory
+## Operation reference
 
-The current `ltl` dialect defines 17 operations.
-
-| Operation | Role |
-| --- | --- |
-| `ltl.and` | Conjunction over booleans, sequences, or properties. |
-| `ltl.or` | Disjunction over booleans, sequences, or properties. |
-| `ltl.intersect` | Intersection that requires operands to hold with the same start and end times. |
-| `ltl.clock` | Associates a sequence or property tree with a clock edge. |
-| `ltl.delay` | Delays a sequence by a fixed, bounded, or unbounded finite number of cycles. |
-| `ltl.clocked_delay` | Delays a sequence using an explicit clock and edge. |
-| `ltl.past` | Observes a hardware value a fixed number of clock cycles earlier. |
-| `ltl.sampled` | Models SystemVerilog sampled-value semantics for assertion action contexts. |
-| `ltl.concat` | Concatenates sequences into a longer sequence. |
-| `ltl.repeat` | Repeats a sequence consecutively a fixed, bounded, or unbounded finite number of times. |
-| `ltl.goto_repeat` | Non-consecutive go-to style repetition where the final counted evaluation must match. |
-| `ltl.non_consecutive_repeat` | Non-consecutive repetition where the final evaluation does not have to match. |
-| `ltl.boolean_constant` | Produces a constant boolean `!ltl.property`. |
-| `ltl.not` | Negates a property. |
-| `ltl.implication` | Checks a consequent property when an antecedent sequence matches. |
-| `ltl.until` | Weak until: one property holds until another property holds. |
-| `ltl.eventually` | Strong eventually: a property must hold after a finite number of cycles. |
+::: {.op-index dialect="ltl"}
+:::
 
 The dialect also defines a clock-edge attribute with the spelling `posedge`,
 `negedge`, or `edge`.
@@ -128,12 +152,25 @@ eventuality does not hold.
 property level. `ltl.boolean_constant` gives canonicalization patterns a
 property-typed constant.
 
-## Clocking And Sampling
+### Incomplete traces and aborted checks
+
+At the end of a finite trace, the checker may still be waiting for
+a sequence to finish. `ltl.strong` requires a complete match.
+`ltl.weak` permits an unfinished observation when it has not already
+been contradicted. Neither can rescue a deadline that has already
+expired. `ltl.accept_on` makes the property hold if its abort
+condition becomes true; `sync` requests the sampled form. Treat an
+abort as a design decision, not a convenient way to hide failures.
+
+## Clocking and Sampling
 
 Temporal operators need a notion of cycle. `ltl.clock` associates a sequence or
 property expression with a clock and edge. The edge can be `posedge`,
 `negedge`, or `edge`. The clock applies to the expression tree below it, except
 where another nested clock overrides that context.
+
+`ltl.clocked_atom` ties just one Boolean sample to a specified edge.
+It does not establish a clock for an entire expression tree.
 
 `ltl.clocked_delay` is more explicit. It carries the clock and edge directly on
 the delay operation. This is useful when a delay needs to be tied to a specific
@@ -172,15 +209,9 @@ sequence the result is a sequence; otherwise the result is `i1`.
 These transformations make the IR cleaner and remove obvious structural
 redundancy. They do not replace model checking or assertion solving.
 
-## Conversion And Emission
+## Conversion and Emission
 
-The dedicated conversion pass for this dialect is `lower-ltl-to-core`.
-
-| Pass | What it does |
-| --- | --- |
-| `lower-ltl-to-core` | Converts selected LTL and Verif operations inside `hw.module` operations to core HW, Comb, SV, and Seq dialect operations. |
-
-This pass is intentionally partial. It can lower boolean-shaped `ltl.and`,
+`lower-ltl-to-core` is intentionally partial. It can lower boolean-shaped `ltl.and`,
 `ltl.or`, `ltl.not`, and `ltl.implication` to `comb` operations when doing so is
 legal. For example, boolean implication becomes "not antecedent or consequent."
 It lowers `ltl.past` to a `seq.shiftreg` on the given clock. It also handles a
@@ -195,50 +226,35 @@ repetition operators map to SVA repetition forms. This is why LTL IR may remain
 present late in the pipeline: the desired output may be an assertion, not a
 hardware circuit implementing the assertion.
 
-## How To Read LTL IR
+## What the property leaves out
 
-Start by asking whether a value is a sequence or a property. If it is a
-sequence, read it as a temporal pattern to be matched. If it is a property, read
-it as a claim about what must hold.
+If `req` is always low, the implication never sees a matching
+antecedent and cannot fail. Cover a real request to check that your
+environment allows one. A second subtlety remains: requests at
+edges 0 and 1 can **both** be satisfied by one acknowledgement at
+edge 2. That edge lies in both windows. If your protocol requires
+one response per request, track outstanding transactions or IDs
+in a separate model. The sequence has no queue.
 
-Then look for clocking. A delay without an obvious clock gets its cycle meaning
-from surrounding clock context, usually an `ltl.clock` or an assertion context.
-An `ltl.clocked_delay` is explicit and can be read locally.
+Try the core conversion as a final experiment:
 
-For sequence expressions, read delays and concatenations carefully. `ltl.concat`
-does not mean "next cycle" by itself. The next-cycle behavior must appear as a
-delay. For property expressions, implication, until, and eventually are the
-high-level temporal operators that describe the verification intent.
+```bash
+circt-opt examples/circt/deadline.mlir --lower-ltl-to-core
+```
 
-Finally, look at how the value is used. If it feeds `verif.assert`,
-`verif.assume`, or `verif.cover`, it is part of a verification statement. If it
-is being lowered by `lower-ltl-to-core`, only the boolean-like parts may become
-core gates. If it is being exported, it may turn into SystemVerilog assertion
-syntax.
+The delayed implication is still there in this revision. Remove
+the delay operation and use `ltl.implication %req, %ack : i1, i1`.
+The assertion can now test `NOT req OR ack` using a Boolean
+network. That is a **different requirement**, not an optimization
+of the original deadline. Do not weaken a property to make a
+backend accept it. For the separate question of representing
+clocked verification properties for interchange, see
+[Property IR](circt-pir.md).
 
-## What It Implies
+## Sources and tests
 
-The presence of `ltl` implies that the IR is carrying verification intent, not
-just implementation logic. That intent may need to survive until formal tooling
-or Verilog emission. Rewriting it as ordinary boolean logic too early can lose
-temporal meaning.
-
-It also implies that type matters. An `i1`, a `!ltl.sequence`, and a
-`!ltl.property` may all look like "truth-like" values, but they live at
-different levels. A boolean is about one cycle. A sequence is about a match over
-time. A property is about a claim that can be asserted, assumed, covered, or
-combined with temporal quantifiers.
-
-The main pitfall is assuming that SVA syntax maps one-to-one to one LTL op.
-CIRCT deliberately factors SVA constructs into smaller core temporal concepts.
-For example, a non-overlapping implication is modeled using explicit delay and
-concatenation plus `ltl.implication`, not a separate non-overlap operation.
-
-## Summary
-
-The `ltl` dialect is CIRCT's clean IR for temporal hardware verification. It
-models sequences, properties, delays, repetitions, implications, clocking,
-past-value sampling, and eventuality. It is important when assertions need to
-survive as structured temporal formulas, when SVA-like constructs need a
-compiler-friendly representation, and when parts of those formulas must either
-lower to core hardware operations or emit as SystemVerilog assertions.
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/LTL/LTL.td)
+- [Delay ranges, termination and clocked atoms](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/LTL/LTLOps.td)
+- [Composing delays and matching sequences](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/LTL/canonicalization.mlir)
+- [Boolean cases the core pass recognizes](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/LTLToCore/ltl-to-core.mlir)
+- [A solver-backed implication check](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/integration_test/circt-bmc/ltl.mlir)

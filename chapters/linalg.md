@@ -1,111 +1,106 @@
 # `linalg` Dialect
 
-## Beginner Summary
+A matrix product should give 32 in the upper-left corner. Your
+program gives 42. The input matrices are correct. Before looking
+at the multiplication, inspect the ten that was already in the
+output buffer.
 
-`linalg` is MLIR's dialect for structured linear algebra and tensor
-computation.
+In `linalg.matmul` the output is also an **input to the accumulation**.
+The operation says which elements to multiply, which contributions
+belong together and which destination receives them. The compiler
+can use that structure to tile the work, fuse a producer, choose a
+library call or produce explicit loops. Starting from three arbitrary
+loops would make it recover much of that information first.
 
-It represents computations such as elementwise maps, reductions, matrix
-multiplication, convolution, pooling, packing, transposition, and more. The
-important word is structured: a Linalg operation describes a regular iteration
-space, how operands are indexed in that space, and what scalar computation runs
-at each point.
+## Calculate one output before reading the whole operation
 
-A beginner can think of Linalg as this idea:
+Here is [matmul.mlir](../examples/matmul.mlir). Assume the three
+buffers are valid, initialized and do not overlap.
 
-```text
-for every point in a structured iteration space:
-  read scalar elements from inputs
-  read scalar elements from outputs when needed
-  run a small scalar body
-  write yielded scalar values to outputs
+```mlir
+func.func @update(%a: memref<2x3xf32>, %b: memref<3x2xf32>,
+                  %c: memref<2x2xf32>) {
+  linalg.matmul ins(%a, %b : memref<2x3xf32>, memref<3x2xf32>)
+               outs(%c : memref<2x2xf32>)
+  return
+}
 ```
 
-The dialect is used heavily in MLIR because it is high-level enough for tensor
-and machine-learning transformations, but regular enough to lower to loops,
-vectors, buffers, library calls, or target-specific code.
-
-The most important op is `linalg.generic`. Named ops such as `linalg.matmul`,
-`linalg.add`, or `linalg.conv_2d_nhwc_hwcf` are specialized forms that make
-common computations easier to recognize. Many passes convert between those
-forms.
-
-## Why This Dialect Exists
-
-Compilers need a representation that sits between high-level math and low-level
-loops.
-
-If a compiler lowers directly from a model operation to loops, it loses useful
-structure. A loop nest can compute a matrix multiplication, but the compiler may
-no longer know that it is a matrix multiplication. That makes tiling,
-fusion, vectorization, library-call replacement, and layout changes harder.
-
-If a compiler stays at the model level too long, it cannot express general
-low-level transformations. A source op such as "convolution" or "add" is often
-too coarse for hardware-specific scheduling.
-
-`linalg` solves this by giving computations a structured shape:
-
-- operands are tensors or memrefs
-- each operand has an affine indexing map
-- each loop dimension has an iterator type such as `parallel` or `reduction`
-- scalar computation lives in a region
-- outputs are explicit destinations
-
-That structure lets MLIR run transformations while still understanding the
-computation.
-
-## When It Matters
-
-`linalg` matters in tensor, ML, and accelerator pipelines.
-
-You are likely to see it when:
-
-- TOSA or another ML dialect lowers into tensor computations
-- tensor padding, elementwise math, matmul, convolution, or pooling must be
-  optimized before code generation
-- a pipeline wants to tile, fuse, vectorize, or distribute computation
-- tensor IR is being prepared for bufferization
-- bufferized computation is being lowered to `scf` or `affine` loops
-- a known operation should become a library call
-- a generic computation should be recognized as a named operation
-
-It is one of the central bridge dialects in MLIR. Many pipelines flow through
-Linalg even if they do not start or end there.
-
-## When To Use It
-
-Use `linalg` when the computation has a regular iteration space over tensors or
-memrefs.
-
-Good uses:
-
-- elementwise tensor math
-- reductions
-- matrix multiplication and other contractions
-- convolution and pooling
-- layout packing and unpacking
-- transposes and broadcasts that move or materialize data
-- tensor-level intermediate IR before bufferization
-- memref-level loop generation after bufferization
-
-Avoid using `linalg` when:
-
-- the control flow is irregular and not naturally an affine-indexed iteration
-  space
-- the computation is mostly scalar control flow
-- the operation is only a metadata view change, such as `memref.transpose`
-- the target representation already needs explicit low-level instructions
-- the source semantics require a specialized dialect that has not yet been
-  lowered
-
-In practice, a common path is:
+Use these small matrices; each number is exactly representable in
+`f32`.
 
 ```text
-model dialect -> tensor/linalg -> bufferization -> linalg on memrefs -> loops/vector/gpu/llvm
+A = [ 1  2  3 ]    B = [ 4  1 ]    C before = [ 10  0 ]
+    [ 0  1  0 ]        [ 5  0 ]               [  0  0 ]
+                       [ 6  2 ]
 ```
 
-## Core Concepts
+For output row 0, column 0, read row 0 of A and column 0 of B.
+The reduction starts with 10. The three products are 4, 10 and
+18, so the running values are 14, 24 and 42. The complete output
+is `[[42, 7], [5, 0]]`. If the intended operation is just `A × B`,
+initialize C to zero first. A fresh allocation alone does not
+promise zeros.
+
+## Decode the information inside the name
+
+```bash
+mlir-opt examples/matmul.mlir --linalg-generalize-named-ops
+```
+
+The output now contains `linalg.generic`, three indexing maps,
+three iterator kinds and a block of scalar operations. Rename the
+iteration coordinates `m`, `n` and `k`. To understand any one
+iteration, substitute its coordinates into all three maps.
+
+| Operand | Map | At `(m, n, k) = (0, 0, 2)` |
+|---|---|---|
+| A | `(m, n, k) -> (m, k)` | A[0, 2] is 3. |
+| B | `(m, n, k) -> (k, n)` | B[2, 0] is 6. |
+| C | `(m, n, k) -> (m, n)` | C[0, 0] contains 24 at this step. |
+
+The scalar block receives 3, 6 and 24. It multiplies the first
+two, adds the third and yields 42. It has no loops of its own.
+The enclosing operation supplies the iteration space.
+
+The C map leaves out `k`. Varying `k` returns to the same output
+position, so the third iterator is a reduction. Varying `m` or
+`n` selects another output position, so those dimensions are
+parallel here. That distinction does not launch any hardware threads.
+It tells a transformation which parts of the iteration space play
+which roles.
+
+## Lower the same program into loops
+
+```bash
+mlir-opt examples/matmul.mlir --convert-linalg-to-loops
+```
+
+Find the three `scf.for` upper bounds: 2, 2 and 3. The inner body
+loads A at `(m, k)`, B at `(k, n)` and C at `(m, n)`, then stores
+the updated accumulator back to C. That third load is the evidence
+that the initial ten mattered. The loop nest performs twelve scalar
+multiply-add steps across four outputs.
+
+Compare this with `--linalg-generalize-named-ops`. Generalization
+exposes the recipe while preserving the structured operation.
+Loop conversion commits to a particular traversal. A pattern that
+recognizes a matrix product directly may prefer the named form.
+A fusion pattern written for generic indexing maps may prefer the
+second. A backend that needs explicit control flow can use the third.
+The next consumer determines which information is worth preserving.
+
+## Why tensor and buffer versions both exist
+
+In this example the output buffer is updated in place. In the
+tensor version, a destination supplies initial values and the
+operation returns a new tensor. That permits transformations to
+reason about versions without first resolving every alias.
+[Bufferization](bufferization.md) later decides whether the two
+versions can share storage. The choice of destination still affects
+the mathematics in both forms.
+
+## Core concepts
 
 ### Structured Operations
 
@@ -153,7 +148,7 @@ This distinction is important:
 - tensor semantics are value semantics
 - memref semantics are buffer mutation semantics
 
-### Inputs, Outputs, And Inits
+### Inputs, Outputs, and Inits
 
 Linalg often calls its destination operands `outs` or `inits`.
 
@@ -194,11 +189,13 @@ indexing maps describe how that math is applied over tensors or buffers.
 
 Each loop dimension has an iterator type.
 
-The most important iterator types are:
+The iterator kinds in this revision are:
 
-- `parallel`: iterations are independent
-- `reduction`: iterations contribute to an accumulated value
-- `window`: used by windowed operations such as convolution and pooling
+- `parallel`: iterations describe independent work along that axis.
+- `reduction`: iterations combine contributions to a shared result.
+
+Windowed operations use indexing relationships and reduction axes.
+A sliding window is not a third iterator kind in this revision.
 
 For matmul:
 
@@ -211,7 +208,7 @@ k: reduction
 This tells transformations which loops can be parallelized and which loops must
 combine values.
 
-### Regions And `linalg.yield`
+### Regions and `linalg.yield`
 
 `linalg.generic`, `linalg.map`, `linalg.reduce`, and many named structured ops
 contain regions.
@@ -230,7 +227,7 @@ Example:
 `linalg.yield` is not a function return. It returns one scalar iteration result
 to the enclosing Linalg op.
 
-### Named, Category, And Generic Forms
+### Named, Category, and Generic Forms
 
 Linalg operations come in several levels of specificity.
 
@@ -250,14 +247,14 @@ Named ops are the most recognizable forms:
 
 - `linalg.matmul`
 - `linalg.conv_2d_nhwc_hwcf`
-- `linalg.add`
+- `linalg.fill`
 - `linalg.pooling_nhwc_max`
 
 The dialect has passes that convert between these forms. Generalization goes
 from named or category ops toward `linalg.generic`. Specialization tries to
 recognize a generic op as a category or named op.
 
-### Tensor And MemRef Semantics
+### Tensor and MemRef Semantics
 
 The same Linalg computation can exist over tensors or memrefs.
 
@@ -288,9 +285,13 @@ the computation to an external implementation.
 
 ## Operations
 
-The generated Linalg dialect operation inventory has 99 operations.
+::: {.op-index dialect="linalg"}
+:::
 
-### Structural And Support Operations
+The 78 operations in this revision include general building blocks and named
+computations. Use the names to identify what a pass can match directly.
+
+### Structural and Support Operations
 
 | Operation | Meaning |
 | --- | --- |
@@ -309,41 +310,51 @@ The generated Linalg dialect operation inventory has 99 operations.
 | `linalg.elementwise` | Category op for unary, binary, or ternary elementwise functions. |
 | `linalg.contract` | General contraction op with explicit indexing maps. |
 
-### Elementwise Named Operations
+### One elementwise operation, many functions
 
-Unary named elementwise ops:
+Older examples may spell a tensor addition `linalg.add`.
+This snapshot uses an elementwise **kind** instead. The
+operation name determines which structural rules apply; the
+kind chooses the scalar calculation. For example:
 
-| Operation | Meaning |
-| --- | --- |
-| `linalg.abs` | Elementwise absolute value. |
-| `linalg.ceil` | Elementwise ceiling. |
-| `linalg.erf` | Elementwise error function. |
-| `linalg.exp` | Elementwise exponential. |
-| `linalg.floor` | Elementwise floor. |
-| `linalg.log` | Elementwise logarithm. |
-| `linalg.negf` | Elementwise floating-point negation. |
-| `linalg.reciprocal` | Elementwise reciprocal. |
-| `linalg.round` | Elementwise round. |
-| `linalg.rsqrt` | Elementwise reciprocal square root. |
-| `linalg.sqrt` | Elementwise square root. |
-| `linalg.square` | Elementwise square. |
-| `linalg.tanh` | Elementwise hyperbolic tangent. |
+```mlir
+func.func @pairwise(%x: tensor<4xf32>, %y: tensor<4xf32>)
+    -> tensor<4xf32> {
+  %out = tensor.empty() : tensor<4xf32>
+  %z = linalg.elementwise <add>
+      ins(%x, %y : tensor<4xf32>, tensor<4xf32>)
+      outs(%out : tensor<4xf32>) -> tensor<4xf32>
+  return %z : tensor<4xf32>
+}
+```
 
-Binary and ternary named elementwise ops:
+With `x = [1,2,3,4]` and `y = [5,6,7,8]`, `<add>` yields
+`[6,8,10,12]`. With `<mul>` the same indexing and iteration
+give `[5,12,21,32]`. A pass matching `linalg.elementwise`
+alone will find **both**. Test the kind before applying a
+rewrite that is valid only for addition. For a calculation
+not covered by a built-in kind, use a suitable region, for
+example in `linalg.map` or `linalg.generic`.
 
-| Operation | Meaning |
-| --- | --- |
-| `linalg.add` | Elementwise add. |
-| `linalg.sub` | Elementwise subtract. |
-| `linalg.mul` | Elementwise multiply. |
-| `linalg.div` | Elementwise signed or floating division depending on type. |
-| `linalg.div_unsigned` | Elementwise unsigned integer division. |
-| `linalg.max` | Elementwise max. |
-| `linalg.min` | Elementwise min. |
-| `linalg.powf` | Elementwise floating-point power. |
-| `linalg.select` | Elementwise select. |
+### Scaling a contraction
 
-### Fill, Copy, And Random Fill
+[`linalg.scaled_contract`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Linalg/IR/LinalgStructuredOps.td#L1235)
+multiplies each input by its corresponding scale before forming
+products and adding them into a floating-point accumulator.
+The indexing maps decide where each scale is reused. With
+a block size of 4, the map `k floordiv 4` sends reduction
+positions 0 through 3 to scale 0 and positions 4 and 5 to
+scale 1. Six positions therefore need two scales.
+
+Suppose both input vectors contain six ones, the left scales
+are `[2,3]`, the right scale is 1, and the initial accumulator
+is 5. The answer is `5 + 4 * 2 + 2 * 3 = 19`. A single
+scale applied after summation wouldn't represent the two
+blocks. Distinguish the scales' indexing maps from the input
+maps and the output map before deciding which factors can be
+moved outside a reduction.
+
+### Fill, Copy, and Random Fill
 
 | Operation | Meaning |
 | --- | --- |
@@ -351,7 +362,7 @@ Binary and ternary named elementwise ops:
 | `linalg.copy` | Copy from one shaped value to another. |
 | `linalg.fill_rng_2d` | Fill a 2D output with pseudo-random values in a range. |
 
-### Contractions And Matrix-Like Operations
+### Contractions and Matrix-Like Operations
 
 | Operation | Meaning |
 | --- | --- |
@@ -463,7 +474,7 @@ ordinary convolution.
 | `linalg.pack` | Convert a tensor or memref into a tiled packed layout, optionally with padding and outer-dimension permutation. |
 | `linalg.unpack` | Convert a packed layout back to an unpacked destination layout. |
 
-### Aggregate And Special Operations
+### Aggregate and Special Operations
 
 | Operation | Meaning |
 | --- | --- |
@@ -472,7 +483,7 @@ ordinary convolution.
 | `linalg.winograd_input_transform` | Input transform for Winograd Conv2D lowering. |
 | `linalg.winograd_output_transform` | Output transform for Winograd Conv2D lowering. |
 
-## Attributes And Interfaces
+## Attributes and Interfaces
 
 ### Iterator Type Attribute
 
@@ -484,7 +495,7 @@ iterator_types = ["parallel", "parallel", "reduction"]
 
 They are represented by the dialect's iterator type enum attribute.
 
-### Elementwise And Function Attributes
+### Elementwise and Function Attributes
 
 The dialect defines attributes for generated region builders and category ops:
 
@@ -512,7 +523,7 @@ passes ask common questions:
 This interface is why generic transformations can work on many different
 Linalg ops.
 
-### Contraction And Convolution Interfaces
+### Contraction and Convolution Interfaces
 
 Contraction ops such as `linalg.matmul`, `linalg.batch_matmul`, and
 `linalg.contract` implement contraction-related interfaces. This is important
@@ -557,7 +568,7 @@ Linalg can lower to loops once it has buffer semantics.
 The important precondition is buffer semantics. Tensor operands and tensor
 results usually need bufferization before loop lowering.
 
-### Elementwise Conversion And Fusion
+### Elementwise Conversion and Fusion
 
 | Pass | Meaning |
 | --- | --- |
@@ -569,7 +580,7 @@ results usually need bufferization before loop lowering.
 These passes are common in tensor pipelines where many small elementwise
 operations should be combined before bufferization or vectorization.
 
-### Shape And Layout Simplification
+### Shape and Layout Simplification
 
 | Pass | Meaning |
 | --- | --- |
@@ -580,7 +591,7 @@ operations should be combined before bufferization or vectorization.
 `linalg.pack` and `linalg.unpack` are central to layout changes. They make
 tiled layouts explicit so later transformations can reason about them.
 
-### Aggregate And Decomposition Patterns
+### Aggregate and Decomposition Patterns
 
 Some ops are intentionally aggregate forms. For example:
 
@@ -615,7 +626,7 @@ These are not `linalg` dialect operations. They are transform dialect ops that
 target Linalg payload operations. They matter when a pipeline uses explicit
 transform scripts instead of only pass pipelines.
 
-## Conversions / Lowering Paths
+## Conversions and lowering
 
 ### Into Linalg
 
@@ -630,7 +641,7 @@ Common paths into Linalg:
 
 This is why Linalg often appears after model-level dialects.
 
-### Linalg To Loops
+### Linalg to Loops
 
 After bufferization, Linalg can lower to loops:
 
@@ -643,7 +654,7 @@ linalg.matmul on memrefs
 The lowering inlines the Linalg region into the innermost loop and replaces
 `linalg.index` with the corresponding induction variable.
 
-### Linalg To Library Calls
+### Linalg to Library Calls
 
 `convert-linalg-to-std` lowers Linalg ops with library call names to `func.call`.
 
@@ -655,7 +666,7 @@ This path is different from loop lowering:
 - loop lowering expands the computation
 - library-call lowering delegates the computation
 
-### Linalg To Vector And GPU-Oriented Forms
+### Linalg to Vector and GPU-Oriented Forms
 
 Vectorization, tiling, distribution, and GPU mapping are mostly implemented as
 patterns and transform dialect operations rather than one simple public
@@ -673,7 +684,7 @@ linalg structured op
 The reason this works is that Linalg exposes iterator types, indexing maps, and
 contraction/convolution interfaces.
 
-## Example IR
+## More examples
 
 ### Tensor Matmul
 
@@ -736,7 +747,7 @@ func.func @matmul_buffer(%a : memref<4x8xf32>,
 This is buffer Linalg. It can lower directly to loops because the destination is
 a memref that can be loaded and stored.
 
-### Packing A Tensor
+### Packing a Tensor
 
 ```mlir
 func.func @pack_tensor(%src : tensor<16x32xf32>,
@@ -768,33 +779,27 @@ func.func @softmax(%input : tensor<2x4xf32>,
 `linalg.softmax` is an aggregate op. It represents a useful high-level pattern,
 but it can be decomposed into smaller structured operations.
 
-## Mental Model
+## Test a matrix kernel with a useful failure case
 
-Read a Linalg op in this order:
+Keep the nonzero initial accumulator. Give A and B different,
+nonsquare shapes. Give the two columns of B different values.
+Together these choices expose an ignored destination, a swapped
+index and an accidental transpose more effectively than a test
+with two identity matrices.
 
-1. Look at `ins` and `outs`.
-2. Ask whether the op is tensor-value form or memref-buffer form.
-3. Look at iterator types to see which loops are parallel and which reduce.
-4. Look at indexing maps to see how each loop indexes each operand.
-5. Look at the scalar region or named op to see the element computation.
+For the product without the initial ten, a buffer-based initialization
+can be as small as these two lines before the multiplication:
 
-For named ops, the first pass is easier:
-
-```text
-linalg.matmul means a contraction
-linalg.add means elementwise add
-linalg.pooling_nhwc_max means max pooling in NHWC layout
+```mlir
+%zero = arith.constant 0.0 : f32
+linalg.fill ins(%zero : f32) outs(%c : memref<2x2xf32>)
 ```
 
-For optimization, the named op can be generalized:
+If the reduction extent is zero there are no products at all. The
+initial contents are the entire result. That edge case is a direct
+test of what `outs` means.
 
-```text
-linalg.matmul -> linalg.generic
-```
-
-Then later it can be tiled, fused, vectorized, bufferized, or lowered to loops.
-
-## Gotchas
+## Common mistakes
 
 - `linalg.transpose` moves data. `memref.transpose` is a metadata view change.
 - Tensor Linalg and memref Linalg have different lowering options. Loop lowering
@@ -816,68 +821,66 @@ Then later it can be tiled, fused, vectorized, bufferized, or lowered to loops.
 - The transform dialect operations that target Linalg are not themselves
   Linalg dialect ops.
 
-## Source Map
+## Source references
 
-Primary source files:
-
-- `mlir/include/mlir/Dialect/Linalg/IR/LinalgBase.td`
-- `mlir/include/mlir/Dialect/Linalg/IR/LinalgDoc.td`
-- `mlir/include/mlir/Dialect/Linalg/IR/LinalgOps.td`
-- `mlir/include/mlir/Dialect/Linalg/IR/LinalgStructuredOps.td`
-- `mlir/include/mlir/Dialect/Linalg/IR/LinalgNamedStructuredOps.yaml`
-- `mlir/include/mlir/Dialect/Linalg/IR/LinalgRelayoutOps.td`
-- `mlir/include/mlir/Dialect/Linalg/IR/LinalgInterfaces.td`
-- `mlir/include/mlir/Dialect/Linalg/IR/LinalgEnums.td`
-- `mlir/lib/Dialect/Linalg/IR/LinalgDialect.cpp`
-- `mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp`
-- `mlir/lib/Dialect/Linalg/IR/LinalgInterfaces.cpp`
+- [`mlir/include/mlir/Dialect/Linalg/IR/LinalgBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Linalg/IR/LinalgBase.td)
+- [`mlir/include/mlir/Dialect/Linalg/IR/LinalgDoc.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Linalg/IR/LinalgDoc.td)
+- [`mlir/include/mlir/Dialect/Linalg/IR/LinalgOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Linalg/IR/LinalgOps.td)
+- [`mlir/include/mlir/Dialect/Linalg/IR/LinalgStructuredOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Linalg/IR/LinalgStructuredOps.td)
+- [`mlir/include/mlir/Dialect/Linalg/IR/LinalgNamedStructuredOps.yaml`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Linalg/IR/LinalgNamedStructuredOps.yaml)
+- [`mlir/include/mlir/Dialect/Linalg/IR/LinalgRelayoutOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Linalg/IR/LinalgRelayoutOps.td)
+- [`mlir/include/mlir/Dialect/Linalg/IR/LinalgInterfaces.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Linalg/IR/LinalgInterfaces.td)
+- [`mlir/include/mlir/Dialect/Linalg/IR/LinalgEnums.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Linalg/IR/LinalgEnums.td)
+- [`mlir/lib/Dialect/Linalg/IR/LinalgDialect.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Linalg/IR/LinalgDialect.cpp)
+- [`mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp)
+- [`mlir/lib/Dialect/Linalg/IR/LinalgInterfaces.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Linalg/IR/LinalgInterfaces.cpp)
 
 Transform source files:
 
-- `mlir/include/mlir/Dialect/Linalg/Passes.td`
-- `mlir/lib/Dialect/Linalg/Transforms/Loops.cpp`
-- `mlir/lib/Dialect/Linalg/Transforms/Generalization.cpp`
-- `mlir/lib/Dialect/Linalg/Transforms/ElementwiseToLinalg.cpp`
-- `mlir/lib/Dialect/Linalg/Transforms/ElementwiseOpFusion.cpp`
-- `mlir/lib/Dialect/Linalg/Transforms/FoldIntoElementwise.cpp`
-- `mlir/lib/Dialect/Linalg/Transforms/DropUnitDims.cpp`
-- `mlir/lib/Dialect/Linalg/Transforms/BlockPackMatmul.cpp`
-- `mlir/lib/Dialect/Linalg/Transforms/SimplifyDepthwiseConv.cpp`
-- `mlir/lib/Dialect/Linalg/Transforms/Vectorization.cpp`
-- `mlir/lib/Dialect/Linalg/Transforms/Tiling.cpp`
-- `mlir/lib/Dialect/Linalg/Transforms/Fusion.cpp`
+- [`mlir/include/mlir/Dialect/Linalg/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Linalg/Passes.td)
+- [`mlir/lib/Dialect/Linalg/Transforms/Loops.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Linalg/Transforms/Loops.cpp)
+- [`mlir/lib/Dialect/Linalg/Transforms/Generalization.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Linalg/Transforms/Generalization.cpp)
+- [`mlir/lib/Dialect/Linalg/Transforms/ElementwiseToLinalg.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Linalg/Transforms/ElementwiseToLinalg.cpp)
+- [`mlir/lib/Dialect/Linalg/Transforms/ElementwiseOpFusion.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Linalg/Transforms/ElementwiseOpFusion.cpp)
+- [`mlir/lib/Dialect/Linalg/Transforms/FoldIntoElementwise.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Linalg/Transforms/FoldIntoElementwise.cpp)
+- [`mlir/lib/Dialect/Linalg/Transforms/DropUnitDims.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Linalg/Transforms/DropUnitDims.cpp)
+- [`mlir/lib/Dialect/Linalg/Transforms/BlockPackMatmul.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Linalg/Transforms/BlockPackMatmul.cpp)
+- [`mlir/lib/Dialect/Linalg/Transforms/SimplifyDepthwiseConv.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Linalg/Transforms/SimplifyDepthwiseConv.cpp)
+- [`mlir/lib/Dialect/Linalg/Transforms/Vectorization.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Linalg/Transforms/Vectorization.cpp)
+- [`mlir/lib/Dialect/Linalg/Transforms/Tiling.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Linalg/Transforms/Tiling.cpp)
+- [`mlir/lib/Dialect/Linalg/Transforms/Fusion.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Linalg/Transforms/Fusion.cpp)
 
 Conversion source files:
 
-- `mlir/include/mlir/Conversion/LinalgToStandard/LinalgToStandard.h`
-- `mlir/lib/Conversion/LinalgToStandard/LinalgToStandard.cpp`
-- `mlir/include/mlir/Conversion/TensorToLinalg/TensorToLinalg.h`
-- `mlir/lib/Conversion/TensorToLinalg/TensorToLinalg.cpp`
-- `mlir/lib/Conversion/TensorToLinalg/TensorToLinalgPass.cpp`
-- `mlir/include/mlir/Conversion/TosaToLinalg/TosaToLinalg.h`
-- `mlir/lib/Conversion/TosaToLinalg/TosaToLinalg.cpp`
-- `mlir/lib/Conversion/TosaToLinalg/TosaToLinalgNamed.cpp`
-- `mlir/lib/Conversion/TosaToLinalg/TosaToLinalgPass.cpp`
+- [`mlir/include/mlir/Conversion/LinalgToStandard/LinalgToStandard.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/LinalgToStandard/LinalgToStandard.h)
+- [`mlir/lib/Conversion/LinalgToStandard/LinalgToStandard.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/LinalgToStandard/LinalgToStandard.cpp)
+- [`mlir/include/mlir/Conversion/TensorToLinalg/TensorToLinalg.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/TensorToLinalg/TensorToLinalg.h)
+- [`mlir/lib/Conversion/TensorToLinalg/TensorToLinalg.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/TensorToLinalg/TensorToLinalg.cpp)
+- [`mlir/lib/Conversion/TensorToLinalg/TensorToLinalgPass.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/TensorToLinalg/TensorToLinalgPass.cpp)
+- [`mlir/include/mlir/Conversion/TosaToLinalg/TosaToLinalg.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/TosaToLinalg/TosaToLinalg.h)
+- [`mlir/lib/Conversion/TosaToLinalg/TosaToLinalg.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/TosaToLinalg/TosaToLinalg.cpp)
+- [`mlir/lib/Conversion/TosaToLinalg/TosaToLinalgNamed.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/TosaToLinalg/TosaToLinalgNamed.cpp)
+- [`mlir/lib/Conversion/TosaToLinalg/TosaToLinalgPass.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/TosaToLinalg/TosaToLinalgPass.cpp)
 
 Transform dialect extension files:
 
-- `mlir/include/mlir/Dialect/Linalg/TransformOps/LinalgTransformOps.td`
-- `mlir/include/mlir/Dialect/Linalg/TransformOps/LinalgMatchOps.td`
-- `mlir/lib/Dialect/Linalg/TransformOps/LinalgTransformOps.cpp`
-- `mlir/lib/Dialect/Linalg/TransformOps/LinalgMatchOps.cpp`
+- [`mlir/include/mlir/Dialect/Linalg/TransformOps/LinalgTransformOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Linalg/TransformOps/LinalgTransformOps.td)
+- [`mlir/include/mlir/Dialect/Linalg/TransformOps/LinalgMatchOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Linalg/TransformOps/LinalgMatchOps.td)
+- [`mlir/lib/Dialect/Linalg/TransformOps/LinalgTransformOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Linalg/TransformOps/LinalgTransformOps.cpp)
+- [`mlir/lib/Dialect/Linalg/TransformOps/LinalgMatchOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Linalg/TransformOps/LinalgMatchOps.cpp)
 
 Useful tests:
 
-- `mlir/test/Dialect/Linalg/roundtrip.mlir`
-- `mlir/test/Dialect/Linalg/named-ops.mlir`
-- `mlir/test/Dialect/Linalg/generalize-named-ops.mlir`
-- `mlir/test/Dialect/Linalg/linalg-morph-category-ops.mlir`
-- `mlir/test/Dialect/Linalg/loops.mlir`
-- `mlir/test/Dialect/Linalg/convert-elementwise-to-linalg.mlir`
-- `mlir/test/Dialect/Linalg/decompose-ops.mlir`
-- `mlir/test/Dialect/Linalg/simplify-depthwise-conv.mlir`
-- `mlir/test/Dialect/Linalg/block-pack-matmul.mlir`
-- `mlir/test/Dialect/Linalg/transform-ops.mlir`
-- `mlir/test/Conversion/TensorToLinalg/tensor-ops-to-linalg.mlir`
-- `mlir/test/Conversion/TosaToLinalg/tosa-to-linalg.mlir`
-- `mlir/test/Conversion/TosaToLinalg/tosa-to-linalg-named.mlir`
+- [`mlir/test/Dialect/Linalg/roundtrip.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Linalg/roundtrip.mlir)
+- [`mlir/test/Dialect/Linalg/named-ops.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Linalg/named-ops.mlir)
+- [`mlir/test/Dialect/Linalg/generalize-named-ops.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Linalg/generalize-named-ops.mlir)
+- [`mlir/test/Dialect/Linalg/roundtrip-morphism-linalg-category-ops.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Linalg/roundtrip-morphism-linalg-category-ops.mlir)
+- [`mlir/test/Dialect/Linalg/loops.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Linalg/loops.mlir)
+- [`mlir/test/Dialect/Linalg/convert-elementwise-to-linalg.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Linalg/convert-elementwise-to-linalg.mlir)
+- [`mlir/test/Dialect/Linalg/decompose-ops.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Linalg/decompose-ops.mlir)
+- [`mlir/test/Dialect/Linalg/simplify-depthwise-conv.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Linalg/simplify-depthwise-conv.mlir)
+- [`mlir/test/Dialect/Linalg/block-pack-matmul.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Linalg/block-pack-matmul.mlir)
+- [`mlir/test/Dialect/Linalg/transform-ops.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Linalg/transform-ops.mlir)
+- [`mlir/test/Conversion/TensorToLinalg/tensor-ops-to-linalg.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/TensorToLinalg/tensor-ops-to-linalg.mlir)
+- [`mlir/test/Conversion/TosaToLinalg/tosa-to-linalg.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/TosaToLinalg/tosa-to-linalg.mlir)
+- [`mlir/test/Conversion/TosaToLinalg/tosa-to-linalg-named.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/TosaToLinalg/tosa-to-linalg-named.mlir)

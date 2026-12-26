@@ -1,87 +1,107 @@
 # `rocdl` Dialect
 
-## Beginner Summary
+A thread can be number 5 in its wave, number 69 in its workgroup
+and number 197 in the grid. All three numbers can be right. Using
+one in place of another can cause multiple threads to write the
+same address.
 
-The `rocdl` dialect is MLIR's AMD GPU LLVM dialect. It represents AMDGPU
-LLVM intrinsics, AMD GPU kernel attributes, and the `#rocdl.target` attribute
-used by MLIR's GPU compilation pipeline.
+ROCDL is the AMD device-facing companion to the [LLVM dialect](llvm.md).
+A portable [GPU](gpu.md) operation like `gpu.thread_id` can turn
+into a work-item ID intrinsic. An [AMDGPU](amdgpu.md) operation
+like a raw buffer load can turn into several resource and access
+intrinsics. ROCDL is where you can check which mechanism was
+selected, the address spaces it uses and the assumptions attached
+to the kernel. Its presence doesn't mean that host code has set
+up a launch.
 
-Most beginners should not write `rocdl` directly. You usually write higher-level
-IR in dialects such as `linalg`, `vector`, `gpu`, `amdgpu`, `math`, or
-`complex`, and then a lowering pipeline produces `rocdl` near the end. When you
-see `rocdl`, the compiler has moved from "portable GPU program" to "AMD GPU
-backend details".
+## One kernel, two ways to compute the same address
 
-`rocdl` is important because it is the bridge between MLIR GPU code and AMDGPU
-LLVM IR. It names concrete hardware concepts: workitem IDs, workgroup IDs,
-wavefront operations, barriers, raw buffers, LDS movement, matrix instructions,
-low-precision conversion instructions, AMD device-library calls, and AMD GPU
-target options.
+Start with [sequence.mlir](../examples/sequence.mlir), the same
+device module as in [NVVM](nvvm.md). It stores each invocation's
+global x coordinate in the corresponding slot of a 128-element
+buffer. We assume four workgroups of 32 work-items along x and
+one along the other dimensions.
 
-## Why This Dialect Exists
+```bash
+mlir-opt examples/sequence.mlir \
+  --pass-pipeline='builtin.module(gpu.module(convert-gpu-to-rocdl{chipset=gfx90a},canonicalize,cse))'
+```
 
-MLIR has a general `llvm` dialect for LLVM IR concepts. Some targets also need
-target-specific LLVM intrinsics. AMD GPUs have many of these intrinsics, and
-they are not portable across targets. `rocdl` gives those AMD-specific
-intrinsics a typed MLIR form.
+The central expression in this revision looks like this, with
+names chosen to expose the calculation:
 
-The dialect exists so that MLIR can:
+```mlir
+%width = llvm.mlir.constant(32 : i64) : i64
+%wg = rocdl.workgroup.id.x : i32
+%g = llvm.sext %wg : i32 to i64
+%base = llvm.mul %g, %width : i64
+%wi = rocdl.workitem.id.x range <i32, 0, 32> : i32
+%local = llvm.sext %wi : i32 to i64
+%global = llvm.add %local, %base : i64
+```
 
-- Lower `gpu` operations to AMDGPU intrinsics.
-- Lower `amdgpu` operations to final AMDGPU LLVM intrinsic wrappers.
-- Preserve AMD-specific kernel metadata and target information.
-- Serialize a `gpu.module` to AMDGPU object code through `#rocdl.target`.
-- Keep target-specific IR separate from portable GPU, vector, and math IR.
+For group 2 and work-item 5 the address is slot 69. The AMD
+lowering uses a constant 32 because the source specifies a known
+block size. The NVIDIA version in this book uses a register read
+with a single-value range. These are different ways of carrying
+the **same information**. Don't test that two targets produce
+identical instructions. Test that they agree on how an invocation
+finds its data.
 
-The source dialect documentation states the inclusion rule plainly: operations
-in `rocdl` should be wrappers around AMD-specific LLVM intrinsics. New
-high-level AMD GPU abstractions should usually live in `amdgpu`, not `rocdl`.
+Check the attributes on the function too. The result has
+`rocdl.kernel`, a required group shape of `[32, 1, 1]` and flat
+workgroup size `"32,32"`. The latter describes bounds on a
+product. A group of `8 by 4` has the same product but not the
+same shape: using only x would repeat addresses across y. The
+required shape is a stronger condition than the total count.
 
-## When It Matters
+### Read the AMD instructions
 
-`rocdl` matters when a pipeline targets AMD GPUs through ROCm or the AMDGPU LLVM
-backend.
+If your LLVM build includes AMDGPU, you can generate assembly for
+this device without having an AMD GPU attached:
 
-You care about this dialect when:
+```bash
+mlir-opt examples/sequence.mlir \
+  --gpu-lower-to-rocdl-pipeline='arch=gfx90a binary-format=isa'
+```
 
-- You are lowering `gpu.module` code for an AMD target such as `gfx90a`,
-  `gfx942`, `gfx1100`, `gfx1200`, or `gfx1250`.
-- You need to inspect the final GPU-side MLIR before translation to LLVM IR.
-- You are debugging why a `gpu.thread_id`, `gpu.block_id`, subgroup operation,
-  barrier, or memory operation lowered the way it did.
-- You are working on AMD-specific matrix instructions such as MFMA, WMMA,
-  SMFMAC, or SWMMAC.
-- You need AMD-specific low-precision conversion behavior for fp8, bf8, fp6,
-  bf6, or fp4 data.
-- You need to attach or inspect an AMD GPU compilation target on a `gpu.module`.
+In the `assembly` field look between `sequence:` and `s_endpgm`.
+Register numbers can change. Follow the two shifts and the store:
 
-It usually does not matter in the early design of a frontend. At that level,
-choosing `gpu`, `vector`, `linalg`, and `amdgpu` correctly is more important
-than emitting `rocdl` directly.
+| Instruction in this build | Question it answers |
+|---|---|
+| `s_lshl_b64` by 5 | Where does the workgroup start? The base, shared by its work-items, is the group number times 32. |
+| `v_or_b32_e32` | Which element belongs to this work-item? The local ID occupies the low five bits of the index. |
+| `v_lshlrev_b64` by 2 | How many bytes from the start of the buffer? Each element occupies four bytes. |
+| `global_store_dword` | What goes to memory? The unscaled 32-bit index goes to the scaled address. |
 
-## When To Use It
+The `s_` instructions operate on scalar registers shared across a
+wave. The `v_` instructions can produce different values in
+different lanes. In our example every active lane in group 2
+starts with the same base, 64. Lane 5 adds its own contribution,
+giving element 69 at byte offset 276. The [PTX walkthrough](nvvm.md#find-the-index-in-ptx)
+explains why OR is valid here and gives a width for which it
+would give a wrong answer.
 
-Use `rocdl` directly only when you are already at the AMDGPU backend boundary.
+## Why a lane ID cannot replace a work-item ID
 
-Good uses:
+Now consider a *different* one-dimensional launch, with workgroups
+of 128 and waves of 64. Assume consecutive local IDs occupy
+consecutive lanes. In group 1 the second wave begins at local ID
+64. Its lane 5 has local ID 69 and global ID `128 + 69 = 197`.
+The first wave also has a lane 5. A wave-local exchange wants the
+lane number. Indexing one shared slot per member of the workgroup
+needs the local ID. Indexing one output per invocation in the
+whole grid needs the global ID.
 
-- Writing a test for AMDGPU lowering.
-- Emitting a specific LLVM AMDGPU intrinsic that has no higher-level wrapper.
-- Checking the output of `convert-gpu-to-rocdl` or `convert-amdgpu-to-rocdl`.
-- Building a target-specific GPU backend pass.
-- Attaching `#rocdl.target` to a `gpu.module` before binary serialization.
+A workgroup of 32 on a wave64 target doesn't imply a wave size of
+32. Some lanes can simply be inactive. A pass that treats the
+declared workgroup size as the hardware wave size can fail on
+both small groups and groups containing multiple waves.
 
-Avoid direct use when:
+## Core concepts
 
-- The operation has a portable `gpu`, `vector`, `memref`, `arith`, or `math`
-  representation.
-- The operation is an AMD GPU concept but still higher level than an LLVM
-  intrinsic. In that case prefer the `amdgpu` dialect.
-- You want target-independent IR. `rocdl` commits the IR to AMDGPU semantics.
-
-## Core Concepts
-
-### ROCDL Is An LLVM Intrinsic Dialect
+### ROCDL is an LLVM Intrinsic Dialect
 
 Most `rocdl` operations map to LLVM intrinsic names beginning with
 `llvm.amdgcn.*`. For example, `rocdl.workitem.id.x` maps to an AMDGPU intrinsic
@@ -91,7 +111,7 @@ that reads the hardware workitem ID register, and `rocdl.mbcnt.lo` /
 This is different from a dialect such as `gpu`, where operations describe a
 portable GPU program. `rocdl` is closer to assembly-level intent.
 
-### ROCDL Depends On LLVM Types
+### ROCDL Depends on LLVM Types
 
 The dialect depends on the `llvm` dialect. You will see LLVM pointer address
 spaces and LLVM-style function operations around `rocdl` operations. Common AMD
@@ -111,7 +131,7 @@ GPU address spaces include:
 infrastructure. It records how to compile a `gpu.module` for AMDGPU:
 
 ```mlir
-gpu.module @kernels [#rocdl.target<chip = "gfx90a", flags = {fast, no_wave64}>] {
+gpu.module @kernels [#rocdl.target<chip = "gfx90a", flags = {wave64}>] {
   // GPU functions lower here.
 }
 ```
@@ -144,7 +164,10 @@ ROCDL also owns AMD-specific function and module attributes. Common examples:
 
 ## Operations
 
-The current local LLVM checkout generated 373 registered `rocdl` operations.
+::: {.op-index dialect="rocdl"}
+:::
+
+The lookup covers 400 registered `rocdl` operations.
 The dialect also declares support for unknown operations because not every
 possible ROCDL operation is registered.
 
@@ -170,7 +193,7 @@ rocdl.workitem.id.x, rocdl.workitem.id.y, rocdl.workitem.id.z
 rocdl.workgroup.id.x, rocdl.workgroup.id.y, rocdl.workgroup.id.z
 rocdl.cluster.id.x, rocdl.cluster.id.y, rocdl.cluster.id.z
 rocdl.cluster.workgroup.id.x, rocdl.cluster.workgroup.id.y, rocdl.cluster.workgroup.id.z
-rocdl.wave.id, rocdl.wavefrontsize
+rocdl.wave.id, rocdl.wavefrontsize, rocdl.dispatch.index
 ```
 
 These can carry optional `range` information:
@@ -190,7 +213,7 @@ Wave operations communicate between lanes or describe lane masks:
 rocdl.ballot
 rocdl.mbcnt.lo, rocdl.mbcnt.hi
 rocdl.readfirstlane, rocdl.readlane
-rocdl.ds_swizzle, rocdl.ds_bpermute
+rocdl.ds_swizzle, rocdl.ds_bpermute, rocdl.ds_permute
 rocdl.update.dpp
 rocdl.permlanex16, rocdl.permlanex16.var
 rocdl.permlane16.swap, rocdl.permlane16.var
@@ -202,40 +225,19 @@ lane index within a wave64. `rocdl.ballot` creates a mask from a lane predicate.
 `rocdl.readfirstlane` broadcasts the first active lane's value. `rocdl.readlane`
 reads from a selected lane.
 
-### Synchronization, Waits, And Scheduling
+### Synchronization, Waits, and Scheduling
 
-These operations synchronize work or control wait counters:
+A workgroup rendezvous and a wait for outstanding operations
+answer different questions. The `rocdl.s.wait.*` family can
+distinguish a pending load, store or other kind of work. A
+wait on one counter does not itself make every other lane
+arrive at a common point. Look for a barrier when checking
+coordination between producers and consumers.
 
-```text
-rocdl.barrier
-rocdl.s.barrier
-rocdl.wave.barrier
-rocdl.s.barrier.init
-rocdl.s.barrier.signal
-rocdl.s.barrier.signal.var
-rocdl.s.barrier.signal.isfirst
-rocdl.s.barrier.join
-rocdl.s.barrier.leave
-rocdl.s.barrier.wait
-rocdl.s.get.barrier.state
-rocdl.s.get.named.barrier.state
-rocdl.s.wakeup.barrier
-rocdl.s.waitcnt
-rocdl.s.wait.dscnt
-rocdl.s.wait.loadcnt
-rocdl.s.wait.storecnt
-rocdl.s.wait.expcnt
-rocdl.s.wait.asynccnt
-rocdl.s.wait.tensorcnt
-rocdl.asyncmark
-rocdl.wait.asyncmark
-rocdl.s.sleep
-rocdl.s.nop
-rocdl.s.setprio
-rocdl.sched.barrier
-rocdl.sched.group.barrier
-rocdl.iglp.opt
-```
+Other scalar operations include `rocdl.s.getreg`,
+`rocdl.s.setreg`, `rocdl.s.memrealtime` and
+`rocdl.s.sendmsg.rtn`. Separate these from lane data movement
+such as `rocdl.ds_permute` and byte selection with `rocdl.perm`.
 
 `rocdl.barrier` has the same expansion as HIP's `__syncthreads()` but is
 deprecated in favor of using `gpu.barrier` and letting lowering produce the
@@ -243,53 +245,17 @@ right target sequence. `rocdl.s.barrier` is a lower-level barrier intrinsic.
 On newer gfx12+ targets, lowering may use `rocdl.s.barrier.signal` plus
 `rocdl.s.barrier.wait` instead.
 
-### Memory Movement And LDS
+### Memory Movement and LDS
 
-These operations express AMD-specific movement between global memory, LDS, DS,
-cluster memory paths, and tensor/LDS forms:
+Start with the destination. A `rocdl.cluster.load.b128`
+returns data, while `rocdl.cluster.load.async.to.lds.b128`
+names a transfer into local data share (LDS). The width is
+128 **bits**, or 16 bytes. For the narrower cluster loads
+look up `rocdl.cluster.load.b32` and `rocdl.cluster.load.b64`.
+Before replacing a transfer into LDS with an ordinary load,
+account for the missing write and its completion protocol.
 
-```text
-rocdl.load.to.lds
-rocdl.load.async.to.lds
-rocdl.global.load.lds
-rocdl.global.load.async.lds
-rocdl.global.load.async.to.lds.b8
-rocdl.global.load.async.to.lds.b32
-rocdl.global.load.async.to.lds.b64
-rocdl.global.load.async.to.lds.b128
-rocdl.global.store.async.from.lds.b8
-rocdl.global.store.async.from.lds.b32
-rocdl.global.store.async.from.lds.b64
-rocdl.global.store.async.from.lds.b128
-rocdl.cluster.load.async.to.lds.b8
-rocdl.cluster.load.async.to.lds.b32
-rocdl.cluster.load.async.to.lds.b64
-rocdl.cluster.load.async.to.lds.b128
-rocdl.global.load.tr.b64
-rocdl.global.load.tr.b128
-rocdl.global.load.tr4.b64
-rocdl.global.load.tr6.b96
-rocdl.ds.load.tr4.b64
-rocdl.ds.load.tr8.b64
-rocdl.ds.load.tr6.b96
-rocdl.ds.load.tr16.b128
-rocdl.ds.read.tr4.b64
-rocdl.ds.read.tr8.b64
-rocdl.ds.read.tr6.b96
-rocdl.ds.read.tr16.b64
-rocdl.ds.atomic.barrier.arrive.rtn.b64
-rocdl.ds.atomic.async.barrier.arrive.b64
-rocdl.tensor.load.to.lds
-rocdl.tensor.store.from.lds
-rocdl.global.prefetch
-rocdl.flat.prefetch
-```
-
-These are not general-purpose memory abstractions. They are AMDGPU instruction
-interfaces. A beginner should read them as "the compiler has selected a very
-specific AMD memory path."
-
-### Raw Buffers, Resources, And Atomics
+### Raw Buffers, Resources, and Atomics
 
 Raw-buffer operations build and use AMD buffer resources:
 
@@ -313,6 +279,13 @@ rocdl.raw.ptr.buffer.atomic.smax
 rocdl.raw.ptr.buffer.atomic.umin
 ```
 
+For a pointer-based resource, compare `rocdl.ptr.s.buffer.load`
+and `rocdl.raw.ptr.atomic.buffer.load` with a read-modify-write
+such as `rocdl.raw.ptr.buffer.atomic.add`. A load observes a
+value; an atomic addition also updates it. Search for
+`raw.ptr.buffer.atomic.` to compare signed, unsigned,
+floating-point and bitwise variants.
+
 `amdgpu` dialect buffer operations often lower into these operations. This is
 where higher-level AMD buffer concepts become LLVM-intrinsic-shaped.
 
@@ -334,280 +307,30 @@ rocdl.dot4.f32.bf8.fp8
 rocdl.dot4.f32.bf8.bf8
 ```
 
-### MFMA Operations
+### Matrix operations
 
-MFMA operations represent AMD matrix fused multiply-add instructions. They are
-usually produced from `amdgpu` or vector/matrix lowering, not written by
-frontends.
+Search `mfma.` for matrix fused multiply-add and `smfmac.`
+for sparse variants. Read a name such as
+`rocdl.mfma.f32.16x16x16f16` in pieces: an `f32` accumulation,
+a particular tile shape and `f16` inputs. The tile describes
+a cooperative operation, not the number of results in one
+thread's registers.
 
-```text
-rocdl.mfma.f32.16x16x16bf16.1k
-rocdl.mfma.f32.16x16x16f16
-rocdl.mfma.f32.16x16x1f32
-rocdl.mfma.f32.16x16x2bf16
-rocdl.mfma.f32.16x16x32.bf16
-rocdl.mfma.f32.16x16x32.bf8.bf8
-rocdl.mfma.f32.16x16x32.bf8.fp8
-rocdl.mfma.f32.16x16x32.f16
-rocdl.mfma.f32.16x16x32.fp8.bf8
-rocdl.mfma.f32.16x16x32.fp8.fp8
-rocdl.mfma.f32.16x16x4bf16.1k
-rocdl.mfma.f32.16x16x4f16
-rocdl.mfma.f32.16x16x4f32
-rocdl.mfma.f32.16x16x8.xf32
-rocdl.mfma.f32.16x16x8bf16
-rocdl.mfma.f32.32x32x16.bf16
-rocdl.mfma.f32.32x32x16.bf8.bf8
-rocdl.mfma.f32.32x32x16.bf8.fp8
-rocdl.mfma.f32.32x32x16.f16
-rocdl.mfma.f32.32x32x16.fp8.bf8
-rocdl.mfma.f32.32x32x16.fp8.fp8
-rocdl.mfma.f32.32x32x1f32
-rocdl.mfma.f32.32x32x2bf16
-rocdl.mfma.f32.32x32x2f32
-rocdl.mfma.f32.32x32x4.xf32
-rocdl.mfma.f32.32x32x4bf16
-rocdl.mfma.f32.32x32x4bf16.1k
-rocdl.mfma.f32.32x32x4f16
-rocdl.mfma.f32.32x32x8bf16.1k
-rocdl.mfma.f32.32x32x8f16
-rocdl.mfma.f32.4x4x1f32
-rocdl.mfma.f32.4x4x2bf16
-rocdl.mfma.f32.4x4x4bf16.1k
-rocdl.mfma.f32.4x4x4f16
-rocdl.mfma.f64.16x16x4f64
-rocdl.mfma.f64.4x4x4f64
-rocdl.mfma.i32.16x16x16i8
-rocdl.mfma.i32.16x16x32.i8
-rocdl.mfma.i32.16x16x4i8
-rocdl.mfma.i32.16x16x64.i8
-rocdl.mfma.i32.32x32x16.i8
-rocdl.mfma.i32.32x32x32.i8
-rocdl.mfma.i32.32x32x4i8
-rocdl.mfma.i32.32x32x8i8
-rocdl.mfma.i32.4x4x4i8
-rocdl.mfma.scale.f32.16x16x128.f8f6f4
-rocdl.mfma.scale.f32.32x32x64.f8f6f4
-```
+The `wmma.` and `swmmac.` families include wave-level matrix
+operations. The `.tied` in `rocdl.wmma.f16.16x16x16.f16.tied`
+or `rocdl.wmma.bf16.16x16x16.bf16.tied` matters: the result
+is tied to the accumulator. Check which halves are updated
+before treating the other bits as disposable.
 
-### Sparse MFMA, WMMA, And SWMMAC Operations
+### Low-precision conversions
 
-Sparse MFMA operations:
-
-```text
-rocdl.smfmac.f32.16x16x128.bf8.bf8
-rocdl.smfmac.f32.16x16x128.bf8.fp8
-rocdl.smfmac.f32.16x16x128.fp8.bf8
-rocdl.smfmac.f32.16x16x128.fp8.fp8
-rocdl.smfmac.f32.16x16x32.bf16
-rocdl.smfmac.f32.16x16x32.f16
-rocdl.smfmac.f32.16x16x64.bf16
-rocdl.smfmac.f32.16x16x64.bf8.bf8
-rocdl.smfmac.f32.16x16x64.bf8.fp8
-rocdl.smfmac.f32.16x16x64.f16
-rocdl.smfmac.f32.16x16x64.fp8.bf8
-rocdl.smfmac.f32.16x16x64.fp8.fp8
-rocdl.smfmac.f32.32x32x16.bf16
-rocdl.smfmac.f32.32x32x16.f16
-rocdl.smfmac.f32.32x32x32.bf16
-rocdl.smfmac.f32.32x32x32.bf8.bf8
-rocdl.smfmac.f32.32x32x32.bf8.fp8
-rocdl.smfmac.f32.32x32x32.f16
-rocdl.smfmac.f32.32x32x32.fp8.bf8
-rocdl.smfmac.f32.32x32x32.fp8.fp8
-rocdl.smfmac.f32.32x32x64.bf8.bf8
-rocdl.smfmac.f32.32x32x64.bf8.fp8
-rocdl.smfmac.f32.32x32x64.fp8.bf8
-rocdl.smfmac.f32.32x32x64.fp8.fp8
-rocdl.smfmac.i32.16x16x128.i8
-rocdl.smfmac.i32.16x16x64.i8
-rocdl.smfmac.i32.32x32x32.i8
-rocdl.smfmac.i32.32x32x64.i8
-```
-
-WMMA operations:
-
-```text
-rocdl.wmma.bf16.16x16x16.bf16
-rocdl.wmma.bf16.16x16x32.bf16
-rocdl.wmma.bf16f32.16x16x32.bf16
-rocdl.wmma.f16.16x16x128.bf8_bf8
-rocdl.wmma.f16.16x16x128.bf8_fp8
-rocdl.wmma.f16.16x16x128.fp8_bf8
-rocdl.wmma.f16.16x16x128.fp8_fp8
-rocdl.wmma.f16.16x16x16.f16
-rocdl.wmma.f16.16x16x32.f16
-rocdl.wmma.f16.16x16x64.bf8_bf8
-rocdl.wmma.f16.16x16x64.bf8_fp8
-rocdl.wmma.f16.16x16x64.fp8_bf8
-rocdl.wmma.f16.16x16x64.fp8_fp8
-rocdl.wmma.f32.16x16x128.bf8_bf8
-rocdl.wmma.f32.16x16x128.bf8_fp8
-rocdl.wmma.f32.16x16x128.fp8_bf8
-rocdl.wmma.f32.16x16x128.fp8_fp8
-rocdl.wmma.f32.16x16x16.bf16
-rocdl.wmma.f32.16x16x16.bf8_bf8
-rocdl.wmma.f32.16x16x16.bf8_fp8
-rocdl.wmma.f32.16x16x16.f16
-rocdl.wmma.f32.16x16x16.fp8_bf8
-rocdl.wmma.f32.16x16x16.fp8_fp8
-rocdl.wmma.f32.16x16x32.bf16
-rocdl.wmma.f32.16x16x32.f16
-rocdl.wmma.f32.16x16x4.f32
-rocdl.wmma.f32.16x16x64.bf8_bf8
-rocdl.wmma.f32.16x16x64.bf8_fp8
-rocdl.wmma.f32.16x16x64.fp8_bf8
-rocdl.wmma.f32.16x16x64.fp8_fp8
-rocdl.wmma.i32.16x16x16.iu4
-rocdl.wmma.i32.16x16x16.iu8
-rocdl.wmma.i32.16x16x32.iu4
-rocdl.wmma.i32.16x16x64.iu8
-rocdl.wmma.scale.f32.16x16x128.f8f6f4
-rocdl.wmma.scale.f32.32x16x128.f4
-rocdl.wmma.scale16.f32.16x16x128.f8f6f4
-rocdl.wmma.scale16.f32.32x16x128.f4
-```
-
-SWMMAC operations:
-
-```text
-rocdl.swmmac.bf16.16x16x32.bf16
-rocdl.swmmac.bf16.16x16x64.bf16
-rocdl.swmmac.bf16f32.16x16x64.bf16
-rocdl.swmmac.f16.16x16x128.bf8.bf8
-rocdl.swmmac.f16.16x16x128.bf8.fp8
-rocdl.swmmac.f16.16x16x128.fp8.bf8
-rocdl.swmmac.f16.16x16x128.fp8.fp8
-rocdl.swmmac.f16.16x16x32.f16
-rocdl.swmmac.f16.16x16x64.f16
-rocdl.swmmac.f32.16x16x128.bf8.bf8
-rocdl.swmmac.f32.16x16x128.bf8.fp8
-rocdl.swmmac.f32.16x16x128.fp8.bf8
-rocdl.swmmac.f32.16x16x128.fp8.fp8
-rocdl.swmmac.f32.16x16x32.bf16
-rocdl.swmmac.f32.16x16x32.bf8.bf8
-rocdl.swmmac.f32.16x16x32.bf8.fp8
-rocdl.swmmac.f32.16x16x32.f16
-rocdl.swmmac.f32.16x16x32.fp8.bf8
-rocdl.swmmac.f32.16x16x32.fp8.fp8
-rocdl.swmmac.f32.16x16x64.bf16
-rocdl.swmmac.f32.16x16x64.f16
-rocdl.swmmac.i32.16x16x128.iu8
-rocdl.swmmac.i32.16x16x32.iu4
-rocdl.swmmac.i32.16x16x32.iu8
-rocdl.swmmac.i32.16x16x64.iu4
-```
-
-### Low-Precision Conversion Operations
-
-The `rocdl.cvt.*` family handles AMD low-precision packing, unpacking, scaling,
-and stochastic rounding forms:
-
-```text
-rocdl.cvt.f32.bf8
-rocdl.cvt.f32.fp8
-rocdl.cvt.pk.bf8.f32
-rocdl.cvt.pk.f32.bf8
-rocdl.cvt.pk.f32.fp8
-rocdl.cvt.pk.fp8.f32
-rocdl.cvt.pkrtz
-rocdl.cvt.sr.bf8.f32
-rocdl.cvt.sr.fp8.f32
-rocdl.cvt.scale.pk16.bf16.bf6
-rocdl.cvt.scale.pk16.bf16.fp6
-rocdl.cvt.scale.pk16.f16.bf6
-rocdl.cvt.scale.pk16.f16.fp6
-rocdl.cvt.scale.pk16.f32.bf6
-rocdl.cvt.scale.pk16.f32.fp6
-rocdl.cvt.scale.pk8.bf16.bf8
-rocdl.cvt.scale.pk8.bf16.fp4
-rocdl.cvt.scale.pk8.bf16.fp8
-rocdl.cvt.scale.pk8.f16.bf8
-rocdl.cvt.scale.pk8.f16.fp4
-rocdl.cvt.scale.pk8.f16.fp8
-rocdl.cvt.scale.pk8.f32.bf8
-rocdl.cvt.scale.pk8.f32.fp4
-rocdl.cvt.scale.pk8.f32.fp8
-rocdl.cvt.scalef32.2xpk16.bf6.f32
-rocdl.cvt.scalef32.2xpk16.fp6.f32
-rocdl.cvt.scalef32.f16.bf8
-rocdl.cvt.scalef32.f16.fp8
-rocdl.cvt.scalef32.f32.bf8
-rocdl.cvt.scalef32.f32.fp8
-rocdl.cvt.scalef32.pk.bf16.bf8
-rocdl.cvt.scalef32.pk.bf16.fp4
-rocdl.cvt.scalef32.pk.bf16.fp8
-rocdl.cvt.scalef32.pk.bf8.bf16
-rocdl.cvt.scalef32.pk.bf8.f16
-rocdl.cvt.scalef32.pk.bf8.f32
-rocdl.cvt.scalef32.pk.f16.bf8
-rocdl.cvt.scalef32.pk.f16.fp4
-rocdl.cvt.scalef32.pk.f16.fp8
-rocdl.cvt.scalef32.pk.f32.bf8
-rocdl.cvt.scalef32.pk.f32.fp4
-rocdl.cvt.scalef32.pk.f32.fp8
-rocdl.cvt.scalef32.pk.fp4.bf16
-rocdl.cvt.scalef32.pk.fp4.f16
-rocdl.cvt.scalef32.pk.fp4.f32
-rocdl.cvt.scalef32.pk.fp8.bf16
-rocdl.cvt.scalef32.pk.fp8.f16
-rocdl.cvt.scalef32.pk.fp8.f32
-rocdl.cvt.scalef32.pk16.bf6.bf16
-rocdl.cvt.scalef32.pk16.bf6.f16
-rocdl.cvt.scalef32.pk16.bf6.f32
-rocdl.cvt.scalef32.pk16.fp6.bf16
-rocdl.cvt.scalef32.pk16.fp6.f16
-rocdl.cvt.scalef32.pk16.fp6.f32
-rocdl.cvt.scalef32.pk32.bf16.bf6
-rocdl.cvt.scalef32.pk32.bf16.fp6
-rocdl.cvt.scalef32.pk32.bf6.bf16
-rocdl.cvt.scalef32.pk32.bf6.f16
-rocdl.cvt.scalef32.pk32.f16.bf6
-rocdl.cvt.scalef32.pk32.f16.fp6
-rocdl.cvt.scalef32.pk32.f32.bf6
-rocdl.cvt.scalef32.pk32.f32.fp6
-rocdl.cvt.scalef32.pk32.fp6.bf16
-rocdl.cvt.scalef32.pk32.fp6.f16
-rocdl.cvt.scalef32.pk8.bf8.bf16
-rocdl.cvt.scalef32.pk8.bf8.f16
-rocdl.cvt.scalef32.pk8.bf8.f32
-rocdl.cvt.scalef32.pk8.fp4.bf16
-rocdl.cvt.scalef32.pk8.fp4.f16
-rocdl.cvt.scalef32.pk8.fp4.f32
-rocdl.cvt.scalef32.pk8.fp8.bf16
-rocdl.cvt.scalef32.pk8.fp8.f16
-rocdl.cvt.scalef32.pk8.fp8.f32
-rocdl.cvt.scalef32.sr.bf8.bf16
-rocdl.cvt.scalef32.sr.bf8.f16
-rocdl.cvt.scalef32.sr.bf8.f32
-rocdl.cvt.scalef32.sr.fp8.bf16
-rocdl.cvt.scalef32.sr.fp8.f16
-rocdl.cvt.scalef32.sr.fp8.f32
-rocdl.cvt.scalef32.sr.pk.fp4.bf16
-rocdl.cvt.scalef32.sr.pk.fp4.f16
-rocdl.cvt.scalef32.sr.pk.fp4.f32
-rocdl.cvt.scalef32.sr.pk16.bf6.bf16
-rocdl.cvt.scalef32.sr.pk16.bf6.f16
-rocdl.cvt.scalef32.sr.pk16.bf6.f32
-rocdl.cvt.scalef32.sr.pk16.fp6.bf16
-rocdl.cvt.scalef32.sr.pk16.fp6.f16
-rocdl.cvt.scalef32.sr.pk16.fp6.f32
-rocdl.cvt.scalef32.sr.pk32.bf6.bf16
-rocdl.cvt.scalef32.sr.pk32.bf6.f16
-rocdl.cvt.scalef32.sr.pk32.bf6.f32
-rocdl.cvt.scalef32.sr.pk32.fp6.bf16
-rocdl.cvt.scalef32.sr.pk32.fp6.f16
-rocdl.cvt.scalef32.sr.pk32.fp6.f32
-rocdl.cvt.scalef32.sr.pk8.bf8.bf16
-rocdl.cvt.scalef32.sr.pk8.bf8.f16
-rocdl.cvt.scalef32.sr.pk8.bf8.f32
-rocdl.cvt.scalef32.sr.pk8.fp4.bf16
-rocdl.cvt.scalef32.sr.pk8.fp4.f16
-rocdl.cvt.scalef32.sr.pk8.fp4.f32
-rocdl.cvt.scalef32.sr.pk8.fp8.bf16
-rocdl.cvt.scalef32.sr.pk8.fp8.f16
-rocdl.cvt.scalef32.sr.pk8.fp8.f32
-```
+For `rocdl.cvt.*`, read the source and destination formats
+before the packing factor. The number of logical elements
+can differ from the number of registers. Search `scalef32`
+to find forms with a scale and `.sr.` for stochastic rounding.
+Two conversions with the same storage width can produce
+different values if one uses a scale or a different rounding
+rule. Use the lookup to inspect the extra operands.
 
 ### Math Operations
 
@@ -629,7 +352,7 @@ rocdl.fmed3
 These are AMDGPU math intrinsics or AMD-specific math lowering results. Use
 portable `math` operations until the target-specific lowering point.
 
-## Attributes And Enums
+## Attributes and Enums
 
 ROCDL defines attributes that model target options, cache policies, buffer
 out-of-bounds modes, and matrix-instruction modifiers.
@@ -694,21 +417,27 @@ Common options:
 | `convert-gpu-to-rocdl` | `chipset`, `index-bitwidth`, `use-bare-ptr-memref-call-conv`, `runtime`, `allowed-dialects`. |
 | `convert-amdgpu-to-rocdl` | `chipset`. |
 | `convert-math-to-rocdl` | `chipset`. Empty chipset disables chipset-dependent patterns. |
-| `rocdl-attach-target` | `module`, `triple`, `chip`, `features`, `abi`, `O`, `wave64`, `fast`, `daz`, `finite-only`, `unsafe-math`, `correct-sqrt`, `-l`. |
+| `rocdl-attach-target` | `module`, `arch`, `triple`, `chip`, `features`, `abi`, `O`, `wavesize`, `fast`, `daz`, `finite-only`, `unsafe-math`, `correct-sqrt`, `-l`. |
 
 Example target attachment:
 
 ```shell
-mlir-opt input.mlir --rocdl-attach-target='module=kernel.* chip=gfx90a'
+mlir-opt examples/sequence.mlir --rocdl-attach-target='module=counters arch=gfx90a'
 ```
 
-Example full lowering pipeline:
+The module is named `@counters`. A different filter can complete
+without attaching anything. Check for `#rocdl.target` and
+`gfx90a` on the module, not merely a zero exit status.
+
+For the full pipeline use an LLVM build with **AMDGPU** enabled.
+This variant requests the LLVM form of the device image so you
+can inspect it without launching a kernel:
 
 ```shell
-mlir-opt input.mlir --gpu-lower-to-rocdl-pipeline='chip=gfx90a'
+mlir-opt examples/sequence.mlir --gpu-lower-to-rocdl-pipeline='arch=gfx90a binary-format=llvm'
 ```
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 The typical lowering path is:
 
@@ -745,12 +474,12 @@ Important outgoing conversions:
 - The GPU binary pipeline uses the `#rocdl.target` target interface to compile
   translated LLVM IR to AMDGPU object code.
 
-## Example IR
+## More examples
 
 This example shows a GPU module already committed to an AMDGPU target:
 
 ```mlir
-gpu.module @kernels [#rocdl.target<chip = "gfx90a", flags = {no_wave64}>] {
+gpu.module @kernels [#rocdl.target<chip = "gfx90a", flags = {wave64}>] {
   llvm.func @kernel(%out: !llvm.ptr) attributes {
     rocdl.kernel,
     rocdl.reqd_work_group_size = array<i32: 256, 1, 1>
@@ -763,30 +492,54 @@ gpu.module @kernels [#rocdl.target<chip = "gfx90a", flags = {no_wave64}>] {
 }
 ```
 
-This is not the form a beginner should start from. A higher-level source might
-use `gpu.thread_id x` and `gpu.barrier`; `convert-gpu-to-rocdl` would produce
-the target-specific `rocdl` operations.
+This fragment illustrates metadata, not a useful kernel: neither read is
+consumed. In a full kernel make sure every required work-item reaches
+the barrier. A barrier after a divergent early exit needs careful review.
 
-Another small example computes a lane index in a wave64:
+## Decode a wave64 lane calculation
+
+The [complete function](../examples/lane.mlir) below has no
+arguments. It derives a lane number from two masked counts.
 
 ```mlir
-%all = llvm.mlir.constant(-1 : i32) : i32
-%zero = llvm.mlir.constant(0 : i32) : i32
-%lo = rocdl.mbcnt.lo %all, %zero : (i32, i32) -> i32
-%lane = rocdl.mbcnt.hi %all, %lo : (i32, i32) -> i32
+llvm.func @lane64() -> i32 {
+  %all = llvm.mlir.constant(-1 : i32) : i32
+  %zero = llvm.mlir.constant(0 : i32) : i32
+  %lo = rocdl.mbcnt.lo %all, %zero : (i32, i32) -> i32
+  %lane = rocdl.mbcnt.hi %all, %lo : (i32, i32) -> i32
+  llvm.return %lane : i32
+}
 ```
 
-## Mental Model
+`-1` supplies 32 set bits. The low operation counts set bits
+belonging to lower-numbered lanes in the low half and starts its
+count at zero. The high operation continues from that result for
+the high half. With both masks full, the result equals the lane
+index:
 
-Think of `rocdl` as "AMDGPU LLVM intrinsic MLIR".
+| Lane | Contribution from low half | Contribution from high half | Result |
+|---:|---:|---:|---:|
+| 0 | 0 | 0 | 0 |
+| 31 | 31 | 0 | 31 |
+| 32 | 32 | 0 | 32 |
+| 45 | 32 | 13 | 45 |
+| 63 | 32 | 31 | 63 |
 
-If `gpu` says "this code runs on a GPU", `rocdl` says "this exact AMDGPU
-intrinsic or AMDGPU metadata is needed". Once IR reaches `rocdl`, portability is
-mostly gone. That is not a problem; it is the point of this dialect. The
-pipeline needs a precise target-specific language before translation to LLVM IR
-and object code.
+A test of only lanes 0 through 31 would never catch an omitted
+high count. With a predicate mask instead of all ones, the same
+idea can count selected predecessors rather than physical lanes.
+Don't silently carry the wave64 recipe to a wave32 configuration.
 
-## Gotchas
+```bash
+mlir-translate --mlir-to-llvmir examples/lane.mlir
+```
+
+Find `llvm.amdgcn.mbcnt.lo` and `llvm.amdgcn.mbcnt.hi`. The
+second call consumes the first call's result. No host computation
+can supply the missing wave context merely by linking this
+function. The command checks translation, not execution.
+
+## Common mistakes
 
 - `rocdl` is low level. Prefer `gpu`, `vector`, `math`, and `amdgpu` until the
   final AMDGPU lowering stage.
@@ -806,25 +559,25 @@ and object code.
 - AMDGPU lowering often combines dialects. You may see `rocdl`, `llvm`,
   `amdgpu`, `cf`, and `memref` together during staged conversion.
 
-## Source Map
+## Source references
 
 Use these files in the LLVM repo when you need exact behavior:
 
 | Topic | Files |
 | --- | --- |
-| Dialect definition | `mlir/include/mlir/Dialect/LLVMIR/ROCDLDialect.td` |
-| Operation definitions | `mlir/include/mlir/Dialect/LLVMIR/ROCDLOps.td` |
-| Attributes | `mlir/include/mlir/Dialect/LLVMIR/ROCDLAttrs.td` |
-| Enums | `mlir/include/mlir/Dialect/LLVMIR/ROCDLEnums.td` |
-| Dialect implementation | `mlir/lib/Dialect/LLVMIR/IR/ROCDLDialect.cpp` |
-| LLVM IR translation | `mlir/lib/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.cpp` |
-| ROCDL target interface | `mlir/include/mlir/Target/LLVM/ROCDL/Target.h`, `mlir/lib/Target/LLVM/ROCDL/Target.cpp` |
-| ROCDL target utilities | `mlir/include/mlir/Target/LLVM/ROCDL/Utils.h`, `mlir/lib/Target/LLVM/ROCDL/Utils.cpp` |
-| GPU to ROCDL conversion | `mlir/include/mlir/Conversion/GPUToROCDL/GPUToROCDLPass.h`, `mlir/lib/Conversion/GPUToROCDL/LowerGpuOpsToROCDLOps.cpp` |
-| AMDGPU to ROCDL conversion | `mlir/include/mlir/Conversion/AMDGPUToROCDL/AMDGPUToROCDL.h`, `mlir/lib/Conversion/AMDGPUToROCDL/AMDGPUToROCDL.cpp` |
-| Math and complex conversions | `mlir/lib/Conversion/MathToROCDL/MathToROCDL.cpp`, `mlir/lib/Conversion/ComplexToROCDLLibraryCalls/ComplexToROCDLLibraryCalls.cpp` |
-| GPU target attachment | `mlir/lib/Dialect/GPU/Transforms/ROCDLAttachTarget.cpp` |
-| Full pipeline | `mlir/lib/Dialect/GPU/Pipelines/GPUToROCDLPipeline.cpp` |
-| Parser/printer tests | `mlir/test/Dialect/LLVMIR/rocdl.mlir` |
-| LLVM IR translation tests | `mlir/test/Target/LLVMIR/rocdl.mlir` |
-| Conversion tests | `mlir/test/Conversion/GPUToROCDL`, `mlir/test/Conversion/AMDGPUToROCDL`, `mlir/test/Conversion/MathToROCDL`, `mlir/test/Conversion/ComplexToROCDLLibraryCalls` |
+| Dialect definition | [`mlir/include/mlir/Dialect/LLVMIR/ROCDLDialect.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/LLVMIR/ROCDLDialect.td) |
+| Operation definitions | [`mlir/include/mlir/Dialect/LLVMIR/ROCDLOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/LLVMIR/ROCDLOps.td) |
+| Attributes | [`mlir/include/mlir/Dialect/LLVMIR/ROCDLAttrs.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/LLVMIR/ROCDLAttrs.td) |
+| Enums | [`mlir/include/mlir/Dialect/LLVMIR/ROCDLEnums.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/LLVMIR/ROCDLEnums.td) |
+| Dialect implementation | [`mlir/lib/Dialect/LLVMIR/IR/ROCDLDialect.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/LLVMIR/IR/ROCDLDialect.cpp) |
+| LLVM IR translation | [`mlir/lib/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.cpp) |
+| ROCDL target interface | [`mlir/include/mlir/Target/LLVM/ROCDL/Target.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Target/LLVM/ROCDL/Target.h), [`mlir/lib/Target/LLVM/ROCDL/Target.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/LLVM/ROCDL/Target.cpp) |
+| ROCDL target utilities | [`mlir/include/mlir/Target/LLVM/ROCDL/Utils.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Target/LLVM/ROCDL/Utils.h), [`mlir/lib/Target/LLVM/ROCDL/Utils.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/LLVM/ROCDL/Utils.cpp) |
+| GPU to ROCDL conversion | [`mlir/include/mlir/Conversion/GPUToROCDL/GPUToROCDLPass.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/GPUToROCDL/GPUToROCDLPass.h), [`mlir/lib/Conversion/GPUToROCDL/LowerGpuOpsToROCDLOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/GPUToROCDL/LowerGpuOpsToROCDLOps.cpp) |
+| AMDGPU to ROCDL conversion | [`mlir/include/mlir/Conversion/AMDGPUToROCDL/AMDGPUToROCDL.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/AMDGPUToROCDL/AMDGPUToROCDL.h), [`mlir/lib/Conversion/AMDGPUToROCDL/AMDGPUToROCDL.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/AMDGPUToROCDL/AMDGPUToROCDL.cpp) |
+| Math and complex conversions | [`mlir/lib/Conversion/MathToROCDL/MathToROCDL.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/MathToROCDL/MathToROCDL.cpp), [`mlir/lib/Conversion/ComplexToROCDLLibraryCalls/ComplexToROCDLLibraryCalls.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/ComplexToROCDLLibraryCalls/ComplexToROCDLLibraryCalls.cpp) |
+| GPU target attachment | [`mlir/lib/Dialect/GPU/Transforms/ROCDL/ROCDLAttachTarget.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/GPU/Transforms/ROCDL/ROCDLAttachTarget.cpp) |
+| Full pipeline | [`mlir/lib/Dialect/GPU/Pipelines/GPUToROCDLPipeline.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/GPU/Pipelines/GPUToROCDLPipeline.cpp) |
+| Parser/printer tests | [`mlir/test/Dialect/LLVMIR/rocdl.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/LLVMIR/rocdl.mlir) |
+| LLVM IR translation tests | [`mlir/test/Target/LLVMIR/rocdl.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Target/LLVMIR/rocdl.mlir) |
+| Conversion tests | [`mlir/test/Conversion/GPUToROCDL`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/GPUToROCDL), [`mlir/test/Conversion/AMDGPUToROCDL`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/AMDGPUToROCDL), [`mlir/test/Conversion/MathToROCDL`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/MathToROCDL), [`mlir/test/Conversion/ComplexToROCDLLibraryCalls`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/ComplexToROCDLLibraryCalls) |

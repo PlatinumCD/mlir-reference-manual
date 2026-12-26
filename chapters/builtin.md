@@ -1,110 +1,120 @@
 # `builtin` Dialect
 
-## Beginner Summary
-
-The `builtin` dialect contains the core pieces that make MLIR IR possible:
-the top-level `module`, the standard type system, standard attributes, and
-source locations.
-
-Most dialects describe a particular domain: arithmetic, functions, tensors,
-GPU programs, loops, or target-specific instructions. The `builtin` dialect is
-different. It is the common foundation that all of those dialects use.
-
-You see `builtin` every time you read MLIR:
+A camera has three color gains, one each for red, green and blue.
+Someone asks which dialect owns the green gain in this program.
+Is it `arith`, which creates the constant? Is it `tensor`, which
+selects an element? The answer depends on whether you mean the
+**data**, the **operation that introduces it**, or the **operation
+that reads it**.
 
 ```mlir
-module {
-  func.func @id(%arg0: i32) -> i32 {
-    func.return %arg0 : i32
+module @camera {
+  func.func @green_gain() -> i32 {
+    %gains = arith.constant dense<[3, 6, 2]> : tensor<3xi32>
+    %one = arith.constant 1 : index
+    %green = tensor.extract %gains[%one] : tensor<3xi32>
+    return %green : i32
   }
 }
 ```
 
-The `module` operation, the `i32` type, the function type syntax, the attribute
-syntax, symbol references such as `@id`, tensor and memref types, vector types,
-and source locations all come from the builtin layer.
+At position 1 we expect 6. Before following the computation, look
+at what makes it possible for the producer and consumer to agree.
+Both understand `tensor<3xi32>`, both use the same index type to
+describe the position, and the function can advertise the answer
+as `i32`. The `builtin` dialect supplies this shared vocabulary. It
+also supplies the module in which the function has a name.
 
-For beginners, the key idea is this: `builtin` is not a computation dialect.
-It is the IR vocabulary that lets other dialects talk to each other.
+## Separate the data from the operation
 
-## Why This Dialect Exists
+Run the generic printer on [camera.mlir](../examples/camera.mlir).
 
-MLIR is built to host many dialects at once. Those dialects need shared
-concepts:
-
-- A container that can hold nested operations.
-- A way to name symbols.
-- A way to represent scalar, shaped, function, tuple, and opaque types.
-- A way to attach compile-time metadata to operations.
-- A way to attach source locations for diagnostics and debugging.
-- A temporary cast operation used while converting between dialect type systems.
-
-The `builtin` dialect provides those shared concepts. Without it, every dialect
-would need to invent its own module operation, integer type, tensor type,
-dictionary attribute, symbol reference, and location model.
-
-The dialect exists so that MLIR has one common substrate while still allowing
-domain dialects to define their own operations and abstractions.
-
-## When It Matters
-
-`builtin` matters in every MLIR program, but it is especially visible when you
-are learning the IR syntax.
-
-You care about it when:
-
-- You are reading or writing the top-level `module`.
-- You are trying to understand MLIR types such as `i32`, `index`,
-  `tensor<4xf32>`, `memref<?xf32>`, `vector<8xi16>`, or `(i32) -> f32`.
-- You are reading attributes in braces, such as `{sym_visibility = "private"}`.
-- You are debugging source locations such as `loc("file.mlir":10:5)`.
-- You are looking at a partially converted program containing
-  `builtin.unrealized_conversion_cast`.
-- You are writing passes that need to traverse nested modules, symbol tables,
-  attributes, types, or locations.
-
-It is less useful to think of `builtin` as something you "lower" like
-`linalg` or `scf`. It is more like the grammar and shared data model of MLIR.
-
-## When To Use It
-
-Use builtin constructs whenever you need MLIR's common IR infrastructure.
-
-Good uses:
-
-- Put a program inside `module`.
-- Use builtin scalar types such as `i1`, `i32`, `index`, `f32`, and `bf16`.
-- Use shaped types such as `tensor`, `memref`, and `vector`.
-- Attach attributes such as strings, integers, arrays, dictionaries, affine
-  maps, symbol references, and dense constants.
-- Preserve source information with locations.
-- Use `builtin.unrealized_conversion_cast` only as a temporary bridge during
-  dialect conversion.
-
-Avoid using `builtin` as if it were a domain language. It does not describe
-loops, arithmetic, memory allocation, function calls, GPU kernels, tensor
-programs, or target instructions. Other dialects do that.
-
-## Core Concepts
-
-### Builtin Is Always Around
-
-MLIR parsers and printers treat the builtin dialect specially. You often see
-the operations printed without a `builtin.` prefix:
-
-```text
-module
-unrealized_conversion_cast
+```bash
+mlir-opt examples/camera.mlir --mlir-print-op-generic
 ```
 
-Their registered operation names are:
+Look for three different kinds of information.
 
-```text
-builtin.module
-builtin.unrealized_conversion_cast
+- `"builtin.module"` owns a region. Its `sym_name` is `"camera"`.
+  The name identifies a container in the compiler. It does not
+  allocate a camera or cause any code to execute.
+- The function carries a `function_type` of `() -> i32`. The
+  empty list means the function takes no arguments. It still has
+  a result when called. That result belongs to a call operation,
+  not to the definition sitting inside the module.
+- The first `"arith.constant"` carries a `value` field containing
+  `dense<[3, 6, 2]> : tensor<3xi32>`. That dense elements attribute
+  is the data the compiler can inspect. The operation has zero
+  operands and one SSA result. The extract takes that result as
+  its first operand.
+
+The distinction becomes useful when you want to write a pass. To
+find every *use* of the constant tensor, follow the SSA result. To
+read the three numbers, inspect its defining constant's attribute.
+To discover how many channels a completely unknown argument has,
+inspect its type. These are three different queries. A shared type
+does not imply that the contents are known.
+
+## Watch an entire tensor disappear
+
+```bash
+mlir-opt examples/camera.mlir --print-op-stats
+mlir-opt examples/camera.mlir --canonicalize --print-op-stats
 ```
 
-Similarly, builtin types and attributes usually have compact syntax:
+Before simplification there are two constants, a tensor extract,
+a return, a function and a module. The operation statistics do
+not count the three individual gains as instructions. After
+simplification the function reads:
+
+```mlir
+func.func @green_gain() -> i32 {
+  %green = arith.constant 6 : i32
+  return %green : i32
+}
+```
+
+The compiler can look inside the constant attribute, select element
+one, and produce the scalar directly. No runtime buffer is needed
+for this particular lookup. The enclosing named module survives.
+It still establishes where the function lives, even though the
+tensor operation is gone.
+
+**Change one fact.** Give the function an argument `%channel: index`
+and use it instead of `%one`. For valid inputs 0, 1 and 2 the answer
+can now be 3, 6 or 2. The tensor type and payload are unchanged.
+What vanished is the proof that one particular scalar can replace
+the lookup. Do not interpret a fixed tensor shape as a fixed result
+for every possible access.
+
+## Decide what belongs in a new dialect
+
+A frontend for image processing could reuse the builtin tensor type
+and define an operation that applies the gains. If later passes must
+distinguish RGB from BGR, `tensor<3xi32>` alone cannot do it. Both
+orders have three integers. An operation attribute, a suitable
+encoding or a domain-specific type can carry that extra promise.
+Choose the representation based on where the promise must survive.
+An attribute on a producer does not automatically travel with its
+result across an arbitrary [function boundary](func.md).
+
+The examples below separate the two builtin operations from the much
+larger families of types, attributes and locations. If you arrived
+here because a conversion left a cast behind, start instead with
+the [index-width experiment](terminology/type-conversion.md). It
+shows why the existence of a shared type system cannot decide a
+target's arithmetic width.
+
+## Core concepts
+
+### Builtin is Always Around
+
+The usual spelling of `builtin.module` is simply `module`. The
+default printer in this build includes the namespace on
+`builtin.unrealized_conversion_cast`. The generic printer always
+gives the full operation names.
+
+Builtin types and attributes usually have compact syntax:
 
 ```text
 i32
@@ -116,7 +126,7 @@ dense<[1, 2, 3]> : tensor<3xi32>
 @symbol_name
 ```
 
-### Module Is The Default Top-Level Container
+### Module is the Default Top-Level Container
 
 `builtin.module` is a symbol table and an isolated container. It usually appears
 as `module`.
@@ -132,7 +142,7 @@ Important traits:
 
 The module region is a graph region with one block and no terminator.
 
-### Builtin Types Are Shared By All Dialects
+### Builtin Types are Shared by All Dialects
 
 When `arith.addi` takes `i32`, `tensor.extract` reads from
 `tensor<4xf32>`, or `memref.load` reads from `memref<?xi8>`, those types are
@@ -141,7 +151,7 @@ builtin types.
 This is why builtin is a foundation dialect: many operation dialects reuse the
 same type language.
 
-### Attributes Are Compile-Time Values
+### Attributes are Compile-Time Values
 
 Attributes are immutable compile-time values attached to operations, types, or
 other attributes. They are not SSA values and they do not represent runtime
@@ -158,7 +168,7 @@ dense<[1, 2, 3]> : tensor<3xi32>
 @callee
 ```
 
-### Locations Are For Diagnostics
+### Locations are for Diagnostics
 
 Locations say where an operation came from. They can be file locations, names,
 call sites, fused locations, opaque frontend locations, or unknown locations.
@@ -166,7 +176,7 @@ call sites, fused locations, opaque frontend locations, or unknown locations.
 Locations are not program semantics. A pass may strip them with
 `strip-debuginfo`, and the executable meaning of the program should not change.
 
-### Unrealized Casts Are Temporary Glue
+### Unrealized casts mark unfinished conversions
 
 `builtin.unrealized_conversion_cast` is a temporary operation used by dialect
 conversion. It lets one part of a conversion proceed even when not all producer
@@ -177,12 +187,15 @@ It should not survive as a meaningful operation in final IR. The
 
 ## Operations
 
-The current local LLVM checkout defines two builtin operations.
+::: {.op-index dialect="builtin"}
+:::
+
+This revision defines two builtin operations.
 
 | Operation | Printed form | What it does |
 | --- | --- | --- |
 | `builtin.module` | `module` | Top-level container operation, optional symbol, symbol table, isolated region. |
-| `builtin.unrealized_conversion_cast` | `unrealized_conversion_cast` | Temporary variadic cast used while intermixing type systems during conversion. |
+| `builtin.unrealized_conversion_cast` | `builtin.unrealized_conversion_cast` | Temporary variadic cast used while intermixing type systems during conversion. |
 
 ### `builtin.module`
 
@@ -220,10 +233,9 @@ some conversion pattern or cleanup pass is missing.
 
 ## Types
 
-The builtin dialect defines the common MLIR type language. The current local
-checkout generated these builtin type definitions.
+The builtin dialect defines the common MLIR type language. The following tables group these types by the information they carry.
 
-### Integer And Index Types
+### Integer and Index Types
 
 | Type | Syntax | Meaning |
 | --- | --- | --- |
@@ -266,7 +278,7 @@ pipelines:
 These are builtin because many dialects need to agree on the same scalar
 element types even when only some hardware targets can lower them directly.
 
-### Composite And Function-Like Types
+### Composite and Function-Like Types
 
 | Type | Syntax | Meaning |
 | --- | --- | --- |
@@ -309,7 +321,7 @@ memref<4x?xf32, strided<[?, 1], offset: ?>>
 Attributes are part of the builtin dialect even when they appear inside
 operations from other dialects.
 
-The current local checkout defines these ordinary builtin attributes.
+This revision defines these ordinary builtin attributes.
 
 | Attribute | Common syntax | What it represents |
 | --- | --- | --- |
@@ -430,7 +442,7 @@ Important cross-cutting passes:
 These are not "builtin-only" passes. They are shared MLIR passes that operate
 over the IR structure provided by builtin concepts.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 `builtin` is not usually lowered wholesale. Instead, builtin pieces participate
 in many conversions:
@@ -462,7 +474,7 @@ removed and uses can be rewired to the original value.
 A healthy final lowering pipeline should not leave meaningful unrealized casts
 behind.
 
-## Example IR
+## More examples
 
 ### Minimal Module
 
@@ -477,7 +489,7 @@ module {
 This example contains one `builtin.module`, one `func.func`, and several
 builtin types.
 
-### Named Module And Symbol Visibility
+### Named Module and Symbol Visibility
 
 ```mlir
 module @book_module {
@@ -495,7 +507,7 @@ module @book_module {
 The module and functions are symbols. The call names `@helper` with a symbol
 reference attribute.
 
-### Builtin Types In Ordinary Operations
+### Builtin Types in Ordinary Operations
 
 ```mlir
 module {
@@ -517,7 +529,7 @@ This is not a recommended final program because it returns a tuple through an
 unrealized cast. It is a compact way to show that builtin types are shared by
 operations from other dialects.
 
-### Dense Attribute As A Constant
+### Dense Attribute as a Constant
 
 ```mlir
 module {
@@ -546,7 +558,7 @@ module {
 
 The location syntax is builtin. The arithmetic operation is not.
 
-## How To Read Builtin IR
+## How to Read Builtin IR
 
 When reading MLIR, separate builtin structure from domain behavior.
 
@@ -555,16 +567,34 @@ When reading MLIR, separate builtin structure from domain behavior.
 | `module` | A top-level isolated container and symbol table. |
 | `i32`, `index`, `f32` | Shared scalar types. |
 | `tensor<...>`, `memref<...>`, `vector<...>` | Shared shaped types used by many dialects. |
-| `{...}` | Dictionary of operation attributes. |
+| `{...}` | An attribute dictionary or a region, depending on the surrounding grammar. |
 | `@name` | Symbol reference or symbol definition, depending on context. |
 | `loc(...)` | Source/debug location metadata. |
-| `builtin.unrealized_conversion_cast` | Temporary conversion glue, not final semantics. |
+| `builtin.unrealized_conversion_cast` | A conversion boundary whose implementation is still unresolved. |
 
 This distinction helps when learning new dialects. In
 `arith.addi %a, %b : i32`, the operation is from `arith`, but the type `i32` is
 from `builtin`.
 
-## Gotchas
+## Check a conversion boundary
+
+Try the following input with `--reconcile-unrealized-casts`.
+
+```mlir
+func.func @roundtrip(%x: i32) -> i32 {
+  %tmp = builtin.unrealized_conversion_cast %x : i32 to index
+  %out = builtin.unrealized_conversion_cast %tmp : index to i32
+  return %out : i32
+}
+```
+
+The end type matches the start and the intermediate value has no
+other user. The return can use `%x` directly. If the end were `i64`,
+which bits should occupy the upper half? The cast chain cannot tell
+us whether to sign-extend, zero-extend or do something else. Find the
+conversion responsible for that policy before removing the evidence.
+
+## Common mistakes
 
 - `builtin` is not optional. Even when no operation is printed with a
   `builtin.` prefix, builtin types and attributes are everywhere.
@@ -583,7 +613,7 @@ from `builtin`.
   dictionaries often print as braces, and builtin operation names may be printed
   without the `builtin.` prefix.
 
-## What It Implies In A Compiler Pipeline
+## Pipeline decisions
 
 The builtin dialect shapes every pipeline:
 
@@ -597,26 +627,19 @@ The builtin dialect shapes every pipeline:
 - Constant data is frequently carried in builtin dense, sparse, string, integer,
   float, array, and dictionary attributes.
 
-For a beginner, the important mental model is that `builtin` is the shared
-grammar of MLIR. Other dialects give the program meaning; builtin gives them a
-common place to live and a common set of types, attributes, symbols, and
-locations.
-
-## Source Map
-
-Primary source files in the local LLVM checkout:
+## Source references
 
 | File | What to look for |
 | --- | --- |
-| `mlir/include/mlir/IR/BuiltinDialect.td` | Dialect definition and purpose. |
-| `mlir/include/mlir/IR/BuiltinOps.td` | `builtin.module` and `builtin.unrealized_conversion_cast`. |
-| `mlir/include/mlir/IR/BuiltinTypes.td` | Builtin scalar, shaped, function-like, tuple, token, and opaque types. |
-| `mlir/include/mlir/IR/BuiltinAttributes.td` | Builtin ordinary attributes. |
-| `mlir/include/mlir/IR/BuiltinLocationAttributes.td` | Builtin location attributes. |
-| `mlir/lib/IR/BuiltinDialect.cpp` | Dialect registration and parsing/printer hooks. |
-| `mlir/lib/IR/BuiltinTypes.cpp` | Type parsing, printing, verification, and helpers. |
-| `mlir/lib/IR/BuiltinAttributes.cpp` | Attribute parsing, printing, verification, and helpers. |
-| `mlir/include/mlir/Transforms/Passes.td` | Cross-cutting passes such as `canonicalize`, `cse`, `strip-debuginfo`, `symbol-dce`, and `symbol-privatize`. |
-| `mlir/include/mlir/Conversion/Passes.td` | `reconcile-unrealized-casts`. |
-| `mlir/test/IR/` | Parser, printer, verifier, attribute, type, location, and symbol tests. |
-| `mlir/test/Transforms/` | General transforms that act on builtin module structure. |
+| [`mlir/include/mlir/IR/BuiltinDialect.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/IR/BuiltinDialect.td) | Dialect definition and purpose. |
+| [`mlir/include/mlir/IR/BuiltinOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/IR/BuiltinOps.td) | `builtin.module` and `builtin.unrealized_conversion_cast`. |
+| [`mlir/include/mlir/IR/BuiltinTypes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/IR/BuiltinTypes.td) | Builtin scalar, shaped, function-like, tuple, token, and opaque types. |
+| [`mlir/include/mlir/IR/BuiltinAttributes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/IR/BuiltinAttributes.td) | Builtin ordinary attributes. |
+| [`mlir/include/mlir/IR/BuiltinLocationAttributes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/IR/BuiltinLocationAttributes.td) | Builtin location attributes. |
+| [`mlir/lib/IR/BuiltinDialect.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/IR/BuiltinDialect.cpp) | Dialect registration and parsing/printer hooks. |
+| [`mlir/lib/IR/BuiltinTypes.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/IR/BuiltinTypes.cpp) | Type parsing, printing, verification, and helpers. |
+| [`mlir/lib/IR/BuiltinAttributes.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/IR/BuiltinAttributes.cpp) | Attribute parsing, printing, verification, and helpers. |
+| [`mlir/include/mlir/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Transforms/Passes.td) | Cross-cutting passes such as `canonicalize`, `cse`, `strip-debuginfo`, `symbol-dce`, and `symbol-privatize`. |
+| [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td) | `reconcile-unrealized-casts`. |
+| [`mlir/test/IR/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/IR) | Parser, printer, verifier, attribute, type, location, and symbol tests. |
+| [`mlir/test/Transforms/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Transforms) | General transforms that act on builtin module structure. |

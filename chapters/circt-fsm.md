@@ -1,57 +1,86 @@
 # CIRCT `fsm` Dialect
 
-## Beginner Summary
+A device accepts a job on `start` and stays busy until `done`. The
+host can also withdraw a request with `cancel`. What should happen
+if the host asserts `start` and `cancel` together?
 
-The CIRCT `fsm` dialect represents finite-state machines explicitly. It gives
-states, transitions, transition guards, transition actions, machine inputs,
-machine outputs, and internal variables first-class operations.
+That is a design decision. Neither the one-bit types nor a drawing
+with two arrows leaving a circle answers it. In the controller below
+**cancellation wins**. The `fsm` dialect makes that choice visible in
+the order of transitions. After conversion to [Comb](circt-comb.md)
+and [Seq](circt-seq.md), you would have to recover the same rule
+from a network of multiplexers around a register.
 
-For a beginner, the central idea is:
+## Read one clock edge at a time
 
-```text
-fsm.machine
-  contains fsm.variable and fsm.state
-  each fsm.state has output logic and transition logic
-  each fsm.transition can have a guard and an action
+Open [gate.mlir](../examples/circt/gate.mlir). The output reports
+whether a job is already in progress. It does not predict whether
+the next request will succeed.
+
+```mlir
+fsm.machine @Gate(%start: i1, %cancel: i1, %done: i1) -> (i1)
+    attributes {initialState = "Idle", resNames = ["busy"],
+                argNames = ["start", "cancel", "done"]} {
+  %off = hw.constant false
+  %on = hw.constant true
+  fsm.state @Idle output {
+    fsm.output %off : i1
+  } transitions {
+    fsm.transition @Idle guard { fsm.return %cancel }
+    fsm.transition @Busy guard { fsm.return %start }
+  }
+  fsm.state @Busy output {
+    fsm.output %on : i1
+  } transitions {
+    fsm.transition @Idle guard {
+      %stop = comb.or %cancel, %done : i1
+      fsm.return %stop
+    }
+  }
+}
 ```
 
-This is useful because finite-state-machine structure is often obvious to a
-designer but hard to recover from low-level RTL. The FSM dialect preserves that
-structure so CIRCT can analyze it, print it, transform it, lower it to hardware,
-lower it to software-like forms, or translate it into SMT for checking.
+Start in `Idle`. The first transition seems redundant: why write
+an arrow back to the state we already occupy? Because **taking that
+arrow prevents any later arrow from firing**. Dropping it would
+change the answer in the first row below.
 
-## Why This Dialect Exists
+| Before | start | cancel | done | After | Why |
+|:--|--:|--:|--:|:--|:--|
+| Idle | 1 | 1 | 0 | Idle | The first guard wins. |
+| Idle | 1 | 0 | 0 | Busy | Only the second guard succeeds. |
+| Busy | 0 | 0 | 0 | Busy | No guard succeeds; state holds. |
+| Busy | 1 | 0 | 1 | Idle | Completion wins; Busy has no start transition. |
 
-FSMs are common in controllers, protocols, firmware models, verification
-models, hardware IP blocks, and software drivers. A compiler can represent the
-same behavior as arbitrary registers and muxes, but then the state-machine
-meaning is hidden. The `fsm` dialect exists so the compiler can keep the
-structure explicit.
+In the last row we deliberately **lose** a simultaneous new request.
+A customer who expects back-to-back jobs without a gap needs a
+different protocol. You could add a transition for `done && start`
+that stays busy, with a higher-priority cancellation rule. You would
+also need to arrange for the next job's data to load. Changing just
+the light that says “busy” is not enough.
 
-The dialect is target-agnostic. It can be instantiated in a hardware-style
-context with clock and reset, or in a software-style context where an instance
-is triggered sequentially. This lets the same abstract state-machine model sit
-between source descriptions and several downstream targets.
+## From states to a register
 
-The rationale document describes three goals: explicit representation of
-states, transitions, and variables; target-agnostic instantiation; and lowering
-paths to hardware, software-style core IR, and verification-oriented forms.
+```bash
+circt-opt examples/circt/gate.mlir --convert-fsm-to-core --canonicalize \
+  -o gate-hw.mlir
+```
 
-## When It Matters
+The result is an `hw.module` with clock and reset ports in addition
+to the data ports. Look for `seq.compreg` and trace its input
+backwards. In this encoding `Idle` is zero, `Busy` is one, and the
+output is the register itself. Ignoring reset, the truth table
+reduces to two cases:
 
-You will see `fsm` when a flow wants to preserve or recover state-machine
-structure. It matters when:
+```text
+currently idle: next_busy = start AND NOT cancel
+currently busy: next_busy = NOT (cancel OR done)
+```
 
-- a controller is easier to understand as states and transitions than as muxes;
-- a Calyx control schedule is being represented as a machine;
-- an RTL netlist is being analyzed to extract FSM structure;
-- a machine should be emitted as SystemVerilog hardware;
-- a machine should be translated into SMT for safety checking;
-- a graph view of state transitions is useful for debugging.
-
-The dialect is not meant to replace all sequential hardware IR. Use `seq` for
-registers and sequential primitives, and use `fsm` when the state-machine
-structure itself is important.
+There is no loop executing those two lines in succession. Both
+expressions can be evaluated continuously. The current state selects
+which answer the register samples on the next edge. A rising edge
+with reset asserted restores the initial state.
 
 ## Core Model
 
@@ -66,7 +95,7 @@ It may also have a `transitions` region containing `fsm.transition` operations.
 
 `fsm.transition` names the next state. It may have a `guard` region terminated
 by `fsm.return` with an i1 condition. If the guard is absent or empty, the
-transition is always taken. When multiple transitions exist, they are
+transition is enabled unconditionally. When multiple transitions exist, they are
 prioritized in the order they appear. A transition may also have an `action`
 region, where side-effecting transition work can happen.
 
@@ -78,48 +107,10 @@ state.
 The dialect defines one type, `!fsm.instance`, used by software-style
 instantiation.
 
-## Operation Inventory
+## Operation reference
 
-The current `fsm` dialect defines ten operations:
-
-```text
-fsm.hw_instance
-fsm.instance
-fsm.machine
-fsm.output
-fsm.return
-fsm.state
-fsm.transition
-fsm.trigger
-fsm.update
-fsm.variable
-```
-
-`fsm.machine` is the top-level state-machine definition.
-
-`fsm.state` defines a named state inside a machine.
-
-`fsm.output` terminates a state's output region and returns the values produced
-by the machine while it is in that state.
-
-`fsm.transition` defines an outgoing transition from a state to another state.
-Its guard chooses whether it is taken, and its action performs updates.
-
-`fsm.return` terminates a transition guard region and returns the guard
-condition.
-
-`fsm.variable` declares internal extended state with an initialization value.
-
-`fsm.update` writes a new value to a variable from a transition action region.
-
-`fsm.instance` creates a software-style instance and produces a `!fsm.instance`
-value.
-
-`fsm.trigger` triggers a software-style instance once, potentially advancing
-the machine by one transition and producing outputs.
-
-`fsm.hw_instance` creates a hardware-style instance with inputs, outputs, clock,
-and reset.
+::: {.op-index dialect="fsm"}
+:::
 
 ## Instantiation Modes
 
@@ -138,7 +129,7 @@ This distinction is important. A state machine used as software control flow
 needs explicit trigger points. A state machine used as hardware is naturally
 clocked and continuously connected.
 
-## Guards, Actions, And Variables
+## Guards, Actions, and Variables
 
 Transition guards describe whether a transition is enabled. Guards are
 side-effect-free regions that return an i1. If several transitions are present
@@ -152,28 +143,10 @@ Variables provide extended state. Instead of creating a separate FSM state for
 every counter value or data value, the machine can keep a variable such as
 `cnt`, update it on transitions, and use it in later guards or output logic.
 
-## Transformations And Conversions
-
-The FSM dialect's own pass is:
-
-```text
-fsm-print-graph
-```
+## Transformations and conversions
 
 `fsm-print-graph` builds an FSM graph for each `fsm.machine` and prints a DOT
 graph. This is a debugging and visualization pass, not a lowering pass.
-
-The main conversion passes involving FSM are:
-
-```text
-lower-calyx-to-fsm
-materialize-calyx-to-fsm
-calyx-remove-groups-fsm
-convert-core-to-fsm
-convert-fsm-to-core
-convert-fsm-to-sv
-convert-fsm-to-smt
-```
 
 `lower-calyx-to-fsm` lowers a Calyx control schedule into an intermediate
 `fsm.machine` inside a Calyx component. `materialize-calyx-to-fsm` gives that
@@ -190,34 +163,34 @@ SV constructs and emitted enum typedef fragments. `convert-fsm-to-smt` lowers
 FSMs into SMT models that can be used for safety-property checking; it can also
 include an explicit time parameter.
 
-## What The Dialect Implies
+## Make the priority rule fail
 
-Seeing `fsm` means state-machine structure is meant to remain visible. The
-states are named, transitions are ordered, guards are explicit, and actions are
-separate from output logic. This makes the IR easier to reason about than a
-flat pile of state registers and muxes.
+Generate SystemVerilog and run the [testbench](../examples/circt/gate-tb.sv).
+It drives inputs before each rising edge and checks the output
+after the register update. This avoids racing the simulator.
 
-It also implies that downstream lowering choices are still open. The same
-machine may be used as a hardware instance, triggered in a software-like
-context, lowered to core hardware, emitted through SV, or converted to SMT for
-verification.
+```bash
+firtool gate-hw.mlir --format=mlir --verilog --strip-debug-info \
+  --lowering-options=svVarDeclStyle=logic -o Gate.sv
+iverilog -g2012 -s tb -o gate-sim Gate.sv examples/circt/gate-tb.sv
+vvp gate-sim
+```
 
-The tradeoff is that not every arbitrary sequential circuit is naturally an FSM
-at this level. If the structure cannot be extracted cleanly, or if reset and
-state-register assumptions do not fit the conversion pass, a lower-level
-sequential representation may be more appropriate.
+The original passes. In a scratch copy, exchange the two
+`fsm.transition` lines in `Idle`, then repeat the conversion and
+simulation. The test stops with `start=1 cancel=1 done=0: expected 0,
+got 1`. Both machines are well-formed. Both have the same states
+and destinations. Even a test that covered every transition with
+only one input high at a time could miss the error.
 
-## How To Use It In Practice
+That distinction motivates [Verif](circt-verif.md): instead of hoping
+a stimulus sequence happens to contain a collision, state the
+property you want to hold for all allowed inputs.
 
-When reading FSM IR, start with `fsm.machine` and note its `initialState`
-attribute, inputs, outputs, and variables. Then read each `fsm.state`: first its
-output region, then its transitions. For each transition, check the next-state
-symbol, guard condition, and action updates.
+## Sources and tests
 
-For debugging behavior, remember that transition order is priority order. An
-earlier true guard prevents later transitions from being considered.
-
-For lowering questions, identify the intended target. Hardware emission usually
-uses `fsm.hw_instance` and `convert-fsm-to-sv` or `convert-fsm-to-core`.
-Software-style triggering uses `fsm.instance` and `fsm.trigger`. Verification
-work may use `convert-fsm-to-smt`.
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/FSM/FSM.td)
+- [State, transition and machine definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/FSM/FSMOps.td)
+- [How guards control variable updates](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/FSMToCore/guards.mlir)
+- [State encoding and hardware instances](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Conversion/FSMToCore/basic.mlir)
+- [Construction of the next-state logic](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/lib/Conversion/FSMToCore/FSMToCore.cpp)

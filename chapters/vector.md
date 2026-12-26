@@ -1,112 +1,107 @@
 # `vector` Dialect
 
-## Beginner Summary
+A loop processes four scores at a time. The input has ten scores.
+The first two groups fit. The last group starts at position 8
+and has just two real scores. Should we switch to a scalar loop,
+mask the remaining lanes, or fill them with something that will
+not affect the answer?
 
-The `vector` dialect is MLIR's target-independent dialect for SIMD-style and
-SIMT-style vector computation.
+The `vector` dialect gives us a way to describe **which values the
+lanes should hold** before committing to instructions for loading
+and combining them. The hard part of vectorizing this example is
+not adding four numbers. It is deciding what two of those numbers
+mean when the input ends.
 
-It gives the compiler a way to describe:
+## Draw the last transfer
 
-- Fixed-width vector values such as `vector<4xf32>`.
-- Multi-dimensional vector values such as `vector<4x8xf32>`.
-- Scalable vector values whose runtime length depends on the target.
-- Vector reads and writes from memory or tensors.
-- Vector masks.
-- Vector reductions, contractions, transposes, shuffles, and scans.
-- Late lowering decisions before LLVM, GPU, SPIR-V, Arm SME, XeGPU, or AMX.
+Open [tail.mlir](../examples/tail.mlir). Its entry point writes
+6 and 11 into positions 8 and 9. This helper is responsible only
+for the last group.
 
-For beginners, `vector` is the dialect that appears after loops or tensor
-programs have been vectorized, but before the compiler has committed to one
-exact machine instruction sequence.
-
-## Why This Dialect Exists
-
-Many programs contain regular computation over adjacent values:
-
-```text
-load several values
-compute on them together
-store several values
+```mlir
+func.func @tail_sum(%data: memref<10xi32>) -> i32 {
+  %start = arith.constant 8 : index
+  %pad = arith.constant 0 : i32
+  %tail = vector.transfer_read %data[%start], %pad
+      : memref<10xi32>, vector<4xi32>
+  %sum = vector.reduction <add>, %tail : vector<4xi32> into i32
+  return %sum : i32
+}
 ```
 
-CPUs, GPUs, and accelerators all have ways to execute that kind of work, but
-their instruction sets are different. MLIR therefore needs an intermediate
-level that is more explicit than scalar loops but less target-specific than
-LLVM intrinsics, GPU MMA operations, Arm SME tiles, or AMX tiles.
+The transfer requests four `i32` elements from a rank-one buffer.
+The buffer has positions 0 through 9. Padding applies to the part
+of the vector transfer that extends past the end.
 
-The `vector` dialect fills that level.
+| Lane | Requested position | Source | Value |
+|---|---|---|---|
+| 0 | 8 | Buffer | 6 |
+| 1 | 9 | Buffer | 11 |
+| 2 | 10 | Padding | 0 |
+| 3 | 11 | Padding | 0 |
 
-It lets earlier passes express useful structure:
+The result is the SSA vector `[6, 11, 0, 0]`. The reduction takes
+that vector to the scalar 17. The last two lanes are defined, but
+no memory outside the ten-element buffer supplies their values.
+An unconditional four-lane load at the same position would lack
+this padding behavior. Adding `in_bounds = [true]` to the transfer
+would make a false promise about the last two lanes.
 
-- This operation is a vector transfer from memory.
-- This operation is a matrix-like contraction.
-- This reduction happens across lanes.
-- This access is masked.
-- This vector shape can be lowered in several different ways.
+## Check what survives the boundary
 
-Later passes choose how to lower that structure. The same `vector.contract` may
-be lowered to dot products, outer products, LLVM matrix intrinsics, GPU MMA
-operations, Arm SME operations, AMX operations, or scalar/vector arithmetic,
-depending on the target and pass pipeline.
-
-## When It Matters
-
-The `vector` dialect matters when a compiler is moving from high-level
-structured computation toward code generation.
-
-You usually see it after:
-
-- `linalg` operations have been tiled and vectorized.
-- Tensor operations have been bufferized or are being lowered through
-  `vector.transfer_read` and `vector.transfer_write`.
-- Loops contain small fixed-size chunks of work.
-- A GPU or CPU pipeline is preparing matmul-like operations for target-specific
-  instructions.
-- A backend needs masks for boundary tiles or predicated execution.
-
-You usually see it before:
-
-- `convert-vector-to-scf`
-- `convert-vector-to-llvm`
-- `convert-vector-to-gpu`
-- `convert-vector-to-arm-sme`
-- `convert-vector-to-spirv`
-- `convert-vector-to-xegpu`
-- `convert-vector-to-amx`
-
-A common beginner pipeline shape is:
-
-```text
-linalg / scf / tensor / memref
-  -> vectorize loops or structured ops
-  -> simplify vector shape, transfer, mask, contraction, and reduction forms
-  -> lower high-level vector ops to lower-level vector ops or loops
-  -> convert vector ops to LLVM, GPU, SPIR-V, Arm SME, XeGPU, or AMX
+```bash
+mlir-opt examples/tail.mlir \
+  --convert-vector-to-scf='full-unroll target-rank=0' --canonicalize
 ```
 
-## When To Use It
+In `@tail_sum` look for a zero-filled vector and insertions at
+positions 0 and 1. Only the transfers from positions 8 and 9
+remain in this build. The fixed buffer shape and constant starting
+position let the compiler decide which lanes exist. With an unknown
+length, the same work may require runtime conditions or masks.
 
-Use `vector` when the IR should expose lane-level computation while still
-remaining target-independent.
+This command deliberately requests a low target rank so the
+experiment exposes the lane decisions. It is not a recommendation
+to fully unroll every transfer in a production kernel. A target
+with masked loads can have a much better strategy.
 
-Good uses include:
+## Execute it and change one lane policy
 
-- Representing SIMD arithmetic before choosing exact LLVM operations.
-- Representing multi-dimensional tile fragments from `linalg`.
-- Representing full and partial vector transfers at tile boundaries.
-- Keeping masks explicit while deciding whether to use predication, scalar
-  control flow, or masked target operations.
-- Modeling contractions before selecting dot-product, outer-product, MMA, SME,
-  or AMX forms.
-- Expressing shuffles, transposes, interleaves, scans, and reductions in a form
-  rewrite patterns can still understand.
+```bash
+mlir-opt examples/tail.mlir \
+  --convert-vector-to-scf='full-unroll target-rank=0' --canonicalize \
+  --convert-vector-to-llvm --convert-to-llvm --reconcile-unrealized-casts |
+  mlir-runner -e main -entry-point-result=i32
+```
 
-Avoid using `vector` as a replacement for all loops. It is best when the
-compiler already knows the chunk size and wants vector-level semantics. If the
-program still needs arbitrary iteration, keep loops in `scf`, `affine`, `gpu`,
-or another control-flow dialect and use `vector` inside those loops.
+The result is 17. Change the padding constant from 0 to 1. The
+compiled program now returns 19. Both padded lanes participated in
+the reduction. The explicit vector conversion is important here:
+the generic LLVM conversion alone leaves transfer operations in
+this pipeline on the reference build.
 
-## Core Concepts
+The correct padding comes from the **consumer**. Zero is neutral
+for addition. One is neutral for multiplication. If the reduction
+takes the signed maximum of negative temperatures, padding with
+zero can make an invented lane win. Use a suitable minimum value
+or a reduction that properly excludes inactive lanes. For floating
+point, check the specific NaN and signed-zero rules too.
+
+## When does the vector become a register?
+
+`vector<4xi32>` gives the compiler four integer lanes. A target may
+place them in one register, split the operation, or turn parts of
+it into scalar instructions. A multidimensional `vector.contract`
+can retain the structure of a [matrix product](linalg.md) long
+enough for a target-specific lowering to recognize it.
+
+Prefer vector operations when lane relationships, masks, permutations
+and reductions are the information the next pass needs. Keep a
+tensor computation structured if you are still deciding **which**
+dimensions to vectorize. Move into target-specific operations when
+the selected hardware shape and constraints are known.
+
+## Core concepts
 
 ### Vector Types
 
@@ -174,7 +169,7 @@ The dialect has two styles:
 lanes are active. A passthrough value may provide results for inactive lanes
 when the masked operation supports it.
 
-### Contractions And Reductions
+### Contractions and Reductions
 
 The dialect distinguishes several levels of reduction-like work:
 
@@ -191,10 +186,13 @@ lowering form late.
 
 ## Operations
 
-The current Vector dialect in this LLVM checkout defines 39 generated
-operations.
+::: {.op-index dialect="vector"}
+:::
 
-### Shape, Construction, And Casting
+The 39 operations below cover vector values, transfers, reductions and
+ways to express parallel arithmetic.
+
+### Shape, Construction, and Casting
 
 `vector.broadcast`
 : Broadcasts a scalar or lower-rank vector to a larger vector shape.
@@ -293,7 +291,7 @@ operations.
 : Terminates regions owned by Vector dialect operations, especially
   `vector.mask`.
 
-### Memory And Tensor Access
+### Memory and Tensor Access
 
 `vector.load`
 : Reads an n-D slice of a memref into an n-D vector.
@@ -400,6 +398,8 @@ populate rewrite or conversion patterns.
 Conversion pattern hook:
 
 - `apply_conversion_patterns.vector.vector_to_llvm`
+- `apply_conversion_patterns.vector.linearize`
+- `apply_conversion_patterns.vector.linearize_type_converter`
 
 Rewrite pattern hooks:
 
@@ -412,7 +412,10 @@ Rewrite pattern hooks:
 - `apply_patterns.vector.lower_broadcast`
 - `apply_patterns.vector.lower_contraction`
 - `apply_patterns.vector.lower_create_mask`
-- `apply_patterns.vector.lower_masks`
+- `apply_patterns.vector.remove_masks_from_compute_ops`
+- `apply_patterns.vector.lower_step`
+- `apply_patterns.vector.lower_transpose_to_interleave`
+- `apply_patterns.vector.unroll_contract`
 - `apply_patterns.vector.lower_masked_transfers`
 - `apply_patterns.vector.materialize_masks`
 - `apply_patterns.vector.reorder_multi_reduction_dims`
@@ -442,7 +445,7 @@ The beginner takeaway is that Vector lowering is intentionally staged. A pass
 pipeline often applies several small vector rewrites before asking a target
 conversion pass to finish the job.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 ### To SCF
 
@@ -511,7 +514,7 @@ Important options:
 `convert-to-llvm` can also use the Vector dialect's conversion interface when
 the dialect is loaded with the generic conversion driver.
 
-### To GPU And NVGPU
+### To GPU and NVGPU
 
 `convert-vector-to-gpu` lowers selected vector operations toward GPU dialect
 matrix forms. With `use-nvgpu`, it can choose NVGPU operations instead of only
@@ -571,7 +574,7 @@ Trying to run a target conversion too early often leaves illegal Vector ops in
 the IR. That usually means the pipeline still needs a Vector rewrite pass or a
 target-specific preparation step.
 
-## Example IR
+## More examples
 
 ### Basic Vector Computation
 
@@ -589,7 +592,7 @@ This example starts with one scalar, broadcasts it to four lanes, computes a
 fused multiply-add, reduces the lanes, and broadcasts the scalar result back to
 a vector.
 
-### Transfer Read And Transfer Write
+### Transfer Read and Transfer Write
 
 ```mlir
 func.func @memory_ops(
@@ -640,38 +643,20 @@ func.func @multi_reduce(%v: vector<4x8xf32>) -> vector<4xf32> {
 
 This reduces dimension 1 of a `4x8` vector, producing one result per row.
 
-## Mental Model
+## Review a tail test
 
-Think of the `vector` dialect as a box of partially lowered computation.
+For a four-lane kernel, include lengths just below, equal to, and
+just above a multiple of four. A length of eight tests no padding.
+Nine exercises three padded lanes. Eleven exercises one. For a
+general loop, include length zero and check whether the transfer
+should execute at all.
 
-It is no longer just loops or tensors. The compiler has already decided to work
-on chunks of multiple elements at once.
+A mask and a padding value have different jobs. The mask tells the
+transfer which lanes to read. Padding tells downstream operations
+what excluded lanes contain. A later reduction can still observe
+those values unless it too accounts for the mask.
 
-It is also not final machine IR. The compiler has not yet decided whether a
-chunk becomes:
-
-- LLVM vector operations.
-- Scalar loops.
-- GPU MMA operations.
-- NVGPU operations.
-- Arm SME tiles.
-- SPIR-V vector operations.
-- XeGPU operations.
-- X86 AMX operations.
-
-The dialect keeps enough structure for good late decisions.
-
-For a beginner, the main question is:
-
-```text
-Is this vector op still describing useful structure,
-or is it ready to be lowered to the target?
-```
-
-If it still describes structure, use Vector rewrite passes. If it is ready for
-the target, use one of the conversion passes.
-
-## Gotchas
+## Common mistakes
 
 `vector.transfer_read` is not the same as `vector.load`.
 
@@ -715,31 +700,31 @@ and `convert-vector-to-amx` are not general "lower every vector op" passes. They
 look for patterns that match target-specific capabilities. Unsupported Vector
 ops need earlier canonicalization, lowering, or a different path.
 
-## Source Map
+## Source references
 
-Primary source files:
+- [`mlir/include/mlir/Dialect/Vector/IR/Vector.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Vector/IR/Vector.td)
+- [`mlir/include/mlir/Dialect/Vector/IR/VectorOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Vector/IR/VectorOps.td)
+- [`mlir/lib/Dialect/Vector/IR/VectorOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Vector/IR/VectorOps.cpp)
+- [`mlir/include/mlir/Dialect/Vector/Interfaces/MaskableOpInterface.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Vector/Interfaces/MaskableOpInterface.td)
+- [`mlir/include/mlir/Dialect/Vector/Interfaces/MaskingOpInterface.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Vector/Interfaces/MaskingOpInterface.td)
+- [`mlir/include/mlir/Dialect/Vector/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Vector/Transforms/Passes.td)
+- [`mlir/include/mlir/Dialect/Vector/Transforms/VectorTransformsBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Vector/Transforms/VectorTransformsBase.td)
+- [`mlir/include/mlir/Dialect/Vector/TransformOps/VectorTransformOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Vector/TransformOps/VectorTransformOps.td)
+- [`mlir/lib/Dialect/Vector/Transforms/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Vector/Transforms)
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td)
+- [`mlir/lib/Conversion/VectorToLLVM/ConvertVectorToLLVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/VectorToLLVM/ConvertVectorToLLVM.cpp)
+- [`mlir/lib/Conversion/VectorToSCF/VectorToSCF.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/VectorToSCF/VectorToSCF.cpp)
+- [`mlir/lib/Conversion/VectorToGPU/VectorToGPU.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/VectorToGPU/VectorToGPU.cpp)
+- [`mlir/lib/Conversion/VectorToArmSME/VectorToArmSME.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/VectorToArmSME/VectorToArmSME.cpp)
+- [`mlir/lib/Conversion/VectorToSPIRV/VectorToSPIRV.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/VectorToSPIRV/VectorToSPIRV.cpp)
+- [`mlir/lib/Conversion/VectorToXeGPU/VectorToXeGPU.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/VectorToXeGPU/VectorToXeGPU.cpp)
+- [`mlir/lib/Conversion/VectorToAMX/VectorToAMX.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/VectorToAMX/VectorToAMX.cpp)
 
-- `mlir/include/mlir/Dialect/Vector/IR/Vector.td`
-- `mlir/include/mlir/Dialect/Vector/IR/VectorOps.td`
-- `mlir/lib/Dialect/Vector/IR/VectorOps.cpp`
-- `mlir/include/mlir/Dialect/Vector/Interfaces/MaskableOpInterface.td`
-- `mlir/include/mlir/Dialect/Vector/Interfaces/MaskingOpInterface.td`
-- `mlir/include/mlir/Dialect/Vector/Transforms/Passes.td`
-- `mlir/include/mlir/Dialect/Vector/Transforms/VectorTransformsBase.td`
-- `mlir/include/mlir/Dialect/Vector/TransformOps/VectorTransformOps.td`
-- `mlir/lib/Dialect/Vector/Transforms/`
-- `mlir/include/mlir/Conversion/Passes.td`
-- `mlir/lib/Conversion/VectorToLLVM/ConvertVectorToLLVM.cpp`
-- `mlir/lib/Conversion/VectorToSCF/VectorToSCF.cpp`
-- `mlir/lib/Conversion/VectorToGPU/VectorToGPU.cpp`
-- `mlir/lib/Conversion/VectorToArmSME/VectorToArmSME.cpp`
-- `mlir/lib/Conversion/VectorToSPIRV/VectorToSPIRV.cpp`
-- `mlir/lib/Conversion/VectorToXeGPU/VectorToXeGPU.cpp`
-- `mlir/lib/Conversion/VectorToAMX/VectorToAMX.cpp`
+To generate the operation reference from an LLVM source tree, set
+`LLVM_BUILD` to its build directory and run this at the source root.
 
-Generated op documentation source:
-
-```text
-mlir-tblgen --gen-op-doc -dialect=vector \
+```bash
+mlir-tblgen --gen-op-doc -dialect=vector -I mlir/include \
+  -I "$LLVM_BUILD/tools/mlir/include" \
   mlir/include/mlir/Dialect/Vector/IR/VectorOps.td
 ```

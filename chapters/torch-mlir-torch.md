@@ -1,44 +1,88 @@
 # torch-mlir `torch` Dialect
 
-The torch-mlir `torch` dialect is the main bridge between PyTorch programs and MLIR. It represents PyTorch's TorchScript-level semantics inside MLIR so that a PyTorch model can be analyzed, normalized, and lowered using MLIR passes.
+Consider two lines of PyTorch:
 
-For a beginner, the useful mental model is this: the `torch` dialect is PyTorch before it has fully become normal compiler tensor IR. It still knows about Torch tensors, Torch scalar types, lists, tuples, dictionaries, `torch.nn.Module` objects, object attributes, control flow, ATen operators, and PyTorch-style mutation. Later passes gradually remove those features or translate them into lower-level dialects such as `arith`, `scf`, `tensor`, `linalg`, `tm_tensor`, `tosa`, `stablehlo`, or `ml_program`.
+```python
+y = torch.add(x, bias, alpha=2)
+x.add_(bias, alpha=2)
+```
 
-The local checkout defines 833 `torch` operations. Most of them are generated ATen operator overloads. The important lesson is not to memorize all of them, but to understand the role of the dialect: it keeps PyTorch meaning explicit long enough for torch-mlir to make careful lowering choices.
+Both lines can compute the same numbers. They do **not** have
+the same effect on a program. A second name referring to `x`
+sees the old data after the first line and the updated data after
+the second. Suppose a compiler translated both to a mathematical
+sum and kept only the new result. The second line doesn't even
+assign that result. Dead code elimination might delete the only
+write that another part of the program was counting on.
 
-## When The Torch Dialect Is Important
+This is one reason Torch-MLIR has a `torch` dialect before it
+has loops. The compiler needs a place to preserve the PyTorch
+operator overload, the distinction between mutation and new
+values, and sometimes an incomplete picture of the shape or
+element type. Proving when it can discard each of those details
+is part of compiling the model.
 
-The `torch` dialect is important whenever the compiler still needs PyTorch semantics. You will see it near the front of a torch-mlir pipeline, after import from TorchScript, FX, ExportedProgram, ONNX-fronted Torch paths, or other PyTorch-flavored sources.
+## One line, three decisions
 
-Use this dialect when you need to answer questions like:
+Here is the first line after the frontend has resolved the
+overload and made value semantics explicit. The file
+[scaled-bias.mlir](../examples/ecosystem/scaled-bias.mlir)
+is a complete function. Use `torch-mlir-opt`, not a stock
+`mlir-opt`, to read it.
 
-- Which PyTorch operator did this value come from?
-- Is this tensor still potentially mutable or aliased?
-- Are shapes, ranks, or dtypes still being inferred from Torch semantics?
-- Has object-oriented `torch.nn.Module` structure been flattened yet?
-- Has an in-place ATen operation been converted to a value-semantic form?
-- Is a control-flow operation still a Torch `prim` operation, or has it become `scf`?
-- Which backend conversion is expected to consume this operation?
+```mlir
+func.func @scaled_bias(%x: !torch.vtensor<[2,3],f32>,
+                       %b: !torch.vtensor<[3],f32>)
+    -> !torch.vtensor<[2,3],f32> {
+  %alpha = torch.constant.int 2
+  %r = torch.aten.add.Tensor %x, %b, %alpha :
+      !torch.vtensor<[2,3],f32>, !torch.vtensor<[3],f32>, !torch.int
+      -> !torch.vtensor<[2,3],f32>
+  return %r : !torch.vtensor<[2,3],f32>
+}
+```
 
-The dialect is especially important for debugging PyTorch model compilation. If a model fails to lower, the first useful question is often whether the failing operation is still a `torch.aten.*` op, an object-graph op, a Torch control-flow op, or already a lower-level MLIR op.
+Read the last part of `torch.aten.add.Tensor` first. `Tensor`
+selects an overload where the second operand is a tensor, not
+a Python scalar. The **third** operand is a scalar. It multiplies
+the second operand, not the first and not their sum. Finally,
+the two input ranks differ. Align their trailing dimensions:
+the vector has three columns but no row index, so every row
+uses the same vector.
 
-## Why It Is Needed
+With `x = [[1, 2, 3], [4, 5, 6]]` and `bias = [10, 20, 30]`,
+look at row 1, column 0. Its value is `4 + 2 * 10 = 24`.
+A result of 14 means the scale was lost. A result of 28
+suggests the scaling happened after the addition. Wrong results
+that vary by row can implicate the broadcast instead.
 
-PyTorch programs are not just tensor algebra. They can contain Python-like containers, optional values, module attributes, mutable tensors, in-place updates, object construction, dynamic control flow, symbolic shapes, dtype calculations, random-number behavior, and many ATen overloads with subtly different schemas.
+## Watch the implicit work appear
 
-Lowering that directly to low-level MLIR would either lose information or require every backend to understand PyTorch. The `torch` dialect gives torch-mlir a place to preserve PyTorch meaning while it simplifies the program.
+```bash
+torch-mlir-opt examples/ecosystem/scaled-bias.mlir \
+  --torch-backend-to-linalg-on-tensors-backend-pipeline
+```
 
-The dialect's own TableGen description says it maintains a fairly isomorphic representation with TorchScript and provides transforms that lower to the "Torch backend contract." That contract is the simplified form presented to later conversions. In that form, the TorchScript object graph has been flattened, most tensor operations use value semantics, operation variants have been reduced, and tensor sizes, ranks, and dtypes have been propagated as far as possible.
+The result has a [Linalg](linalg.md) region. Its scalar body
+contains a floating-point multiply and an add. Its indexing maps
+are equally significant: the input and output use `(i, j)`, while
+the bias uses only `(j)`. There is no need to allocate two
+identical copies of the bias. The shape rule has become an
+addressing rule.
 
-The implication is that `torch` is not the final destination. It is the normalization layer that makes PyTorch precise enough for compiler lowering.
+Now replace `add.Tensor` with `add_.Tensor` and change nothing
+else. The verifier rejects operand 0: the value tensor isn't a
+mutable Torch tensor. Changing only the spelling of the operation
+cannot establish an in-place update. A valid transformation must
+also preserve what every alias observes. Look for
+`torch-reduce-op-variants` and `torch-maximize-value-semantics`
+when investigating how a frontend handled that requirement.
 
-## Type Inventory
-
-The two most important tensor types are `!torch.tensor` and `!torch.vtensor`.
+## Shapes, element types and values
 
 `!torch.tensor` models a general PyTorch tensor. It can represent aliasing, mutation, and other behavior that does not fit pure SSA value semantics. If a value has this type, you should not assume that it behaves like a plain MLIR `tensor`.
 
-`!torch.vtensor` models a value-semantic Torch tensor. It carries the same kind of size and dtype information as `!torch.tensor`, but it promises that the tensor is being used in the value-semantic world. When its dtype is known, it can be converted to a builtin MLIR `tensor` type.
+`!torch.vtensor` models a value-semantic Torch tensor. It carries the same kind of size and dtype information as `!torch.tensor`, but later updates through other names cannot change the value. The ordinary backend path needs a known rank and a convertible element type. Individual dimensions can remain dynamic.
 
 Both tensor forms use Torch-style static information:
 
@@ -62,11 +106,18 @@ The dialect also defines scalar and object-like types:
 
 There is also an important argument attribute, `torch.type_bound`. It can be attached to function arguments to record a more precise Torch type bound. The `torch-adjust-calling-conventions` pass incorporates those bounds into function signatures when it normalizes public function conventions.
 
-## Operation Inventory
+## Operation reference
 
-The local `torch` dialect defines 833 operations. They fall into three broad groups.
+::: {.op-index dialect="torch"}
+:::
 
-First, there are 742 exact `torch.aten.*` overload operations. These represent PyTorch ATen operator schemas. After stripping overload suffixes, those 742 exact operation names correspond to 568 ATen operation families.
+This snapshot defines 859 operations. They fall into three broad groups.
+
+First, there are 749 exact `torch.aten.*` names. Grouping by
+the component immediately after `aten.` gives 574 families.
+The count keeps `absolute` and `absolute_` separate: mutation
+matters. It groups the overloads of `add` together without
+claiming they share a signature.
 
 Second, there are TorchScript and torch-mlir infrastructure operations. These cover module objects, class metadata, slots, globals, constants, control flow, container construction, value-semantics conversion, shape and dtype calculation, symbolic shapes, quantization helpers, and special frontend placeholders.
 
@@ -88,9 +139,9 @@ Reductions and statistics include `torch.aten.sum`, `torch.aten.mean`, `torch.at
 
 Neural-network and numerical families include convolution, pooling, normalization, dropout, softmax, log-softmax, losses, linear algebra, FFT, random-number operations, and quantized operators. Examples include `torch.aten.convolution`, `torch.aten.max_pool2d`, `torch.aten.avg_pool2d`, `torch.aten.batch_norm`, `torch.aten.layer_norm`, `torch.aten.softmax.int`, `torch.aten.log_softmax.int`, `torch.aten.mm`, `torch.aten.matmul`, `torch.aten.bmm`, `torch.aten.linalg_vector_norm`, and `torch.aten.scaled_dot_product_attention`.
 
-The beginner rule is to read the `aten` name as the PyTorch operation and the suffix as the overload. A conversion pass may support one overload but not another, so `torch.aten.add.Tensor` and `torch.aten.add.Scalar` are not interchangeable compiler facts.
+Read the `aten` name as the PyTorch operation and the suffix as the overload. A conversion pass may support one overload but not another, so `torch.aten.add.Tensor` and `torch.aten.add.Scalar` are not interchangeable compiler facts.
 
-### Module, Class, And Slot Operations
+### Module, Class, and Slot Operations
 
 These operations preserve TorchScript object structure before it is flattened:
 
@@ -117,7 +168,7 @@ Object graph lowering uses global slots:
 
 These operations are the intermediate form used after object graph globalizing begins. They let the compiler represent parameters and attributes as named global storage before later passes inline them, erase module initializers, or convert state into function arguments and constants.
 
-### Constants, Containers, And TorchScript Prim Ops
+### Constants, Containers, and TorchScript Prim Ops
 
 Constants are represented by:
 
@@ -176,7 +227,7 @@ Torch control flow uses:
 
 `torch.prim.If` is similar in spirit to `scf.if`, but it uses Torch boolean values and always carries TorchScript semantics. `torch.prim.Loop` combines loop-count and loop-condition behavior from TorchScript. The `convert-torch-to-scf` pass lowers these into standard MLIR structured control flow when the surrounding values are legal.
 
-### Value Semantics, Copies, And Type Refinement
+### Value Semantics, Copies, and Type Refinement
 
 These operations mark boundaries between Torch's mutable tensor world and MLIR's value world:
 
@@ -194,7 +245,7 @@ These operations mark boundaries between Torch's mutable tensor world and MLIR's
 
 `torch.operator` is an opaque fallback for an unregistered Torch JIT operator. It preserves the call structure when torch-mlir cannot give the operator a normal first-class op yet.
 
-### Shape, Dtype, Symbolic, And Primitive Helpers
+### Shape, Dtype, Symbolic, and Primitive Helpers
 
 Shape and dtype abstract-interpretation operations are:
 
@@ -225,7 +276,7 @@ Symbolic-shape operations are:
 
 These operations appear when the compiler is representing shape or dtype reasoning directly in the IR. `torch.shape.calculate` and `torch.dtype.calculate` are not ordinary runtime computation in the same sense as ATen tensor kernels; they are reified calculations used to explain or simplify inferred metadata.
 
-### Quantization, TorchVision, ONNX, And HOP Helpers
+### Quantization, TorchVision, ONNX, and HOP Helpers
 
 Quantization helpers include:
 
@@ -233,6 +284,17 @@ Quantization helpers include:
 - `torch.per_tensor_affine.create`
 - `torch.quantized.linear`
 - `torch.promote_dtypes`
+
+A decomposed quantization flow can expose all three steps:
+`torch.quantized_decomposed.choose_qparams.tensor`,
+`torch.quantized_decomposed.quantize_per_tensor` and
+`torch.quantized_decomposed.dequantize_per_tensor`. Before
+replacing a call, check the granularity. One scale for a tensor
+is not interchangeable with a scale for each channel, group
+or token. The `torch.torchao.choose_qparams_affine`,
+`torch.torchao.quantize_affine` and `torch.torchao.dequantize_affine`
+family also makes the parameters visible. Look at the operands,
+not just the verb in the name.
 
 TorchVision custom operations include:
 
@@ -310,44 +372,60 @@ The `torch` dialect has several direct conversion paths.
 
 `convert-torch-to-stablehlo` lowers supported Torch operations to StableHLO. It has options for static-shape behavior, index-width behavior, and non-finite constants. This path is important when torch-mlir is used as a PyTorch frontend for StableHLO-based compiler stacks.
 
-`convert-torch-conversion-to-mlprogram` is technically for the `torch_conversion` helper dialect rather than the main `torch` dialect, but it belongs to the same conversion layer. It converts torch-mlir's conversion support constructs into `ml_program` globals and related IR.
+`convert-torch-conversion-to-mlprogram` is technically for the `torch_c` helper dialect rather than the main `torch` dialect, but it belongs to the same conversion layer. It converts torch-mlir's conversion support constructs into `ml_program` globals and related IR.
 
-The beginner rule is that conversion passes are not all interchangeable. `convert-torch-to-linalg` is a general structured-tensor lowering path. `convert-torch-to-tmtensor` preserves some higher-level tensor algorithms. `convert-torch-to-stablehlo` and `convert-torch-to-tosa` target external ML operator sets. `convert-torch-to-arith`, `convert-torch-to-scf`, and `convert-torch-to-tensor` peel away specific standard pieces.
+## Three ways to carry the same computation
 
-## What It Implies
+Run these independently on the **original** value-semantic file:
 
-Seeing `torch.aten.*` means the compiler is still carrying a PyTorch operator schema. Check the exact overload suffix before assuming the semantics. An `aten` op may have a direct conversion, may require decomposition, or may be unsupported for the selected backend.
-
-Seeing `!torch.tensor` means aliasing or mutation may still matter. Seeing `!torch.vtensor` means the value-semantics pass has proven or enforced a cleaner SSA-like tensor interpretation.
-
-Seeing `torch.prim.*` means TorchScript structure is still present. `torch.prim.If` and `torch.prim.Loop` are not yet standard MLIR control flow. Container and object `prim` ops mean lists, tuples, dictionaries, or module attributes have not been fully simplified.
-
-Seeing `torch.global_slot.*` means object graph lowering has started but storage has not been fully inlined or erased.
-
-Seeing `torch.shape.calculate` or `torch.dtype.calculate` means shape or dtype abstract interpretation has been made explicit. These operations are compiler reasoning artifacts, not user-level model layers.
-
-Seeing `torch.copy.to_vtensor`, `torch.copy.to_tensor`, or `torch.overwrite.tensor.contents` means you are near the boundary between PyTorch mutation semantics and value-semantic tensor IR.
-
-## How To Read Torch IR
-
-Start with the operation namespace. `torch.aten` usually means a PyTorch tensor or scalar operator. `torch.prim` usually means TorchScript program structure. `torch.global_slot`, `torch.nn_module`, `torch.class_type`, `torch.method`, `torch.attr`, and `torch.slot` usually mean object graph or module metadata. `torch.shape`, `torch.dtype`, and `torch.symbolic_int` usually mean compiler-side reasoning about metadata.
-
-Next, inspect tensor types. If a tensor is `!torch.tensor<*,unk>`, very little is known. If it is `!torch.vtensor<[1,3,224,224],f32>`, the compiler knows value semantics, rank, sizes, and dtype.
-
-Then check whether the IR has reached the backend contract. A backend-contract-like program should have fewer object operations, fewer mutable tensor operations, more value-semantic tensors, and more refined ranks and dtypes.
-
-Finally, match unsupported operations to conversion paths. If an op is unsupported by `convert-torch-to-linalg`, it may need `torch-decompose-complex-ops`, `torch-reduce-op-variants`, `convert-torch-to-tmtensor`, or a backend-specific legality list.
-
-## Minimal Example
-
-This simplified fragment adds two value-semantic tensors with an ATen overload:
-
-```mlir
-%alpha = torch.constant.int 1
-%result = torch.aten.add.Tensor %lhs, %rhs, %alpha
-  : !torch.vtensor<[?,128],f32>, !torch.vtensor<[?,128],f32>, !torch.int
-    -> !torch.vtensor<[?,128],f32>
+```bash
+torch-mlir-opt examples/ecosystem/scaled-bias.mlir \
+  --torch-backend-to-stablehlo-backend-pipeline
+torch-mlir-opt examples/ecosystem/scaled-bias.mlir \
+  --torch-backend-to-tosa-backend-pipeline
 ```
 
-Read it as "call PyTorch's tensor overload of `aten.add` with alpha equal to 1." While it remains in the `torch` dialect, the compiler still knows this is PyTorch addition. After lowering, it may become `linalg`, `stablehlo`, `tosa`, or lower-level arithmetic depending on the chosen pipeline.
+In [StableHLO](stablehlo-stablehlo.md), find the conversion of
+the integer 2 to floating point, the scaling of the length-three
+vector, and `broadcast_in_dim` with `dims = [1]`. In
+[TOSA](tosa.md), find the reshape of the vector to `1x3`.
+The singleton first dimension lets the elementwise add broadcast
+over rows. Compare these with Linalg's missing row index.
+Looking for the same operation name in the three dumps would
+miss the connection.
 
+Here is one way to check all three results with an
+[IREE](iree-flow.md) build that includes the relevant input
+dialects and VMVX. Run the commands from the manual's root:
+
+```bash
+set -eo pipefail
+for target in linalg-on-tensors stablehlo tosa; do
+  torch-mlir-opt examples/ecosystem/scaled-bias.mlir \
+    --torch-backend-to-"$target"-backend-pipeline \
+    --mlir-print-op-generic |
+    iree-compile - --iree-hal-target-backends=vmvx -o "$target.vmfb"
+  iree-run-module --module="$target.vmfb" --device=local-task \
+    --function=scaled_bias --input='2x3xf32=1 2 3 4 5 6' \
+    --input='3xf32=10 20 30'
+done
+```
+
+All three should give `[21 42 63][24 45 66]`. The generic
+printer is deliberate. In the builds used here the TOSA producer
+printed `tosa.const_shape values(...)`, while the consumer expected
+a colon. Generic assembly bypassed that custom parser. It cannot
+repair a missing operation, an incompatible schema, or changed
+semantics. For a production pipeline align compiler revisions
+and test the results, not just whether the file parses.
+
+To see why a single conversion pass can leave Torch types
+behind, continue to [TorchConversion](torch-mlir-torch_c.md).
+
+## Sources and tests
+
+- [Dialect definitions](https://github.com/llvm/torch-mlir/blob/31c2d8c91f22d7f1e62b9d8dac2b0e67ad29d3b1/include/torch-mlir/Dialect/Torch/IR/TorchOps.td)
+- [ATen addition schemas, including the in-place variant](https://github.com/llvm/torch-mlir/blob/31c2d8c91f22d7f1e62b9d8dac2b0e67ad29d3b1/include/torch-mlir/Dialect/Torch/IR/GeneratedTorchOps.td#L3790)
+- [Conditions for replacing mutable tensors](https://github.com/llvm/torch-mlir/blob/31c2d8c91f22d7f1e62b9d8dac2b0e67ad29d3b1/lib/Dialect/Torch/Transforms/MaximizeValueSemantics.cpp)
+- [How the lowering applies alpha](https://github.com/llvm/torch-mlir/blob/31c2d8c91f22d7f1e62b9d8dac2b0e67ad29d3b1/lib/Conversion/TorchToLinalg/Uncategorized.cpp#L1165)
+- [Elementwise conversion tests](https://github.com/llvm/torch-mlir/blob/31c2d8c91f22d7f1e62b9d8dac2b0e67ad29d3b1/test/Conversion/TorchToLinalg/elementwise.mlir)

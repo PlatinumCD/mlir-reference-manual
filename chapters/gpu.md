@@ -1,88 +1,147 @@
 # `gpu` Dialect
 
-## Beginner Summary
+You have 130 counters to increment and choose blocks of 64 threads.
+Two blocks would miss two counters. Three blocks launch 192 threads.
+How do you stop the last 62 from writing past the end, and how do
+you know that none of the other threads wrote the same location
+twice?
 
-The `gpu` dialect is MLIR's target-independent model of GPU programming.
+The `gpu` dialect lets a compiler represent the distribution of work
+and the boundary between host code and a device kernel. It still
+leaves room for different target backends. To understand a launch,
+first assign a logical element to each thread. Only then consider
+the target instructions.
 
-It describes the ideas that most GPU systems share: kernels, grids, blocks,
-threads, subgroups, barriers, device memory operations, kernel launches, and
-separate device modules. It does not mean "CUDA only" or "ROCm only". Instead,
-it gives the compiler a common GPU layer that can later lower to target-specific
-dialects such as `nvvm`, `rocdl`, `spirv`, or `xevm`.
+## Trace the last block
 
-Think of it as the point where a compiler pipeline starts saying: this part of
-the program runs on an accelerator, this is the launch shape, these values are
-thread ids, and these operations need GPU synchronization or GPU runtime calls.
+In [launch.mlir](../examples/launch.mlir) assume the caller supplies
+a valid device-accessible buffer initialized with 130 counters.
+Memory space 1 is the convention used in this example; a target
+pipeline must interpret it appropriately. We are inspecting the
+kernel, not allocating device storage in this function.
 
-## Why This Dialect Exists
-
-GPU code is split across two worlds:
-
-- Host code decides what kernel to run and with what arguments.
-- Device code runs many work items in parallel.
-
-Without a common dialect, every frontend and every target would need to invent
-its own representation of launches, thread ids, barriers, GPU memory copies,
-and device modules. The `gpu` dialect provides that shared representation.
-
-It deliberately sits above vendor-specific details:
-
-- `gpu.thread_id x` means the current thread's x id, not a particular CUDA,
-  HIP, or SPIR-V builtin.
-- `gpu.launch_func` means launch this kernel, not a direct call to a specific
-  runtime API.
-- `gpu.module` holds device code before it is serialized to a target object.
-- `gpu.binary` holds serialized target objects after device compilation.
-
-This lets transformations optimize GPU-shaped IR before committing to one
-hardware backend.
-
-## When It Matters
-
-The `gpu` dialect matters in pipelines that lower parallel work to accelerators.
-
-It commonly appears after higher-level parallelism has been exposed from
-dialects such as `linalg`, `scf`, `affine`, or `vector`, and before the program
-is lowered to target-specific GPU IR.
-
-Typical pipeline shape:
-
-```text
-linalg/tensor/scf/vector
-  -> loop tiling, mapping, bufferization, vectorization
-  -> gpu.launch or gpu.func/gpu.module
-  -> gpu-kernel-outlining
-  -> convert-gpu-to-nvvm / convert-gpu-to-rocdl / convert-gpu-to-spirv
-  -> gpu-module-to-binary
-  -> gpu-to-llvm for host runtime calls
+```mlir
+module attributes {gpu.container_module} {
+  func.func @increment(%data: memref<130xi32, 1>) {
+    %one = arith.constant 1 : index
+    %groups = arith.constant 3 : index
+    %width = arith.constant 64 : index
+    gpu.launch blocks(%bx, %by, %bz) in
+                   (%gx = %groups, %gy = %one, %gz = %one)
+               threads(%tx, %ty, %tz) in
+                   (%sx = %width, %sy = %one, %sz = %one) {
+      %base = arith.muli %bx, %sx : index
+      %i = arith.addi %base, %tx : index
+      %n = arith.constant 130 : index
+      %inside = arith.cmpi ult, %i, %n : index
+      scf.if %inside {
+        %v = memref.load %data[%i] : memref<130xi32, 1>
+        %c = arith.constant 1 : i32
+        %next = arith.addi %v, %c : i32
+        memref.store %next, %data[%i] : memref<130xi32, 1>
+      }
+      gpu.terminator
+    }
+    return
+  }
+}
 ```
 
-It is also important for compiler debugging. If a launch shape, address space,
-barrier, or host/device boundary is wrong, the problem is often visible first in
-the `gpu` dialect.
+Read the six launch extents as `(3, 1, 1)` blocks and `(64, 1, 1)`
+threads per block. The x thread number starts again at zero in each
+block. Using `%tx` as the only subscript would make all three blocks
+compete over positions 0 through 63.
 
-## When To Use It
+Instead we multiply the block number by the actual block width
+`%sx` and add the local thread number. Trace the boundary.
 
-Use `gpu` when your compiler needs a portable GPU execution model.
+| Block x | Thread x | Computed index | Work |
+|---|---|---|---|
+| 0 | 63 | 63 | Increment element 63. |
+| 1 | 0 | 64 | Increment element 64. |
+| 2 | 0 | 128 | Increment element 128. |
+| 2 | 1 | 129 | Increment element 129. |
+| 2 | 2 | 130 | Skip the load and store. |
+| 2 | 63 | 191 | Skip the load and store. |
 
-Use it for:
+Every valid position has one owner: divide by 64 to obtain the
+block and use the remainder as the local thread number. That is
+why an ordinary load, addition and store suffice here. With
+several writers to the same counter, a bounds check alone would
+not prevent lost updates.
 
-- Representing kernels and kernel launches.
-- Mapping loops or `scf.forall` work to blocks, threads, warps, or lanes.
-- Expressing GPU builtins such as block ids, thread ids, subgroup ids, and
-  global ids.
-- Modeling device memory allocation, copy, memset, wait, and host registration.
-- Representing barriers, subgroup collectives, ballots, shuffles, and simple
-  matrix-fragment operations.
-- Separating host IR from device IR before target-specific lowering.
+## Separate the launch from the kernel
 
-Do not use it when you need a vendor intrinsic directly. Use `nvvm`, `nvgpu`,
-`rocdl`, `amdgpu`, `spirv`, `xegpu`, or `xevm` after the generic GPU structure
-has been chosen.
+```bash
+mlir-opt examples/launch.mlir --gpu-kernel-outlining
+```
 
-## Core Concepts
+You can inspect this transformation without running a GPU. Find
+two new places in the output.
 
-### Host And Device Split
+In the **host function**, `gpu.launch_func` refers to a nested
+symbol. The first name identifies the device module, the second
+the kernel in it. The six launch sizes remain with the launch.
+The buffer that the inline body used implicitly now appears in
+the kernel argument list.
+
+In the **device module**, a `gpu.func` marked `kernel` contains
+`gpu.block_id x`, `gpu.block_dim x` and `gpu.thread_id x`. These
+supply the quantities that used to be region arguments. Check
+that the comparison against 130 still dominates both memory
+operations. The launch terminator has become a kernel return.
+
+Outlining moved the code to a separately named operation. It did
+not compile a binary, copy the input to the device, launch any
+threads or prove that a chosen backend supports this program.
+
+## What belongs on each side?
+
+Host code must arrange storage, transfers, launch arguments,
+ordering and lifetime. Device code must use the correct address
+spaces and indexing rules. A complete pipeline may lower device
+operations through [NVVM](nvvm.md), [ROCDL](rocdl.md) or
+[SPIR-V](spirv.md), serialize the selected device representation
+and lower the host launch to runtime calls.
+
+Keep a target-independent launch while experimenting with
+distribution. Choose a vendor dialect when you need a hardware
+operation or constraint that cannot be described adequately by
+the generic launch. Do not assume a block width of 64 implies any
+particular subgroup width; these are different levels of the
+execution hierarchy.
+
+### When may the host read the result?
+
+[run-sequence.mlir](../examples/run-sequence.mlir) is a complete
+host and device program. Here the output has **128** slots and
+the device writes the slot numbers, so the host knows what every
+answer should be. Look at the scheduling before choosing a backend:
+
+```bash
+mlir-opt examples/run-sequence.mlir --gpu-async-region
+```
+
+Find the first `gpu.wait async`. Its result starts a chain of
+dependencies. The allocation produces both a buffer and a token.
+The fill consumes the token, the launch consumes the fill's token,
+and the copy back depends on the launch. The buffer says **where**
+the values live. The token says **when** the next operation can
+use them. Copying a buffer handle in the IR would not establish
+this order on the device.
+
+The final `gpu.wait` has no `async` keyword. Follow its position
+relative to the ordinary `scf.for` that checks the host array.
+Moving the loop above the wait could let the CPU inspect old
+values while the copy was still underway. A barrier *inside* the
+kernel cannot fix a missing dependency *on the host*.
+
+The [NVVM exercise](nvvm.md#run-and-check-the-kernel) runs this
+program and deliberately leaves one block's worth of work undone.
+
+## Core concepts
+
+### Host and Device Split
 
 Host-side IR contains operations such as `gpu.launch_func`, `gpu.alloc`,
 `gpu.memcpy`, `gpu.wait`, and `gpu.dealloc`. These operations describe runtime
@@ -106,7 +165,7 @@ The `gpu-kernel-outlining` pass turns `gpu.launch` regions into `gpu.module`
 and `gpu.func` definitions, then replaces the inline launch with
 `gpu.launch_func`.
 
-### Grid, Blocks, Threads, Clusters, And Subgroups
+### Grid, Blocks, Threads, Clusters, and Subgroups
 
 The dialect uses three dimensions: `x`, `y`, and `z`.
 
@@ -120,7 +179,7 @@ The dialect has builtin operations to read ids and sizes at each level:
 `gpu.block_id`, `gpu.thread_id`, `gpu.grid_dim`, `gpu.block_dim`,
 `gpu.global_id`, `gpu.subgroup_id`, `gpu.lane_id`, and related ops.
 
-### GPU Modules And Binaries
+### GPU Modules and Binaries
 
 `gpu.module` is a device compilation unit. It can contain GPU kernel functions
 and target attributes such as `#nvvm.target`, `#rocdl.target`, `#spirv.target`,
@@ -201,6 +260,9 @@ across a subgroup.
 
 ## Operations
 
+::: {.op-index dialect="gpu"}
+:::
+
 The dialect has 68 operations.
 
 ### Essential Beginner Operations
@@ -228,7 +290,7 @@ Most beginners should understand these first:
 | `gpu.wait` | Wait on GPU async tokens or produce a joined token. |
 | `gpu.binary` | Store serialized GPU object data. |
 
-### Program Structure And Launch Operations
+### Program Structure and Launch Operations
 
 | Operation | Purpose |
 | --- | --- |
@@ -269,7 +331,7 @@ Several of these ops accept an optional `upper_bound`. Bounds are useful to
 analyses, but they are also promises. If the runtime value exceeds the bound,
 the lowered program has undefined behavior.
 
-### Memory, Runtime, And Synchronization Operations
+### Memory, Runtime, and Synchronization Operations
 
 | Operation | Purpose |
 | --- | --- |
@@ -289,7 +351,7 @@ the lowered program has undefined behavior.
 `scope <cluster>` where supported. Named barriers require care: all relevant
 participants must reach the matching dynamic barrier instance.
 
-### Collective, Subgroup, And Lane Operations
+### Collective, Subgroup, and Lane Operations
 
 | Operation | Purpose |
 | --- | --- |
@@ -406,7 +468,6 @@ The GPU dialect also contributes Transform dialect operations:
 | `transform.gpu.map_nested_forall_to_threads` | Maps nested `scf.forall` work inside a `gpu.launch` to GPU threads. |
 | `transform.apply_patterns.gpu.gpu_rewrite_patterns` | Applies GPU rewrite patterns such as all-reduce/global-id/shuffle rewrites. |
 | `transform.apply_patterns.gpu.eliminate_barriers` | Applies barrier elimination patterns. |
-| `transform.apply_patterns.gpu.unroll_vectors_subgroup_mma` | Unrolls vector ops for a target subgroup MMA shape. |
 | `transform.apply_patterns.gpu.gpu_shuffle_to_amdgpu` | Promotes `gpu.shuffle` to AMDGPU-specific forms where possible. |
 | `transform.apply_conversion_patterns.gpu.gpu_to_nvvm` | Adds GPU-to-NVVM conversion patterns. |
 | `transform.apply_conversion_patterns.gpu.gpu_wmma_to_nvvm` | Adds GPU WMMA-to-NVVM conversion patterns. |
@@ -416,7 +477,7 @@ The GPU dialect also contributes Transform dialect operations:
 These are useful when a pipeline is driven by Transform dialect scripts instead
 of a fixed command-line pass sequence.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 ### Into `gpu`
 
@@ -434,7 +495,7 @@ The important beginner rule is: the compiler needs explicit parallel structure
 before it can produce useful GPU IR. A sequential loop does not magically become
 a GPU kernel unless a pass or transform maps its iteration space.
 
-### Out Of `gpu`
+### Out of `gpu`
 
 Common lowering paths out of `gpu` include:
 
@@ -456,15 +517,16 @@ There are two different lowering problems:
 
 Keeping those separate makes GPU pipelines easier to reason about.
 
-## Example IR
+## More examples
 
 ### Inline Launch
 
-This is the early, inline form. The kernel body lives inside the host function.
+This launch uses exactly one block of 128 threads for a 128-element
+buffer. Only under that mapping does `%tx` alone cover the array once.
 
 ```mlir
 module attributes {gpu.container_module} {
-  func.func @scale(%buffer: memref<?xf32, 1>, %factor: f32) {
+  func.func @scale(%buffer: memref<128xf32, 1>, %factor: f32) {
     %one = arith.constant 1 : index
     %block = arith.constant 128 : index
 
@@ -472,9 +534,9 @@ module attributes {gpu.container_module} {
                  (%grid_x = %one, %grid_y = %one, %grid_z = %one)
                threads(%tx, %ty, %tz) in
                  (%block_x = %block, %block_y = %one, %block_z = %one) {
-      %value = memref.load %buffer[%tx] : memref<?xf32, 1>
+      %value = memref.load %buffer[%tx] : memref<128xf32, 1>
       %scaled = arith.mulf %value, %factor : f32
-      memref.store %scaled, %buffer[%tx] : memref<?xf32, 1>
+      memref.store %scaled, %buffer[%tx] : memref<128xf32, 1>
       gpu.terminator
     }
 
@@ -486,7 +548,7 @@ module attributes {gpu.container_module} {
 The launch names `%bx`, `%by`, `%bz`, `%tx`, `%ty`, and `%tz` are region
 arguments with GPU meaning. They are not arbitrary loop variables.
 
-### Outlined Kernel And Launch Function
+### Outlined Kernel and Launch Function
 
 After outlining, device code is in a `gpu.module` and host code uses
 `gpu.launch_func`.
@@ -494,22 +556,22 @@ After outlining, device code is in a `gpu.module` and host code uses
 ```mlir
 module attributes {gpu.container_module} {
   gpu.module @kernels {
-    gpu.func @scale_kernel(%buffer: memref<?xf32, 1>, %factor: f32) kernel {
+    gpu.func @scale_kernel(%buffer: memref<128xf32, 1>, %factor: f32) kernel {
       %tid = gpu.thread_id x
-      %value = memref.load %buffer[%tid] : memref<?xf32, 1>
+      %value = memref.load %buffer[%tid] : memref<128xf32, 1>
       %scaled = arith.mulf %value, %factor : f32
-      memref.store %scaled, %buffer[%tid] : memref<?xf32, 1>
+      memref.store %scaled, %buffer[%tid] : memref<128xf32, 1>
       gpu.return
     }
   }
 
-  func.func @host(%buffer: memref<?xf32, 1>, %factor: f32) {
+  func.func @host(%buffer: memref<128xf32, 1>, %factor: f32) {
     %one = arith.constant 1 : index
     %block = arith.constant 128 : index
     gpu.launch_func @kernels::@scale_kernel
         blocks in (%one, %one, %one)
         threads in (%block, %one, %one)
-        args(%buffer : memref<?xf32, 1>, %factor : f32)
+        args(%buffer : memref<128xf32, 1>, %factor : f32)
     return
   }
 }
@@ -521,7 +583,9 @@ separately compiled kernel.
 ### GPU Memory Operations
 
 ```mlir
-func.func @copy_to_device(%src: memref<?xf32>, %n: index) {
+func.func @copy_to_device(%src: memref<?xf32>) {
+  %c0 = arith.constant 0 : index
+  %n = memref.dim %src, %c0 : memref<?xf32>
   %dst = gpu.alloc (%n) : memref<?xf32>
   gpu.memcpy %dst, %src : memref<?xf32>, memref<?xf32>
   gpu.dealloc %dst : memref<?xf32>
@@ -529,7 +593,8 @@ func.func @copy_to_device(%src: memref<?xf32>, %n: index) {
 }
 ```
 
-The async form adds `async` and `!gpu.async.token` dependencies. Without
+This example illustrates allocation and lifetime only. Insert device work
+before the release to use the copied data. The async form adds `async` and `!gpu.async.token` dependencies. Without
 `async`, the operation is modeled as blocking.
 
 ### Subgroup Communication
@@ -547,24 +612,26 @@ gpu.module @kernels {
 }
 ```
 
-This says "reduce and communicate inside a subgroup" without choosing the final
-NVVM, ROCDL, or SPIR-V instruction.
+This fragment illustrates communication for a target supporting width
+32. It discards the results. In a real kernel check `%valid` before using
+`%other`, and arrange for the computed value to reach a consumer.
 
-## Mental Model
+## A barrier changes the proof
 
-The `gpu` dialect is the compiler's portable GPU contract.
+Suppose each thread also contributes to a block-local result.
+Putting a whole-block barrier *inside* the bounds check is unsafe:
+only two threads enter that branch in the last block. Instead,
+arrange for every participant to reach the same barrier and
+have inactive lanes contribute a suitable neutral value where
+the algorithm requires one. Keep invalid memory accesses guarded.
 
-It answers four questions:
+A block barrier cannot establish that **other blocks** have
+finished. A second kernel with an explicit dependency is often
+a simpler way to separate a device-wide producer phase from its
+consumer. Trace that dependency through host-side async tokens
+before freeing the intermediate storage.
 
-- What code runs on the device?
-- How is the parallel work mapped to blocks, threads, clusters, and subgroups?
-- What synchronization and memory movement must the runtime perform?
-- Which target-specific lowering path will turn the device module into an
-  object the host can launch?
-
-Once you see those four pieces, most GPU IR becomes easier to read.
-
-## Gotchas
+## Common mistakes
 
 `gpu.launch` and `gpu.launch_func` are different stages. `gpu.launch` is an
 inline region form that is useful during transformation. `gpu.launch_func`
@@ -596,40 +663,40 @@ Subgroup and MMA ops are portable only at the MLIR abstraction level. Each
 backend still decides which shapes, element types, scopes, and instructions are
 actually legal.
 
-## Source Map
+## Source references
 
 Primary definitions:
 
-- `mlir/include/mlir/Dialect/GPU/IR/GPUBase.td`
-- `mlir/include/mlir/Dialect/GPU/IR/GPUOps.td`
-- `mlir/include/mlir/Dialect/GPU/IR/CompilationAttrs.td`
-- `mlir/include/mlir/Dialect/GPU/IR/GPUDeviceMappingAttr.td`
-- `mlir/include/mlir/Dialect/GPU/IR/ParallelLoopMapperAttr.td`
+- [`mlir/include/mlir/Dialect/GPU/IR/GPUBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/GPU/IR/GPUBase.td)
+- [`mlir/include/mlir/Dialect/GPU/IR/GPUOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/GPU/IR/GPUOps.td)
+- [`mlir/include/mlir/Dialect/GPU/IR/CompilationAttrs.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/GPU/IR/CompilationAttrs.td)
+- [`mlir/include/mlir/Dialect/GPU/IR/GPUDeviceMappingAttr.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/GPU/IR/GPUDeviceMappingAttr.td)
+- [`mlir/include/mlir/Dialect/GPU/IR/ParallelLoopMapperAttr.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/GPU/IR/ParallelLoopMapperAttr.td)
 
 Implementation:
 
-- `mlir/lib/Dialect/GPU/IR/GPUDialect.cpp`
-- `mlir/lib/Dialect/GPU/Transforms/`
-- `mlir/lib/Dialect/GPU/Pipelines/`
-- `mlir/lib/Dialect/GPU/TransformOps/`
+- [`mlir/lib/Dialect/GPU/IR/GPUDialect.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/GPU/IR/GPUDialect.cpp)
+- [`mlir/lib/Dialect/GPU/Transforms/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/GPU/Transforms)
+- [`mlir/lib/Dialect/GPU/Pipelines/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/GPU/Pipelines)
+- [`mlir/lib/Dialect/GPU/TransformOps/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/GPU/TransformOps)
 
 Passes and conversions:
 
-- `mlir/include/mlir/Dialect/GPU/Transforms/Passes.td`
-- `mlir/include/mlir/Dialect/GPU/TransformOps/GPUTransformOps.td`
-- `mlir/include/mlir/Conversion/Passes.td`
-- `mlir/lib/Conversion/GPUCommon/`
-- `mlir/lib/Conversion/GPUToNVVM/`
-- `mlir/lib/Conversion/GPUToROCDL/`
-- `mlir/lib/Conversion/GPUToSPIRV/`
-- `mlir/lib/Conversion/GPUToLLVMSPV/`
-- `mlir/lib/Conversion/SCFToGPU/`
-- `mlir/lib/Conversion/VectorToGPU/`
+- [`mlir/include/mlir/Dialect/GPU/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/GPU/Transforms/Passes.td)
+- [`mlir/include/mlir/Dialect/GPU/TransformOps/GPUTransformOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/GPU/TransformOps/GPUTransformOps.td)
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td)
+- [`mlir/lib/Conversion/GPUCommon/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/GPUCommon)
+- [`mlir/lib/Conversion/GPUToNVVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/GPUToNVVM)
+- [`mlir/lib/Conversion/GPUToROCDL/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/GPUToROCDL)
+- [`mlir/lib/Conversion/GPUToSPIRV/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/GPUToSPIRV)
+- [`mlir/lib/Conversion/GPUToLLVMSPV/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/GPUToLLVMSPV)
+- [`mlir/lib/Conversion/SCFToGPU/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/SCFToGPU)
+- [`mlir/lib/Conversion/VectorToGPU/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/VectorToGPU)
 
 Tests:
 
-- `mlir/test/Dialect/GPU/`
-- `mlir/test/Conversion/GPUCommon/`
-- `mlir/test/Conversion/GPUToNVVM/`
-- `mlir/test/Conversion/GPUToROCDL/`
-- `mlir/test/Conversion/GPUToSPIRV/`
+- [`mlir/test/Dialect/GPU/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/GPU)
+- [`mlir/test/Conversion/GPUCommon/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/GPUCommon)
+- [`mlir/test/Conversion/GPUToNVVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/GPUToNVVM)
+- [`mlir/test/Conversion/GPUToROCDL/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/GPUToROCDL)
+- [`mlir/test/Conversion/GPUToSPIRV/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/GPUToSPIRV)

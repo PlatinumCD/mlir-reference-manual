@@ -1,69 +1,112 @@
 # `ml_program` Dialect
 
-## Beginner Summary
+A model receives one measurement at a time. Each invocation should
+return both the previous measurement and the new one. The first
+call with 12 returns `(0, 12)`; the next call with 7 returns
+`(12, 7)`. A graph that only sees today's argument cannot recover
+yesterday's value without some additional input or stored state.
 
-The `ml_program` dialect provides structural IR for compiled machine-learning
-programs.
+The `ml_program` dialect lets an importer represent a **program
+around the tensor computation**. It has named globals, operations
+that read and update them, and ways to order those operations in
+a graph. A learned parameter that never changes and a measurement
+that changes at every call need different rules, even when both
+are tensors of the same type.
 
-It does not define tensor math operations like convolution, matmul, or
-activation functions. Instead, it defines program-level structure: functions,
-graph subgraphs, globals, global loads and stores, returns, outputs, and tokens
-for ordering side effects in graph regions.
+## Identify the three versions
 
-Think of it as a model/program container dialect for ML compiler pipelines.
+Open [state.mlir](../examples/state.mlir). We assume serial calls
+using the same program state and an independent input on each call.
 
-## Why This Dialect Exists
+```mlir
+module {
+  ml_program.global private mutable @last(dense<0> : tensor<i32>) : tensor<i32>
 
-ML frameworks often have concepts that are bigger than a single tensor
-operation:
+  func.func @record(%new: tensor<i32>) -> (i32, i32) {
+    %before = ml_program.global_load @last : tensor<i32>
+    %prev = tensor.extract %before[] : tensor<i32>
+    ml_program.global_store @last = %new : tensor<i32>
+    %after = ml_program.global_load @last : tensor<i32>
+    %now = tensor.extract %after[] : tensor<i32>
+    return %prev, %now : i32, i32
+  }
+}
+```
 
-- Program entry points.
-- Externally supplied constants or parameters.
-- Mutable model state.
-- Global tensors.
-- Graph-style regions where SSA dominance is different from ordinary CFG
-  regions.
-- Explicit ordering constraints for side effects inside graph regions.
+The initializer `dense<0>` supplies the starting value. The type
+`tensor<i32>` is a rank-zero tensor containing one integer. There
+are no coordinates to supply, which explains the empty brackets
+on `tensor.extract`.
 
-The `ml_program` dialect gives those concepts a common MLIR representation
-without baking in TensorFlow, PyTorch, JAX, or another frontend's exact
-semantics.
+Trace the first call. The global initially contains zero. The
+load and extract obtain the ordinary integer zero before the
+store. The store updates the global to the tensor containing 12.
+The second load sees that update. The function returns two scalars.
+On the next call, the state left by the first invocation supplies
+the first result. The three states across these two calls are
+0, then 12, then 7.
 
-The dialect source describes it as structural operations and types for defining
-a compiled machine-learning program. It also notes that the dialect is under
-active development, so users should treat it as less stable than older core
-dialects.
+Notice that the function uses `func.func` rather than
+`ml_program.func`. A dialect can contribute useful state operations
+to an existing function representation. You don't have to migrate
+every enclosing operation to start modeling globals.
 
-## When It Matters
+## Which load is redundant?
 
-`ml_program` matters when the compiler needs to preserve model-level structure:
+```bash
+mlir-opt examples/state.mlir --mlprogram-pipeline-globals
+```
 
-- Frontends importing ML programs with global parameters or state.
-- Pipelines that need module-level tensors or external weights.
-- Graph import paths where ordering is not implicit in block order.
-- ML runtime integration where some values are resolved externally.
-- Bufferization of global tensor state into `memref.global`.
+In the output the first load still reads `@last`. The extract
+after the store now uses `%new` directly. No other operation can
+have overwritten `@last` between the store and that second read.
+The pass knows the last value stored there, so it can forward the
+value rather than read it back.
 
-It is less important in a low-level loop pipeline that has already erased all
-model-level structure.
+Reusing the **first** load instead would return `(0, 0)` on the
+first call. Removing the store would let the first call return the
+right pair but make the *next* one return `(0, 7)`. This is why a
+test of a stateful optimization needs a sequence of calls. A
+single output check can miss a lost effect entirely.
 
-## When To Use It
+## Inspect the storage decision
 
-Use `ml_program` when you need program structure for an ML model but do not want
-to define a full frontend-specific dialect.
+```bash
+mlir-opt examples/state.mlir --mlprogram-pipeline-globals \
+  --one-shot-bufferize='bufferize-function-boundaries' \
+  --buffer-deallocation-pipeline --canonicalize
+```
 
-Use it for:
+The global becomes a `memref.global`. Locate `memref.get_global`
+and the scalar load from it before the update. In this build the
+new data travels through a temporary allocation and copies into
+the global. The final scalar can be read from the input buffer.
+The temporary is deallocated, but the global survives. Keeping the
+old value as a scalar before the write made its lifetime clear.
 
-- ML entry-point functions.
-- Graph-like callable regions.
-- Immutable and mutable global values.
-- Externally resolved global contents.
-- Ordered global loads/stores inside graph regions.
+A different storage policy could eliminate some movement. It must
+still preserve what the next invocation sees. In particular, a
+reference into a mutable buffer is not automatically an independent
+snapshot of its old contents. See the [memory effects example](terminology/memory-effects.md)
+for the same issue with explicit aliases.
 
-Do not use it for the math inside the model. Use dialects such as `linalg`,
-`tensor`, `tosa`, `arith`, or frontend-specific dialects for computation.
+## Would an extra argument be easier?
 
-## Core Concepts
+If each caller owns an independent stream of measurements, passing
+state in and out explicitly can be a better interface. It makes
+two streams independent by construction and lets a caller decide
+where to store the returned state. A global is useful when the
+model's contract really includes a shared named parameter or state
+that persists between invocations.
+
+For a read-only parameter, use an immutable global and
+`ml_program.global_load_const`. For a mutable one, preserve
+ordering. Ordinary global stores do not supply atomicity or a
+cross-thread synchronization protocol. In a graph region, the
+token dependencies below express the required order within the
+graph. They do not by themselves serialize independent callers.
+
+## Core concepts
 
 ### SSACFG Functions
 
@@ -103,6 +146,9 @@ tokens so dependencies are explicit.
 
 ## Operations
 
+::: {.op-index dialect="ml_program"}
+:::
+
 The dialect has 11 operations.
 
 | Operation | Purpose |
@@ -119,7 +165,7 @@ The dialect has 11 operations.
 | `ml_program.global_store_graph` | Token-ordered store to a mutable global in graph regions. |
 | `ml_program.token` | Produces a token for graph-side-effect ordering. |
 
-### Function And Subgraph Ops
+### Function and Subgraph Ops
 
 `ml_program.func` and `ml_program.subgraph` both implement function-like
 interfaces and are symbols.
@@ -155,7 +201,7 @@ Graph regions.
 The graph forms consume zero or more tokens and produce a token. This makes
 ordering dependencies explicit.
 
-## Types And Attributes
+## Types and Attributes
 
 | Name | Kind | Meaning |
 | --- | --- | --- |
@@ -171,13 +217,7 @@ ml_program.global private mutable @weights(#ml_program.extern : tensor<4xi32>)
 
 ## Transformations
 
-The dialect defines one dedicated pass:
-
-```text
--mlprogram-pipeline-globals
-```
-
-This pass optimizes `ml_program` global loads and stores. It can remove
+`mlprogram-pipeline-globals` optimizes `ml_program` global loads and stores. It can remove
 redundant loads and stores when the value is already known in IR. The pass is
 designed to handle nested regions and function calls safely.
 
@@ -189,12 +229,9 @@ Common effects include:
 - Preserving correctness when an intervening region or call may affect global
   state.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
-`ml_program` does not have a broad "convert-ml-program-to-X" pass in this
-checkout.
-
-The important lowering path is through One-Shot Bufferize. The dialect provides
+For tensor globals, start with One-Shot Bufferize. The dialect provides
 bufferization interface implementations so tensor globals can lower toward
 memref globals and accesses:
 
@@ -212,13 +249,13 @@ ml_program.global_store
 The exact IR depends on tensor shape, read/write conflicts, and the surrounding
 bufferization analysis.
 
-## Example IR
+## More examples
 
-### Globals And SSACFG Functions
+### Globals and SSACFG Functions
 
 ```mlir
 ml_program.global private @weights(dense<4> : tensor<4xi32>) : tensor<4xi32>
-ml_program.global private mutable @state : tensor<?xi32>
+ml_program.global private mutable @state(dense<0> : tensor<4xi32>) : tensor<4xi32>
 
 ml_program.func @read_weights() -> tensor<4xi32> {
   %w = ml_program.global_load_const @weights : tensor<4xi32>
@@ -226,8 +263,8 @@ ml_program.func @read_weights() -> tensor<4xi32> {
 }
 
 ml_program.func @round_trip_state() {
-  %s = ml_program.global_load @state : tensor<?xi32>
-  ml_program.global_store @state = %s : tensor<?xi32>
+  %s = ml_program.global_load @state : tensor<4xi32>
+  ml_program.global_store @state = %s : tensor<4xi32>
   ml_program.return
 }
 ```
@@ -235,7 +272,7 @@ ml_program.func @round_trip_state() {
 `@weights` is immutable and can be loaded with `global_load_const`. `@state` is
 mutable and must use the side-effecting load/store ops.
 
-### Graph Subgraph With Tokens
+### Graph Subgraph with Tokens
 
 ```mlir
 ml_program.global private mutable @state(dense<0> : tensor<i64>) : tensor<i64>
@@ -263,8 +300,7 @@ ml_program.global private mutable @state(dense<4> : tensor<4xi32>)
 func.func @global_double_load() {
   %0 = ml_program.global_load @state : tensor<4xi32>
   %1 = ml_program.global_load @state : tensor<4xi32>
-  %2 = "test.combine"(%0, %1)
-    : (tensor<4xi32>, tensor<4xi32>) -> tensor<4xi32>
+  %2 = arith.addi %0, %1 : tensor<4xi32>
   ml_program.global_store @state = %2 : tensor<4xi32>
   return
 }
@@ -273,19 +309,21 @@ func.func @global_double_load() {
 After the pass, the second load can be replaced by the first load if nothing in
 between may overwrite the global.
 
-## Mental Model
+## Read a token as an ordering edge
 
-Think of `ml_program` as the model shell around tensor computation:
+In `@ordered_state` above, `%v` is the data and `%t1` is evidence
+that the load precedes the dependent store. The store's result
+`%t2` gives a later graph operation something to depend on even
+though the store itself has no new tensor to return.
 
-1. Globals represent weights, parameters, or state.
-2. Functions and subgraphs represent callable model entry points.
-3. Loads and stores connect computation to global model state.
-4. Tokens make graph-side effects explicit.
-5. Bufferization later maps tensor globals and global accesses to memory.
+Suppose the store instead writes a constant that has no data
+dependence on the load. A data-only graph could no longer tell
+which access must happen first. Keeping the token edge preserves
+the intended ordering. This is the reason the graph operations
+have more than just the ordinary tensor operands.
 
-## Gotchas
+## Common mistakes
 
-- The dialect is explicitly under active development.
 - `ml_program.func` and `ml_program.subgraph` are both callable, but their
   region kinds differ.
 - `ml_program.global_load_const` is only legal for immutable globals.
@@ -297,23 +335,23 @@ Think of `ml_program` as the model shell around tensor computation:
 - One-Shot Bufferize can lower MLProgram tensor globals, but this relies on
   bufferization interface models being registered.
 
-## Source Map
+## Source references
 
 Important source files in the LLVM tree:
 
-- `mlir/include/mlir/Dialect/MLProgram/IR/MLProgramBase.td` defines the dialect.
-- `mlir/include/mlir/Dialect/MLProgram/IR/MLProgramOps.td` defines the 11 ops.
-- `mlir/include/mlir/Dialect/MLProgram/IR/MLProgramTypes.td` defines
+- [`mlir/include/mlir/Dialect/MLProgram/IR/MLProgramBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/MLProgram/IR/MLProgramBase.td) defines the dialect.
+- [`mlir/include/mlir/Dialect/MLProgram/IR/MLProgramOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/MLProgram/IR/MLProgramOps.td) defines the 11 ops.
+- [`mlir/include/mlir/Dialect/MLProgram/IR/MLProgramTypes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/MLProgram/IR/MLProgramTypes.td) defines
   `!ml_program.token`.
-- `mlir/include/mlir/Dialect/MLProgram/IR/MLProgramAttributes.td` defines
+- [`mlir/include/mlir/Dialect/MLProgram/IR/MLProgramAttributes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/MLProgram/IR/MLProgramAttributes.td) defines
   `#ml_program.extern`.
-- `mlir/lib/Dialect/MLProgram/IR/MLProgramOps.cpp` implements custom parsing,
+- [`mlir/lib/Dialect/MLProgram/IR/MLProgramOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/MLProgram/IR/MLProgramOps.cpp) implements custom parsing,
   printing, and verification.
-- `mlir/include/mlir/Dialect/MLProgram/Transforms/Passes.td` declares
+- [`mlir/include/mlir/Dialect/MLProgram/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/MLProgram/Transforms/Passes.td) declares
   `mlprogram-pipeline-globals`.
-- `mlir/lib/Dialect/MLProgram/Transforms/PipelineGlobalOps.cpp` implements the
+- [`mlir/lib/Dialect/MLProgram/Transforms/PipelineGlobalOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/MLProgram/Transforms/PipelineGlobalOps.cpp) implements the
   global load/store optimization pass.
-- `mlir/lib/Dialect/MLProgram/Transforms/BufferizableOpInterfaceImpl.cpp`
+- [`mlir/lib/Dialect/MLProgram/Transforms/BufferizableOpInterfaceImpl.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/MLProgram/Transforms/BufferizableOpInterfaceImpl.cpp)
   implements One-Shot Bufferize integration.
-- `mlir/test/Dialect/MLProgram/` contains parser, verifier, pipeline, and
+- [`mlir/test/Dialect/MLProgram/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/MLProgram) contains parser, verifier, pipeline, and
   bufferization tests.

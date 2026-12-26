@@ -1,68 +1,77 @@
 # `pdl_interp` Dialect
 
-## Beginner Summary
+Two additions reach the optimizer. Both have the right name, two
+operands and one result, yet only one changes. Where did the other
+one stop matching? If you can read a control-flow graph you can
+answer this without stepping through the interpreter in a debugger.
 
-The `pdl_interp` dialect is the executable form of PDL patterns.
+The [PDL chapter](pdl.md) described a rule that changes
+`arith.addi %x, %x : i32` into a left shift by one. PDLInterp makes
+the *procedure for deciding* whether that rule applies explicit.
+It runs on compiler objects. A branch in its matcher is a decision
+the optimizer takes while inspecting an instruction, not a branch
+that the user's program has to execute every time it adds numbers.
 
-PDL lets compiler developers describe rewrites in a declarative, pattern-shaped
-IR. `pdl_interp` lowers those patterns into smaller interpreter operations that
-can be compiled into MLIR's pattern bytecode. A beginner should think of it as
-the "compiled pattern program" that MLIR runs when applying PDL rewrite
-patterns.
+## Trace one success and two failures
 
-Most users do not write `pdl_interp` by hand. They write PDL, C++ rewrite
-patterns, or Transform dialect scripts. `pdl_interp` matters when you want to
-understand how PDL is executed, why pattern matching can be optimized, and how
-declarative rewrites become real matcher and rewriter code.
+Compile [the doubling rule](../examples/double.mlir), without any
+input arithmetic to optimize:
 
-## Why This Dialect Exists
+```bash
+mlir-opt examples/double.mlir --convert-pdl-to-pdl-interp
+```
 
-PDL is intentionally high level. It describes ideas such as "match an operation
-with this name", "check this operand type", and "rewrite the root operation".
-That form is pleasant for humans and tools, but it is not the most direct form
-for an interpreter.
+There are two places to read. Start in `@matcher`. Follow the
+successor after each arrow, not the next printed line. The first
+block printed after the entry in this build is the *failure* path.
+The useful middle of the output looks like this:
 
-`pdl_interp` exists to make PDL execution explicit:
+```mlir
+^bb4:
+  %0 = pdl_interp.get_operand 0 of %arg0
+  pdl_interp.is_not_null %0 : !pdl.value -> ^bb5, ^bb1
+^bb5:
+  %1 = pdl_interp.get_operand 1 of %arg0
+  pdl_interp.are_equal %0, %1 : !pdl.value -> ^bb6, ^bb1
+```
 
-- It separates matching from rewriting.
-- It turns high-level PDL constraints into explicit predicate checks.
-- It uses branches, switches, and loops to encode matcher control flow.
-- It records successful matches with enough metadata to invoke the right
-  rewriter later.
-- It gives MLIR's rewrite engine a compact form that can be compiled into
-  pattern bytecode.
+Here `%arg0` refers to the candidate addition. In the original
+function the candidate's first operand might *also* print as
+`%arg0`. They live in different functions, in different programs.
+The first is a handle to an instruction; the second is data that
+will reach the instruction at runtime.
 
-The source dialect summary calls it an "Interpreted pattern execution dialect".
-That phrase is literal: the dialect is built for running patterns.
+| Candidate | Last decisive check | Outcome |
+|---|---|---|
+| `addi %a, %a : i32` | Operand and result types agree after the `i32` check | Record `@double` |
+| `addi %a, %b : i32`, distinct arguments | `are_equal` on `!pdl.value` is false | Leave via `^bb1` |
+| `addi %a, %a : i64` | `check_type` fails even though operand identity passed | Leave via `^bb1` |
 
-## When It Matters
+If a caller passes the number 7 twice, two distinct block arguments
+remain distinct. There is no runtime comparison. An earlier
+optimization might expose identity by replacing one operand with
+the other, which explains why changing pass order can change which
+patterns fire.
 
-`pdl_interp` matters when you are studying or debugging:
+## A match is an offer, not a mutation
 
-- PDL pattern lowering.
-- Pattern bytecode generation.
-- Why a PDL pattern matches or does not match.
-- How native constraints and native rewrites connect to PDL.
-- Multi-root or multi-operation patterns.
-- Pattern benefit, root operation selection, and generated operation metadata.
+A successful path ends in `record_match` with the symbol
+`@rewriters::@double`, the bindings needed later and a benefit. It
+can still branch back to a block containing `finalize`. That is not
+a failed rewrite. This invocation has finished *looking*; it may
+have recorded zero, one or several candidates. A driver can choose
+among applicable rules without an early match destroying the very
+instruction a later rule needs to inspect.
 
-It is especially important if you are implementing infrastructure around
-`RewritePatternSet`, `FrozenRewritePatternSet`, or tools that generate PDL
-patterns.
+Now find `@double` under `module @rewriters`. The parameter order
+comes from the recorded bindings: the value to shift, then the root
+to replace. The new constant is created here, **after** selection.
+A thousand failed matches therefore need not insert and then erase
+a thousand constants. The new shift supplies results; the old add
+is the target of `replace`. Keep those roles separate when reading
+the operations below.
 
-## When To Use It
-
-Use `pdl_interp` directly when:
-
-- You are testing PDL interpreter internals.
-- You are reading the output of `-convert-pdl-to-pdl-interp`.
-- You are debugging the lowering of a PDL pattern.
-- You are working on MLIR's rewrite infrastructure.
-
-Do not usually use it as the authoring dialect for compiler rewrites. For normal
-work, write patterns in PDL or C++, then let MLIR lower PDL into `pdl_interp`.
-
-## Core Concepts
+## Core concepts
 
 ### Matcher Function
 
@@ -112,9 +121,12 @@ be passed into the rewriter.
 
 ## Operations
 
+::: {.op-index dialect="pdl_interp"}
+:::
+
 The dialect has 39 operations.
 
-### Function And Control Operations
+### Function and Control Operations
 
 | Operation | Meaning |
 | --- | --- |
@@ -125,7 +137,7 @@ The dialect has 39 operations.
 | `pdl_interp.continue` | Continues the nearest `pdl_interp.foreach` loop. |
 | `pdl_interp.record_match` | Records a successful pattern match and its rewriter metadata. |
 
-### Predicate And Check Operations
+### Predicate and Check Operations
 
 | Operation | Meaning |
 | --- | --- |
@@ -173,7 +185,7 @@ These operations navigate the IR being matched. They are the interpreter-level
 equivalent of calling APIs such as `Operation::getOperand`,
 `Operation::getResult`, `Value::getDefiningOp`, and `Value::getUsers`.
 
-### Rewrite And Construction Operations
+### Rewrite and Construction Operations
 
 | Operation | Meaning |
 | --- | --- |
@@ -216,7 +228,7 @@ Inside the rewrite engine, `FrozenRewritePatternSet` can lower PDL patterns with
 the `convert-pdl-to-pdl-interp` pass and then build a `PDLByteCode` object from
 the resulting module.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 ### Main Pass
 
@@ -244,7 +256,7 @@ pdl.pattern
 `pdl_interp` is usually not lowered to LLVM IR, SPIR-V, or another target
 dialect. It is consumed by MLIR's rewrite infrastructure.
 
-### What Gets Lowered From PDL
+### What Gets Lowered from PDL
 
 Common PDL constructs lower as follows:
 
@@ -259,12 +271,15 @@ Common PDL constructs lower as follows:
 | PDL rewrite region | `pdl_interp.create_operation`, `pdl_interp.erase`, `pdl_interp.replace`, and helpers |
 | Successful pattern | `pdl_interp.record_match` |
 
-## Example IR
+## More examples
 
-### A Small Matcher And Rewriter
+### A Small Matcher and Rewriter
 
 This example matches a root operation named `foo.op` with zero operands. On
-success, it records a match that invokes `@rewriters::@rewrite`.
+success it records a candidate for `@rewriters::@rewrite`. Assume
+`foo.op` is a dispensable marker with no results or effects. Zero operands
+alone would not justify erasing, for example, an operation that reads a
+clock and logs a timestamp.
 
 ```mlir
 module {
@@ -295,25 +310,27 @@ The key point is that the matcher does not erase `%root` directly. It records a
 match. The rewriter function performs the erase after the rewrite engine chooses
 that match.
 
-### Creating And Replacing Operations
+### Creating and Replacing Operations
 
 ```mlir
 module {
-  pdl_interp.func @rewriter(%input: !pdl.value,
+  pdl_interp.func @rewriter(%root: !pdl.operation,
+                            %input: !pdl.value,
                             %attribute: !pdl.attribute,
                             %type: !pdl.type) {
     %created = pdl_interp.create_operation "foo.op"(%input : !pdl.value)
       {"attr" = %attribute} -> (%type : !pdl.type)
     %result = pdl_interp.get_result 0 of %created
-    pdl_interp.replace %created with (%result : !pdl.value)
+    pdl_interp.replace %root with (%result : !pdl.value)
     pdl_interp.finalize
   }
 }
 ```
 
-This shows how construction and replacement are expressed with PDL handles. In
-real generated code, the replaced operation is usually the matched root, not the
-newly created operation in the same snippet.
+Here the caller must have established that `%root` has one result of
+the given type and the replacement preserves its meaning. Replacing
+`%created` with its own result would leave users referring to a result
+of an operation about to be erased.
 
 ### Iterating Over Users
 
@@ -335,7 +352,7 @@ module {
 `foreach` is useful for patterns that need to look away from a single root and
 inspect related operations.
 
-### Dispatching On Operation Name
+### Dispatching on Operation Name
 
 ```mlir
 module {
@@ -357,23 +374,27 @@ module {
 This is the compact form of several operation-name checks sharing the same
 queried root.
 
-## Mental Model
+## Diagnose a rule that is too general
 
-Think of PDLInterp as a small instruction set for pattern matching:
+In a scratch copy of `double.mlir`, bind a second operand with
+`%y = pdl.operand : %t`, then change the root's operand list to
+`(%x, %y : !pdl.value, !pdl.value)`. Do **not** use that rule on
+real code: its rewrite still doubles `%x`, which is wrong when the
+inputs differ. Compile only the matcher.
 
-1. Start with a candidate operation.
-2. Query facts from that operation and nearby IR.
-3. Branch based on names, counts, types, attributes, equality, and native
-   constraints.
-4. Record every successful pattern match.
-5. Later, invoke the recorded rewriter to create, erase, replace, or call
-   native rewrite code.
+Look for the loss of the `are_equal` check **on values**. You
+may still see equality checks on types. Searching the text for
+`are_equal` alone would miss the bug. Restore the shared binding
+and check the two-result function in
+[patterns.mlir](../examples/patterns.mlir).
 
-That mental model explains why the dialect has many operations that look like
-basic C++ rewrite APIs. The dialect is not modeling the user's program. It is
-modeling the pattern engine's work.
+For a rule set rather than one rule, expect shared predicates,
+switches and different block numbers. Test for the behavior on a
+case that must pass and a nearby case that must fail. Depending on
+the exact printed order of the predicates turns a harmless change
+in matcher planning into a failing test.
 
-## Gotchas
+## Common mistakes
 
 - `pdl_interp` is internal-facing. If you are just writing a compiler rewrite,
   start with PDL or C++ patterns.
@@ -391,24 +412,24 @@ modeling the pattern engine's work.
   `!pdl.value`, `!pdl.type`, `!pdl.attribute`, and `!pdl.range<...>` is
   necessary before reading complex examples.
 
-## Source Map
+## Source references
 
 Important source files in the LLVM tree:
 
-- `mlir/include/mlir/Dialect/PDLInterp/IR/PDLInterpOps.td` defines the dialect
+- [`mlir/include/mlir/Dialect/PDLInterp/IR/PDLInterpOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/PDLInterp/IR/PDLInterpOps.td) defines the dialect
   and all operations.
-- `mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp` implements parsing, printing,
+- [`mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp) implements parsing, printing,
   verification, and helpers.
-- `mlir/include/mlir/Conversion/Passes.td` declares
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td) declares
   `convert-pdl-to-pdl-interp`.
-- `mlir/lib/Conversion/PDLToPDLInterp/PDLToPDLInterp.cpp` lowers PDL patterns
+- [`mlir/lib/Conversion/PDLToPDLInterp/PDLToPDLInterp.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/PDLToPDLInterp/PDLToPDLInterp.cpp) lowers PDL patterns
   into `pdl_interp`.
 - `mlir/lib/Conversion/PDLToPDLInterp/Predicate*.{h,cpp}` and
   `RootOrdering.*` support matcher planning and predicate ordering.
-- `mlir/lib/Rewrite/FrozenRewritePatternSet.cpp` shows how PDL patterns are
+- [`mlir/lib/Rewrite/FrozenRewritePatternSet.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Rewrite/FrozenRewritePatternSet.cpp) shows how PDL patterns are
   lowered before bytecode construction.
-- `mlir/lib/Rewrite/ByteCode.cpp` consumes `pdl_interp` operations and builds
+- [`mlir/lib/Rewrite/ByteCode.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Rewrite/ByteCode.cpp) consumes `pdl_interp` operations and builds
   the bytecode interpreter program.
-- `mlir/test/Dialect/PDLInterp/ops.mlir` contains parser and printer examples.
-- `mlir/test/Conversion/PDLToPDLInterp/` contains examples of PDL lowering into
+- [`mlir/test/Dialect/PDLInterp/ops.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/PDLInterp/ops.mlir) contains parser and printer examples.
+- [`mlir/test/Conversion/PDLToPDLInterp/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/PDLToPDLInterp) contains examples of PDL lowering into
   `pdl_interp`.

@@ -1,61 +1,108 @@
 # `sparse_tensor` Dialect
 
-## Beginner Summary
+A matrix has twelve positions but only three stored numbers. Should
+a sum visit twelve positions or three? What about adding one to
+**every** position? The second operation changes even the places
+that were never stored.
 
-The `sparse_tensor` dialect is MLIR's dialect for tensors where most elements are implicit, usually zero, and only selected elements are stored. It lets a compiler keep sparse tensors as normal tensor values for as long as possible, while attaching a sparsity encoding that describes how the tensor should be stored and iterated.
+The `sparse_tensor` dialect describes how a logical tensor is stored
+and how a compiler can iterate that storage. A sparse representation
+can avoid a great deal of unnecessary work. It also means that a
+compiler must understand what a missing entry contributes before
+skipping it.
 
-For a beginner, the main idea is:
+## Decode the storage yourself
 
-- A tensor type such as `tensor<100x100xf32, #CSR>` still means a 100 by 100 tensor of `f32` values.
-- The `#CSR` sparse encoding says that the tensor is stored with a particular level layout, such as dense rows and compressed columns.
-- High-level computations are usually written in `linalg`.
-- Sparse lowering uses the encoding to generate loops, storage accesses, conversions, runtime calls, or direct buffer code.
+Take this three-by-four matrix. For this example, all omitted
+entries mean zero and we store only the three nonzero values.
 
-Most users do not write many `sparse_tensor` operations by hand. They describe the sparse format with `#sparse_tensor.encoding`, write tensor or `linalg` code, and let sparse passes generate the lower-level IR.
+```text
+       col 0  col 1  col 2  col 3
+row 0     0      5      0      7
+row 1     0      0      0      0
+row 2    -2      0      0      0
+```
 
-## Why This Dialect Exists
+In **compressed sparse row** format (CSR) we keep a boundary for
+every row. Within each row we keep just the stored column
+coordinates and their values.
 
-Dense tensor IR assumes every element is present. Sparse tensor programs need something different: the compiler must understand which coordinates are stored, which coordinates are implicit, how positions and coordinate arrays are arranged, and how computations should co-iterate over several sparse operands.
+| Array | Contents | How to read it |
+|---|---|---|
+| Positions | `[0, 2, 2, 3]` | Row `r` owns entries from `pos[r]` up to, but not including, `pos[r+1]`. |
+| Coordinates | `[1, 3, 0]` | Column of each stored entry. |
+| Values | `[5, 7, -2]` | Number at that row and column. |
 
-The `sparse_tensor` dialect exists to make sparsity a first-class property of tensor types instead of an external library detail. It provides:
+The repeated 2 in the positions array is important. Row 1 begins
+and ends at position 2, so it has no entries. The final 3 lets us
+use the same rule for the last row as every other row. If a
+coordinate array also contained a stored zero, the number of
+*stored* entries would differ from the mathematical nonzero count.
 
-- Sparse tensor encodings attached to ranked tensor types.
-- Storage concepts such as positions, coordinates, values, and storage specifiers.
-- High-level sparse operations such as conversion, concatenation, assembly, disassembly, and foreach iteration.
-- Operations used inside `linalg.generic` to express sparse set-like behavior.
-- Lower-level sparse iteration operations used by experimental or specialized sparse lowering.
-- Passes that turn sparse tensor computations into SCF, memref, LLVM, runtime-library calls, vector code, or GPU-oriented code.
+The encoding below says that we visit the row level densely and
+store the column level in compressed form. The row and column are
+logical **dimensions**. The dense and compressed stages are storage
+**levels**. Swapping the order of the levels can make a column
+traversal cheaper without transposing the mathematical matrix.
 
-Without this dialect, every frontend or optimization would need to invent its own sparse representation, and the compiler would lose the ability to reason across sparse operations.
+## Follow the bounds into a loop
 
-## When It Matters
+Open [rows.mlir](../examples/rows.mlir). The function adds each
+stored value to an accumulator. The coordinates are present in the
+body signature but the calculation never uses them.
 
-The dialect matters when the amount of stored data is much smaller than the logical tensor shape, or when the storage order is important for performance.
+```mlir
+#CSR = #sparse_tensor.encoding<{
+  map = (row, col) -> (row : dense, col : compressed)
+}>
 
-Common cases include:
+func.func @stored_sum(%a: tensor<3x4xf64, #CSR>) -> f64 {
+  %zero = arith.constant 0.0 : f64
+  %total = sparse_tensor.foreach in %a init(%zero)
+      : tensor<3x4xf64, #CSR>, f64 -> f64 do {
+  ^bb0(%row: index, %col: index, %v: f64, %acc: f64):
+    %next = arith.addf %acc, %v : f64
+    sparse_tensor.yield %next : f64
+  }
+  return %total : f64
+}
+```
 
-- Sparse vectors and matrices, such as CSR, CSC, COO, DCSR, and block sparse formats.
-- Linear algebra kernels where dense iteration would waste work.
-- Machine learning workloads with pruned weights, embedding-like accesses, graph adjacency data, or sparse activations.
-- Scientific computing kernels that need sparse matrix-vector or sparse matrix-matrix computations.
-- Compiler pipelines that must interoperate with external sparse formats from Python, PyTorch, JAX, or a custom runtime.
+```bash
+mlir-opt examples/rows.mlir --lower-sparse-foreach-to-scf --canonicalize
+```
 
-It also matters in lowering pipelines because sparse tensors cannot be lowered like dense tensors. A dense tensor can become a contiguous buffer. A sparse tensor usually becomes a group of buffers plus metadata, or an opaque runtime object.
+Find two loops in the result. The outer `scf.for` runs from 0 to
+3. The two position loads inside it establish the inner loop's
+bounds. For our input the inner ranges are `[0, 2)`, `[2, 2)` and
+`[2, 3)`. Their trip counts are 2, 0 and 1. Follow the accumulator
+from zero to 12 after the first row, still 12 after the empty row,
+and finally 10.
 
-## When To Use It
+Look for something *missing* in the lowered IR. It reads
+`sparse_tensor.positions` and `sparse_tensor.values`, but no column
+coordinates. We don't need a column to add the next stored number.
+A matrix-vector product would need the column to select the
+corresponding element of the vector. The same storage format can
+produce different memory traffic for different computations.
 
-Use `sparse_tensor` when:
+## When is sparse work a good trade?
 
-- A ranked tensor's storage format is part of the program semantics or performance contract.
-- You want `linalg` operations to compile into sparse loops instead of dense loops.
-- You need to convert between dense and sparse tensor representations.
-- You need explicit access to sparse storage arrays, such as positions, coordinates, or values.
-- You are building a pipeline that lowers sparse tensors to runtime-library calls or direct buffer code.
-- You need an ABI wrapper for passing sparse tensors into or out of compiled MLIR code.
+Count the storage for this toy input. With eight-byte values and
+eight-byte positions and coordinates the raw arrays use
+`3 × 8 + 4 × 8 + 3 × 8 = 80` bytes. The dense values alone take
+96 bytes. That is a small saving before any descriptors, alignment
+or spare capacity. Another two stored entries would already put
+these sparse arrays above the dense size. Index width, row count
+and distribution of entries matter alongside overall density.
 
-Do not use it just because a value might contain zeros. Use it when zeros are implicit in the representation or when the compiler should exploit a sparse storage scheme.
+A compiler also pays for indirect accesses, irregular trip counts,
+possible sorting and conversion between layouts. Prefer an encoding
+that the important consumers can reuse. A single small reduction
+may not pay back a conversion from dense storage. Repeated products
+with an already sparse matrix can be a very different case.
 
-## Core Concepts
+## Core concepts
 
 ### Sparse Encoding
 
@@ -92,7 +139,7 @@ Important level properties include:
 
 Optional encoding fields include `posWidth`, `crdWidth`, `explicitVal`, and `implicitVal`. Position and coordinate widths let the storage use narrower integer types. Explicit and implicit values support patterns such as binary-valued sparse tensors.
 
-### Positions, Coordinates, And Values
+### Positions, Coordinates, and Values
 
 Sparse storage is usually represented with:
 
@@ -118,15 +165,18 @@ The dialect has two iteration models:
 
 The main sparsifier can emit either direct SCF-style loops or an intermediate iterator form depending on pass options.
 
-### Sparse Set Operations In Linalg
+### Sparse Set Operations in Linalg
 
 Inside `linalg.generic`, operations such as `sparse_tensor.binary`, `sparse_tensor.unary`, `sparse_tensor.reduce`, and `sparse_tensor.select` express behavior that depends on whether sparse operands are present or absent at a coordinate. These operations are not general-purpose arithmetic ops. They describe sparse set semantics for the sparsifier.
 
 ## Operations
 
+::: {.op-index dialect="sparse_tensor"}
+:::
+
 The dialect operation surface falls into several groups.
 
-### Tensor Construction, Conversion, And I/O
+### Tensor Construction, Conversion, and I/O
 
 - `sparse_tensor.new` creates a sparse tensor from an external source, usually an opaque pointer or reader-like object.
 - `sparse_tensor.assemble` builds a sparse tensor from explicit level arrays and a values tensor.
@@ -154,7 +204,7 @@ The dialect operation surface falls into several groups.
 - `sparse_tensor.lvl` returns the size of a storage level, which can differ from a semantic dimension size when the map remaps dimensions to levels.
 - `sparse_tensor.crd_translate` translates coordinates between dimension space and level space for an encoding.
 
-### Workspace And Buffer Helpers
+### Workspace and Buffer Helpers
 
 - `sparse_tensor.expand` creates a temporary one-dimensional workspace for sparse output assembly.
 - `sparse_tensor.compress` compresses a workspace back into a sparse tensor level.
@@ -174,7 +224,7 @@ These operations are normally introduced by sparse lowering or sparse conversion
 
 These operations are important because sparse elementwise behavior is not always the same as dense elementwise behavior. For example, "missing" may mean "use zero", "skip this coordinate", or "copy the present side unchanged", depending on the operation.
 
-### Element And Iterator Traversal
+### Element and Iterator Traversal
 
 - `sparse_tensor.foreach` iterates over stored elements of a tensor, passing coordinates, values, and optional loop-carried state.
 - `sparse_tensor.extract_iteration_space` extracts an abstract sparse iteration space for a range of levels.
@@ -207,7 +257,7 @@ The main transformations are registered as sparse tensor passes.
 
 The Transform dialect also has a sparse matcher, `transform.sparse_tensor.match.sparse_inout`, which matches payload operations that have sparse inputs or outputs.
 
-## Conversions/Lowering Paths
+## Conversions and lowering
 
 The most common lowering path is:
 
@@ -231,16 +281,19 @@ The dialect also supports ABI and data movement paths:
 - Data import/export can use `sparse_tensor.new`, `sparse_tensor.out`, and runtime-library support.
 - Format conversion uses `sparse_tensor.convert`, `stage-sparse-ops`, sorting, COO reordering, and storage-level lowering.
 
-## Example IR
+## More examples
 
-This example attaches a CSR-style encoding to a dense tensor, converts the value, and exposes storage arrays.
+This function converts a dense value to CSR and returns views of
+its row boundaries and values. Keep the sparse storage alive while
+those views are used. A positions array gives entry ranges, not
+column numbers.
 
 ```mlir
 #CSR = #sparse_tensor.encoding<{ map = (d0, d1) -> (d0 : dense, d1 : compressed) }>
 
 func.func @convert_and_access(%dense: tensor<4x4xf32>) -> (tensor<4x4xf32, #CSR>, memref<?xindex>, memref<?xf32>) {
   %s = sparse_tensor.convert %dense : tensor<4x4xf32> to tensor<4x4xf32, #CSR>
-  %pos = sparse_tensor.positions %s {level = 1 : index} : tensor<4x4xf32, #CSR> to memref<?xindex>
+  %pos = sparse_tensor.positions %s level = 1 : tensor<4x4xf32, #CSR> to memref<?xindex>
   %vals = sparse_tensor.values %s : tensor<4x4xf32, #CSR> to memref<?xf32>
   return %s, %pos, %vals : tensor<4x4xf32, #CSR>, memref<?xindex>, memref<?xf32>
 }
@@ -286,58 +339,50 @@ func.func @iterate_rows(%sp : tensor<4x8xf32, #COO>, %init : index) -> index {
 }
 ```
 
-## Mental Model
+## Choose the right iteration domain
 
-Think of the dialect as a contract between high-level tensor math and low-level sparse storage.
+For two matrices with implicit zeros, ordinary integer addition may
+need the **union** of their stored coordinates. A position present
+on only one side still contributes. Ordinary integer multiplication
+can often use the **intersection**, because multiplying by a missing
+zero gives zero. With floating-point values, check the treatment of
+infinities, NaNs and signed zero before importing that argument.
 
-At the top of the pipeline, a sparse tensor is still a tensor. The type says "this is a logical tensor, but it has a storage encoding." At the bottom of the pipeline, that value becomes buffers, metadata, loops, or runtime calls.
+Finally revisit adding one everywhere. For this matrix the nine
+omitted positions would all become one. Visiting just the three
+stored coordinates would silently leave nine wrong answers. A
+lowering must represent the changed default or visit the missing
+positions too. This is the semantic question behind the
+[sparsifier's](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/SparseTensor/sparse_foreach.mlir)
+choice of loops.
 
-The encoding is the bridge. It tells the compiler:
-
-- Which logical dimensions exist.
-- Which storage levels exist.
-- How dimensions map to levels.
-- Which levels are dense, compressed, singleton, structured, ordered, unique, or nonunique.
-- Which integer widths and implicit/explicit value conventions to use.
-
-The sparsifier then uses the encoding and the `linalg` indexing maps to build sparse iteration order. It decides how to co-iterate operands, when to skip missing coordinates, when to materialize output, and when temporary workspaces are needed.
-
-For a beginner, a good rule is:
-
-- Write computations in `linalg` when possible.
-- Use `#sparse_tensor.encoding` to describe storage.
-- Let sparse passes introduce most `sparse_tensor` operations.
-- Inspect `sparse_tensor` IR to understand what the compiler generated.
-
-## Gotchas
+## Common mistakes
 
 - Sparse tensor encodings describe storage, not just optimization hints. Changing an encoding can change lowering behavior and ABI.
 - Dimension order and level order are different concepts. A tensor can have dimensions `(i, j)` but store levels in another order or split them into more levels.
 - `compressed`, `singleton`, `nonunique`, and `nonordered` have concrete implications for whether loops can assume sorted unique coordinates.
 - `sparse_tensor.binary`, `sparse_tensor.unary`, `sparse_tensor.reduce`, and `sparse_tensor.select` are sparse semantic operations for `linalg.generic`; they are not replacements for normal arithmetic operations.
-- Runtime-library lowering is easier to integrate but hides storage from later compiler optimizations.
+- Runtime-library lowering places storage management behind calls. It needs the corresponding runtime at link time.
 - Direct sparse codegen exposes more IR but can make the pipeline more complex.
 - `sparse_tensor.positions`, `sparse_tensor.coordinates`, and `sparse_tensor.values` expose implementation storage arrays. Use them only when you are intentionally working below the tensor abstraction.
 - `sparse_tensor.assemble` trusts the provided arrays. The compiler does not prove that external sparse data is sorted, unique, or structurally valid.
 - Slices carry offset, size, and stride metadata. Slice encodings can affect both iteration and storage specifier handling.
 - Some sparse iterator passes are marked experimental or not yet stabilized in the source. Treat `sparse_tensor.iterate`, `sparse_tensor.coiterate`, and `sparse-space-collapse` as lower-level compiler-building tools.
 
-## Source Map
+## Source references
 
-Primary source files:
-
-- `mlir/include/mlir/Dialect/SparseTensor/IR/SparseTensorBase.td`
-- `mlir/include/mlir/Dialect/SparseTensor/IR/SparseTensorAttrDefs.td`
-- `mlir/include/mlir/Dialect/SparseTensor/IR/SparseTensorTypes.td`
-- `mlir/include/mlir/Dialect/SparseTensor/IR/SparseTensorOps.td`
-- `mlir/include/mlir/Dialect/SparseTensor/IR/SparseTensorInterfaces.td`
-- `mlir/include/mlir/Dialect/SparseTensor/Transforms/Passes.td`
-- `mlir/include/mlir/Dialect/SparseTensor/Pipelines/Passes.h`
-- `mlir/include/mlir/Dialect/SparseTensor/TransformOps/SparseTensorTransformOps.td`
-- `mlir/lib/Dialect/SparseTensor/Transforms/`
-- `mlir/lib/Dialect/SparseTensor/Pipelines/SparseTensorPipelines.cpp`
-- `mlir/test/Dialect/SparseTensor/roundtrip.mlir`
-- `mlir/test/Dialect/SparseTensor/sparse_iteration_to_scf.mlir`
+- [`mlir/include/mlir/Dialect/SparseTensor/IR/SparseTensorBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SparseTensor/IR/SparseTensorBase.td)
+- [`mlir/include/mlir/Dialect/SparseTensor/IR/SparseTensorAttrDefs.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SparseTensor/IR/SparseTensorAttrDefs.td)
+- [`mlir/include/mlir/Dialect/SparseTensor/IR/SparseTensorTypes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SparseTensor/IR/SparseTensorTypes.td)
+- [`mlir/include/mlir/Dialect/SparseTensor/IR/SparseTensorOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SparseTensor/IR/SparseTensorOps.td)
+- [`mlir/include/mlir/Dialect/SparseTensor/IR/SparseTensorInterfaces.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SparseTensor/IR/SparseTensorInterfaces.td)
+- [`mlir/include/mlir/Dialect/SparseTensor/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SparseTensor/Transforms/Passes.td)
+- [`mlir/include/mlir/Dialect/SparseTensor/Pipelines/Passes.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SparseTensor/Pipelines/Passes.h)
+- [`mlir/include/mlir/Dialect/SparseTensor/TransformOps/SparseTensorTransformOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SparseTensor/TransformOps/SparseTensorTransformOps.td)
+- [`mlir/lib/Dialect/SparseTensor/Transforms/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/SparseTensor/Transforms)
+- [`mlir/lib/Dialect/SparseTensor/Pipelines/SparseTensorPipelines.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/SparseTensor/Pipelines/SparseTensorPipelines.cpp)
+- [`mlir/test/Dialect/SparseTensor/roundtrip.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/SparseTensor/roundtrip.mlir)
+- [`mlir/test/Dialect/SparseTensor/sparse_iteration_to_scf.mlir`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/SparseTensor/sparse_iteration_to_scf.mlir)
 
 Useful entry points:
 
@@ -345,4 +390,4 @@ Useful entry points:
 - Read `SparseTensorAttrDefs.td` for encoding syntax and dimension-to-level mapping.
 - Read `SparseTensorOps.td` for operation semantics.
 - Read `Passes.td` and `SparseTensorPipelines.cpp` for the expected lowering pipelines.
-- Read the tests under `mlir/test/Dialect/SparseTensor/` for runnable examples of encodings, conversion, foreach, iterator lowering, and storage access.
+- Read the tests under [`mlir/test/Dialect/SparseTensor/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/SparseTensor) for runnable examples of encodings, conversion, foreach, iterator lowering, and storage access.

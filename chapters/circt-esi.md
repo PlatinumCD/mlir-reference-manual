@@ -1,34 +1,99 @@
 # CIRCT `esi` Dialect
 
-The CIRCT `esi` dialect is the Elastic Silicon Interconnect dialect. It is about communication in hardware systems: typed channels, channel bundles, services, host connectivity, metadata manifests, and lowering those abstractions to concrete HW and SystemVerilog structures.
+A sender offers a byte. The receiver has nowhere to put it. If we
+connect the two modules with just an `i8`, how does the sender know
+whether to move on or keep offering the same byte?
 
-For a beginner, the key idea is that hardware modules should not have to agree manually on every low-level valid, ready, FIFO, or interface wire. ESI lets a design talk in terms of typed messages and services first. Later passes decide how to lower those messages into ports, interfaces, FIFOs, pipeline stages, co-simulation endpoints, and host-visible metadata.
+The Elastic Silicon Interconnect (`esi`) dialect makes the **rules
+for moving a value** part of the connection. A `ValidReady` channel
+carries data and an indication that it is valid in one direction.
+Permission to accept the data travels in the other direction.
+A transfer takes place when both signals are asserted at the
+sampling edge. A plain integer describes none of that.
 
-ESI is not a compute dialect like `comb`, `seq`, or `firrtl`. It is a system-integration dialect. It describes how blocks communicate and how software or board-support infrastructure can find and use those communication paths.
+This is useful when connecting independently developed hardware
+blocks. You can route, group or buffer whole channels while the
+compiler still knows which signals belong together. Once the
+compiler splits the channel into ordinary ports, that relationship
+is much harder to reconstruct.
 
-## When ESI Is Important
+## Increment a byte without losing a message
 
-Use ESI when a hardware design needs typed, latency-insensitive communication across module boundaries, between IP blocks, or between hardware and software. It is especially relevant for accelerator systems where kernels, services, board support packages, host memory, telemetry, MMIO, and co-simulation need a common communication model.
+[increment.mlir](../examples/circt/increment.mlir) describes a
+combinational adapter. It changes each payload by one, modulo 256.
+It has no storage for a message the receiver refuses.
 
-ESI is important when you need to answer questions such as:
+```mlir
+hw.module @Increment(in %x: !esi.channel<i8, ValidReady>,
+                     out y: !esi.channel<i8, ValidReady>) {
+  %data, %valid = esi.unwrap.vr %x, %ready : !esi.channel<i8, ValidReady>
+  %one = hw.constant 1 : i8
+  %next = comb.add %data, %one : i8
+  %out, %ready = esi.wrap.vr %next, %valid : !esi.channel<i8, ValidReady>
+  hw.output %out : !esi.channel<i8, ValidReady>
+}
+```
 
-- What message type flows across this connection?
-- Is the connection valid-ready, FIFO-like, or valid-only?
-- Does this channel need buffering or pipelining?
-- Is this connection part of a service request, such as host memory or telemetry?
-- How will software discover this accelerator interface?
-- Which AppID path identifies this request or service in the design hierarchy?
-- Has the abstract channel model already been lowered to concrete HW/SV ports?
+Read it twice, in opposite directions.
 
-You do not use ESI to describe arithmetic or registers. You use it to describe communication contracts around hardware blocks.
+1. Follow the payload forward. `esi.unwrap.vr` exposes the input
+   data and validity. `comb.add` computes a new value. `esi.wrap.vr`
+   puts that value back on a channel with the same validity.
+2. Follow permission backwards. The receiver's readiness comes out
+   of `esi.wrap.vr` as its **second result**, `%ready`. The input
+   unwrap uses it to tell the sender whether to advance.
 
-## Why It Is Needed
+The use of `%ready` appears before its definition. The body of this
+[HW module](circt-hw.md) is a graph of connected hardware, not a
+sequence of instructions. There is no circular dependency in the
+equations below: the environment supplies readiness independently.
 
-Traditional RTL interfaces often encode protocol details directly in port lists. One block has `data`, `valid`, and `ready`; another has FIFO `empty` and `rden`; a third exposes a SystemVerilog interface; a host bridge uses a different transport. Without a common abstraction, integration becomes a pile of handwritten adapters.
+```bash
+circt-opt examples/circt/increment.mlir --verify-esi-connections \
+  --lower-esi-ports --lower-esi-to-hw -o inc-hw.mlir
+```
 
-ESI separates the message layer from the physical signaling layer. A channel can carry a strongly typed payload, while the signaling choice can be lowered later. A service request can name a high-level resource, while a pass bubbles the request through the hierarchy and connects it to an implementation point. A manifest can describe the resulting design to host software.
+Trace the operands of `hw.output`. The two logical channels have
+become six scalar ports. One of the **outputs** is `x_ready`, even
+though `x` was the input channel.
 
-The implication is that ESI shifts communication integration from informal wiring conventions into typed IR that compiler passes can verify, transform, and lower.
+```text
+x_ready = y_ready
+y       = (x + 1) mod 256
+y_valid = x_valid
+```
+
+## Stall the receiver
+
+| Edge | x | x_valid | y_ready | x_ready | y | Transfer? |
+|--:|--:|--:|--:|--:|--:|:--|
+| 1 | 41 | 1 | 0 | 0 | 42 | No |
+| 2 | 41 | 1 | 0 | 0 | 42 | No |
+| 3 | 41 | 1 | 1 | 1 | 42 | Yes |
+| 4 | 255 | 1 | 1 | 1 | 0 | Yes |
+
+At the first two edges, the adder has produced an answer, but the
+receiver has not taken it. The sender holds the byte. Tying input
+ready high would let the sender discard 41 at edge one while the
+receiver still had not accepted 42. To accept early, **add storage**
+and track its occupancy. Simply changing an enable wire cannot
+provide that storage.
+
+For this particular combinational adapter we can test all 256 bytes
+and all four valid/ready combinations:
+
+```bash
+firtool inc-hw.mlir --format=mlir --verilog --strip-debug-info -o Increment.sv
+iverilog -g2012 -s tb -o inc-sim Increment.sv examples/circt/increment-tb.sv
+vvp inc-sim
+```
+
+The [testbench](../examples/circt/increment-tb.sv) checks both flow
+control equations and the payload whenever valid. It intentionally
+varies even stalled inputs to exercise the combinational function.
+It does not test whether a real producer holds them stable over time.
+Use a clocked [monitor](circt-sim.md) or [assertion](circt-verif.md)
+for that separate obligation.
 
 ## Type Inventory
 
@@ -55,9 +120,10 @@ The main ESI attributes are:
 
 The channel type also uses enum-like values for signaling and direction. Channel signaling can be `ValidReady`, `FIFO`, or `ValidOnly`. Bundle channel direction can be `to` or `from`, where the direction is described from the perspective of the bundle sender or service.
 
-## Operation Inventory
+## Operation reference
 
-The local ESI dialect defines 43 operations. The easiest way to learn them is by role.
+::: {.op-index dialect="esi"}
+:::
 
 ### Channel Observation and Wrapping
 
@@ -79,11 +145,7 @@ The local ESI dialect defines 43 operations. The easiest way to learn them is by
 
 These operations are the boundary between abstract channel values and signal-level logic. Wraps and unwraps are also canonicalized when they meet directly.
 
-### Interfaces, Buffers, FIFOs, and Endpoints
-
-`esi.wrap.iface` wraps a SystemVerilog interface modport into an ESI channel.
-
-`esi.unwrap.iface` unwraps an ESI channel into a SystemVerilog interface modport.
+### Buffers, FIFOs, and endpoints
 
 `esi.buffer` is an abstract channel buffer. It says a connection should receive buffering or pipeline stages, optionally with a stage count and name.
 
@@ -173,7 +235,7 @@ Pure modules are useful for service-generated modules and simulation-oriented de
 
 The manifest operations are how the hardware-side design communicates its shape and access points to software tools.
 
-## Transformations and Conversions
+## Transformations and conversions
 
 ESI lowering is staged because communication abstractions need different decisions at different times.
 
@@ -189,50 +251,41 @@ ESI lowering is staged because communication abstractions need different decisio
 
 `lower-esi-bundles` lowers channel bundle ports into individual channel ports. It inserts `esi.bundle.pack` and `esi.bundle.unpack` during conversion, then canonicalizes them away.
 
-`lower-esi-to-physical` lowers abstract ESI ops to physical ESI ops. In the local implementation, it lowers `esi.buffer` into `esi.stage`, lowers `esi.fifo` toward `seq.fifo` plus wrappers, and lowers `esi.pure_module` into `hw.module`.
+`lower-esi-to-physical` lowers abstract ESI ops to physical ESI ops. In this implementation, it lowers `esi.buffer` into `esi.stage`, lowers `esi.fifo` toward `seq.fifo` plus wrappers, and lowers `esi.pure_module` into `hw.module`.
 
-`lower-esi-ports` lowers ESI channel ports on HW modules and extern modules. Depending on the selected channel signaling, it explodes channel ports into valid-ready, FIFO, valid-only, or SystemVerilog interface forms.
+`lower-esi-ports` lowers ESI channel ports on HW modules and extern modules. Depending on the selected channel signaling, it explodes channel ports into valid-ready, FIFO or valid-only signals.
 
 `lower-esi-types` lowers high-level ESI data types, especially data windows. It inserts `esi.window.wrap` and `esi.window.unwrap` materializations and rewrites types nested in structs, arrays, aliases, and ports.
 
-`lower-esi-to-hw` lowers remaining physical ESI operations to HW/SV where possible. It handles pipeline stages, null sources, snoops, SystemVerilog interface wrapping, co-simulation endpoints, and manifest ROM-style lowering. It also verifies that channel-typed values are gone when they should be.
+`lower-esi-to-hw` lowers remaining physical ESI operations to HW/SV where possible. It handles pipeline stages, null sources, snoops, co-simulation endpoints, and manifest ROM-style lowering. It also verifies that channel-typed values are gone when they should be.
 
 A typical flow verifies channels, connects services, builds metadata, lowers bundles and ports, lowers abstract physical choices, lowers ESI-specific types, and finally lowers to HW/SV.
 
-## What ESI Implies
+## Why copying the channel is not a broadcast
 
-When you see `!esi.channel<T>`, the design is still working at the message level. The compiler has not yet fully committed to individual wires.
+Add a second output port with the same channel type, then return
+`%out` twice. Run `--verify-esi-connections` **before** lowering
+the ports. The operation result now has two consumers. Expect the
+diagnostic `channels must have at most one consumer`.
 
-When you see `esi.wrap.vr` and `esi.unwrap.vr`, you are near the boundary where message-level channels become valid-ready signals.
+If one consumer is ready and the other is not, who decides whether
+the sender advances? A real broadcast needs an agreed policy for
+delivery and possibly storage to remember which receivers have
+already accepted. If all you need is a trace, use `esi.snoop.xact`.
+It observes the transfer without creating another participant in
+the handshake.
 
-When you see `esi.service.req`, some module wants access to a shared service without manually wiring that service through every parent module. After service connection, look for `esi.service.impl_req` and manifest records.
+The verifier in this revision walks *operation results*. Passing it
+is not a proof of correct timing, progress, or even every use of a
+module block argument. For shared address spaces and multiple
+requesters, the [AXI4](circt-axi4.md) chapter introduces a different
+set of connection checks.
 
-When you see `esi.manifest.*`, the design is carrying software-facing metadata. This is not hardware datapath logic; it is information for host APIs, runtime discovery, or system description.
+## Sources and tests
 
-When you see `esi.buffer`, ESI is still asking for a buffering policy. When you see `esi.stage`, that policy has become concrete pipeline structure.
-
-## How To Read ESI IR
-
-Start with channel and bundle types. They tell you what messages are flowing and whether a connection is unidirectional or request-response-like.
-
-Then inspect service declarations and service requests. A service declaration tells you the contract. A service request tells you which client asks for that contract. A service instance or implementation request tells you where implementation is expected.
-
-Next look at lowering state. If bundles, windows, services, and channels are still present, you are before final HW/SV lowering. If only valid-ready wires, SV interfaces, FIFOs, and HW modules remain, ESI has mostly done its job.
-
-Finally inspect AppID and manifest records. These records connect hardware hierarchy to software-facing names and paths.
-
-## Minimal Example
-
-This small example shows the channel idea:
-
-```mlir
-hw.module @PassThrough(%in: !esi.channel<i32>)
-    -> (out: !esi.channel<i32>) {
-  %ready = hw.constant true
-  %data, %valid = esi.unwrap.vr %in, %ready : !esi.channel<i32>
-  %chan, %downstream_ready = esi.wrap.vr %data, %valid : i32
-  hw.output %chan : !esi.channel<i32>
-}
-```
-
-The channel type says the module communicates with typed messages. The wrap and unwrap operations expose a valid-ready implementation at the edge of the computation. Later ESI passes can lower the channel port into concrete RTL signals or an interface.
+- [Dialect definitions](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/include/circt/Dialect/ESI/ESI.td)
+- [Channel, port and buffer lowering](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/ESI/lowering.mlir)
+- [Exactly which connections the pass checks](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/lib/Dialect/ESI/Passes/ESIVerifyConnections.cpp)
+- [Channels with no ready signal](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/ESI/valid-only.mlir)
+- [Service declarations and requests](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/ESI/services.mlir)
+- [Building host-visible metadata](https://github.com/llvm/circt/blob/3112d2c48d5603a6e7d111d9cc506ed15a11606a/test/Dialect/ESI/manifest.mlir)

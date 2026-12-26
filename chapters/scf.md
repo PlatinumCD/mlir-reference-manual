@@ -1,78 +1,109 @@
 # `scf` Dialect
 
-## Beginner Summary
+On the third trip through a loop, where does the sum of the first
+two numbers live? In a language with mutable variables you might
+answer "in `total`." In MLIR each SSA definition has a single
+meaning. We need a way to pass an updated value into the next
+iteration without redefining a name.
 
-The `scf` dialect is MLIR's structured control flow dialect. It represents
-loops, conditionals, switches, and structured parallel regions as nested MLIR
-regions instead of raw blocks and branches.
+**Structured Control Flow** (`scf`) describes a loop as an operation
+with a body, inputs, and possibly results. The operation tells a
+compiler where the loop starts and ends, what it carries between
+iterations, and where the final answer goes. This is valuable
+information for a pass that wants to split the loop into tiles,
+distribute work, or move an invariant calculation outside it.
 
-For a beginner, the main idea is this: `scf` is where a compiler can still see
-that a program has a loop or an if statement. That structure makes
-optimization easier. Later, when the compiler needs a lower-level form, `scf`
-can be converted to branch-based `cf`, GPU launches, OpenMP, SPIR-V structured
-control flow, or EmitC.
+## Follow a running total
 
-## Why This Dialect Exists
+This is [score.mlir](../examples/score.mlir). Take `%data` to
+contain the three scores 4, 7 and 2.
 
-MLIR has both structured and unstructured control flow.
+```mlir
+func.func @score(%data: memref<?xi32>) -> i32 {
+  %lo = arith.constant 0 : index
+  %step = arith.constant 1 : index
+  %init = arith.constant 0 : i32
+  %n = memref.dim %data, %lo : memref<?xi32>
+  %total = scf.for %i = %lo to %n step %step
+      iter_args(%acc = %init) -> (i32) {
+    %item = memref.load %data[%i] : memref<?xi32>
+    %next = arith.addi %acc, %item : i32
+    scf.yield %next : i32
+  }
+  return %total : i32
+}
+```
 
-`cf` models low-level control flow with branches between blocks. That is close
-to a traditional control-flow graph. It is flexible, but the original source
-structure can be hard to recover.
+The first four operations set up the trip count and the initial
+answer. `%lo` is an `index` used both as the number of the dimension
+whose length we want and as the starting position. `%init` is an
+`i32` used for arithmetic on scores. Both are zero, but exchanging
+them would mix two roles and two types.
 
-`scf` keeps common control-flow shapes explicit:
+Now read `iter_args(%acc = %init)` as a rule for entering the body.
+On the first trip, bind `%acc` to the initial zero. On a later trip,
+bind it to the value supplied by the preceding `scf.yield`. The
+induction variable advances separately by `%step`.
 
-- `scf.for` is a counted loop.
-- `scf.if` is a conditional with then and optional else regions.
-- `scf.while` is a loop with explicit condition and body regions.
-- `scf.parallel` and `scf.forall` express parallel iteration spaces.
-- `scf.index_switch` expresses a structured switch over an `index` value.
+| Position `%i` | Incoming `%acc` | Loaded item | Yielded `%next` |
+|---|---|---|---|
+| 0 | 0 | 4 | 4 |
+| 1 | 4 | 7 | 11 |
+| 2 | 11 | 2 | 13 |
 
-This is useful in the middle of a compiler pipeline. Dialects such as `affine`,
-`linalg`, `vector`, `tosa`, and hardware-specific dialects often create or use
-SCF before lowering to target-specific IR.
+At position 3 the condition fails. The loop operation produces 13
+as `%total`. The definition of `%next` remains inside the body,
+where it belongs. The return outside the region uses the *loop's*
+result.
 
-## When It Matters
+What if the input is empty? The body never executes. There is no
+last `%next` to read. The result is the initial value, zero. A
+transformation that moves the first load before the loop without a
+guard would turn this valid case into an out-of-bounds access.
 
-SCF matters whenever the compiler needs to preserve loop and branch structure.
+## Expose the hidden control decisions
 
-Use it when:
+Run each command on the original file and look for the pair that
+crosses from one iteration to the next.
 
-- You need readable loop and if constructs in MLIR.
-- You are lowering from higher-level tensor, affine, vector, or model dialects.
-- You want to apply loop transformations such as peeling, tiling, fusion,
-  specialization, unrolling, or software pipelining.
-- You need a target-independent representation before choosing CPU, GPU,
-  OpenMP, SPIR-V, EmitC, or LLVM lowering.
-- You want parallel loops that are not yet committed to a concrete runtime or
-  hardware mapping.
+```bash
+mlir-opt examples/score.mlir --scf-for-to-while
+mlir-opt examples/score.mlir --convert-scf-to-cf
+```
 
-Avoid using it when:
+In the first output, `scf.while` carries two values of types
+`(index, i32)`. The first region tests the position against the
+length. Its `scf.condition` forwards the pair to the body when the
+test succeeds and to the loop results when it fails. The body
+explicitly computes the next index as well as the new sum. The
+caller uses result number one, counting from zero.
 
-- You are already at low-level CFG form and do not need structured analysis.
-- You need arbitrary branches that do not fit structured regions.
-- You are encoding target intrinsics or ABI details. Those belong in target
-  dialects such as `llvm`, `gpu`, `spirv`, `omp`, or `emitc`.
+In the second output, find the header block with arguments
+`(index, i32)`. One incoming branch initializes the pair with
+`(0, 0)`. The other branch comes from the body and passes
+`(next position, updated sum)`. The header's false edge takes
+control to the return. This is the same recurrence in
+[`cf`](cf.md), where the loop is a property of the graph instead
+of a single operation that a pass can match.
 
-## What It Means
+## Why a counted loop is not automatically parallel
 
-An SCF operation usually owns one or more regions. A region is a nested body of
-IR with its own block arguments and terminator. This is how SCF represents
-structured control flow without exposing arbitrary branch edges.
+Two workers can safely read different scores from an unchanged
+buffer. They cannot both take the same incoming accumulator,
+add one score each and claim that either answer is the final sum.
+Converting the computation into a parallel reduction requires a
+way to combine partial answers and a reason why the permitted
+orderings agree with the contract.
 
-SCF also uses SSA values to model values carried through loops and conditionals:
+For ordinary fixed-width integer addition without overflow flags,
+addition modulo the bit width has the necessary grouping property.
+For floating-point scores, changing the grouping can change the
+rounded result. For a running difference, even exact arithmetic
+does not justify a naive subtraction reduction. Choose a parallel
+operation because you can explain its combining rule and memory
+accesses, not because the source syntax happened to say `for`.
 
-- Loop-carried values enter `scf.for` through `iter_args`.
-- `scf.yield` passes values from a region back to the parent op.
-- `scf.condition` decides whether an `scf.while` continues.
-- `scf.reduce` and `scf.reduce.return` describe reductions for
-  `scf.parallel`.
-- `scf.forall.in_parallel` describes how parallel `shared_outs` are combined.
-
-The important implication is that control-flow structure and value flow are
-part of the IR, not just comments around blocks.
-
-## Core Concepts
+## Core concepts
 
 ### Structured Regions
 
@@ -103,12 +134,13 @@ The parser or builder inserts them implicitly.
 This is the structured equivalent of updating variables in a source-language
 loop.
 
-The types must line up:
-
-- Initial values define the loop-carried value types.
-- Region arguments receive the current iteration values.
-- `scf.yield` provides the next iteration values.
-- The parent operation results provide the final values.
+For a counted loop, compare each initial value with its body
+argument, the corresponding operand of `scf.yield` and the result at
+that position. In a while loop there are two separate connections.
+The initial inputs match the before-region arguments and backedge.
+The values following the condition bit match the after-region
+arguments and final results. The countdown example below exercises
+this distinction.
 
 ### Parallel Semantics
 
@@ -121,6 +153,9 @@ models a set of virtual threads and can carry mapping attributes that later
 lowerings interpret for a concrete target such as GPU.
 
 ## Operations
+
+::: {.op-index dialect="scf"}
+:::
 
 SCF defines 12 operations.
 
@@ -168,7 +203,7 @@ SCF defines 12 operations.
   contains aggregation actions, commonly tensor parallel insert operations for
   shared outputs. For a `forall` without outputs, the region may be empty.
 
-## Attributes And Types
+## Attributes and Types
 
 SCF does not define custom types. It uses standard MLIR types such as `index`,
 `i1`, integer and floating-point types, tensors, memrefs, and vectors.
@@ -248,7 +283,7 @@ The SCF transform extension exposes these transform ops:
 - `transform.scf.take_assumed_branch`: Replaces an `scf.if` with a selected
   branch when the transform script asserts that branch is safe to take.
 
-### Library-Level Utilities And Patterns
+### Library-Level Utilities and Patterns
 
 SCF also exposes C++ utilities and pattern population APIs used by other
 passes:
@@ -269,11 +304,11 @@ passes:
 These names matter when you read pass implementations: many "dialect passes"
 are thin wrappers around these reusable utilities.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 SCF sits in the middle of many MLIR pipelines.
 
-### Common Inputs To SCF
+### Common Inputs to SCF
 
 - `lower-affine`: Lowers `affine.for` to `scf.for`, `affine.if` to `scf.if`,
   and affine expressions to arithmetic.
@@ -290,7 +325,7 @@ SCF sits in the middle of many MLIR pipelines.
 - Linalg tiling and fusion utilities commonly generate `scf.for` or
   `scf.forall` loops as the loop structure around tiled computations.
 
-### SCF To Other Dialects
+### SCF to Other Dialects
 
 - `convert-scf-to-cf`: Lowers structured SCF operations to the `cf` dialect.
   This is the usual path before lowering to LLVM-style low-level control flow.
@@ -318,9 +353,9 @@ SCF sits in the middle of many MLIR pipelines.
 These are useful when a downstream target cannot handle the richer SCF form
 directly.
 
-## Example IR
+## More examples
 
-### Counted Loop With Loop-Carried State
+### Counted Loop with Loop-Carried State
 
 This example uses `scf.for`, `scf.if`, and `scf.yield`.
 
@@ -351,7 +386,7 @@ module {
 Read it as: start with `%zero`; for each iteration, either add one or keep the
 current value; yield the next accumulator value.
 
-### While Loop, Switch, And Execute Region
+### While Loop, Switch, and Execute Region
 
 This example uses `scf.while`, `scf.condition`, `scf.index_switch`,
 `scf.execute_region`, and `scf.yield`.
@@ -448,7 +483,7 @@ This is a minimal `forall` with no shared outputs. Real `forall` loops often
 use `shared_outs` and terminator actions such as tensor parallel insert
 operations to combine per-thread tensor slices.
 
-## How To Use It
+## How to Use It
 
 For hand-written or generated MLIR, start with the simplest SCF operation that
 matches the source construct:
@@ -476,7 +511,38 @@ For CPU lowering to LLVM, SCF usually does not go directly to LLVM. A typical
 route is `scf` to `cf`, then `cf` to `llvm`, with arithmetic, memref, func, and
 other dialects lowered along the way.
 
-## Gotchas
+## Check a loop with two different signatures
+
+`scf.while` has a useful capability that a simple counted loop
+does not need. Its state at the test and the values delivered by
+the test can have different types.
+
+```mlir
+func.func @count_down(%start: i32) -> i64 {
+  %zero = arith.constant 0 : i32
+  %one = arith.constant 1 : i64
+  %answer = scf.while (%n = %start) : (i32) -> i64 {
+    %positive = arith.cmpi sgt, %n, %zero : i32
+    %wide = arith.extsi %n : i32 to i64
+    scf.condition(%positive) %wide : i64
+  } do {
+  ^bb0(%wide: i64):
+    %next = arith.subi %wide, %one : i64
+    %narrow = arith.trunci %next : i64 to i32
+    scf.yield %narrow : i32
+  }
+  return %answer : i64
+}
+```
+
+Start at 2. The condition forwards the 64-bit value 2 to the body,
+which yields a 32-bit 1 back to the test. The next trip yields
+zero. The final test sends a 64-bit zero out. Start at -3 and no
+trip is taken: the result is the sign-extended -3. Check the
+`scf.condition` operands against the body **and results**, and
+the `scf.yield` operands against the **initial state**.
+
+## Common mistakes
 
 - `scf.for` uses a half-open range: it includes the lower bound and excludes
   the upper bound.
@@ -492,12 +558,12 @@ other dialects lowered along the way.
   itself. Mapping attributes need a lowering that understands them.
 - Lowering to `cf` loses high-level structure. Run loop transformations before
   `convert-scf-to-cf` when those transformations need structured loops.
-- `lift-cf-to-scf` is useful but not magic. Some CFG shapes cannot be fully
+- `lift-cf-to-scf` is best effort. Some graphs cannot be fully
   lifted back into SCF.
 - `scf.execute_region` is a bridge construct. If it remains late in a pipeline,
   check whether a lowering or inlining step is missing.
 
-## What It Implies In A Compiler Pipeline
+## Pipeline decisions
 
 Seeing SCF in IR usually means the compiler is still in a structured middle-end
 phase. Analyses can reason about loops and branches through operation
@@ -512,32 +578,32 @@ form the target supports or lowered away:
 - GPU lowering can consume mapped `scf.parallel`.
 - SPIR-V lowering maps SCF to SPIR-V structured control-flow operations.
 
-## Source Map
+## Source references
 
-- `mlir/include/mlir/Dialect/SCF/IR/SCFOps.td`: Dialect definition and native
+- [`mlir/include/mlir/Dialect/SCF/IR/SCFOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SCF/IR/SCFOps.td): Dialect definition and native
   operation definitions.
-- `mlir/lib/Dialect/SCF/IR/SCF.cpp`: Parser, printer, verifier, folding, and
+- [`mlir/lib/Dialect/SCF/IR/SCF.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/SCF/IR/SCF.cpp): Parser, printer, verifier, folding, and
   canonicalization implementation.
-- `mlir/include/mlir/Dialect/SCF/Transforms/Passes.td`: SCF pass definitions.
-- `mlir/include/mlir/Dialect/SCF/Transforms/Transforms.h`: Reusable SCF
+- [`mlir/include/mlir/Dialect/SCF/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SCF/Transforms/Passes.td): SCF pass definitions.
+- [`mlir/include/mlir/Dialect/SCF/Transforms/Transforms.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SCF/Transforms/Transforms.h): Reusable SCF
   transformation utilities.
-- `mlir/include/mlir/Dialect/SCF/Transforms/Patterns.h`: SCF pattern
+- [`mlir/include/mlir/Dialect/SCF/Transforms/Patterns.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SCF/Transforms/Patterns.h): SCF pattern
   population APIs.
-- `mlir/include/mlir/Dialect/SCF/TransformOps/SCFTransformOps.td`: Transform
+- [`mlir/include/mlir/Dialect/SCF/TransformOps/SCFTransformOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/SCF/TransformOps/SCFTransformOps.td): Transform
   dialect extension for SCF and loop transformations.
-- `mlir/include/mlir/Conversion/Passes.td`: SCF-related conversion pass
+- [`mlir/include/mlir/Conversion/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/Passes.td): SCF-related conversion pass
   definitions.
-- `mlir/include/mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h`: SCF to
+- [`mlir/include/mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h): SCF to
   branch-based `cf` conversion patterns.
-- `mlir/include/mlir/Conversion/ControlFlowToSCF/ControlFlowToSCF.h`: CFG to
+- [`mlir/include/mlir/Conversion/ControlFlowToSCF/ControlFlowToSCF.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/ControlFlowToSCF/ControlFlowToSCF.h): CFG to
   SCF lifting interface and pass declaration.
-- `mlir/include/mlir/Conversion/VectorToSCF/VectorToSCF.h`: Vector transfer to
+- [`mlir/include/mlir/Conversion/VectorToSCF/VectorToSCF.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/VectorToSCF/VectorToSCF.h): Vector transfer to
   SCF conversion patterns and options.
-- `mlir/include/mlir/Conversion/SCFToGPU/SCFToGPUPass.h`: SCF parallel loop to
+- [`mlir/include/mlir/Conversion/SCFToGPU/SCFToGPUPass.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/SCFToGPU/SCFToGPUPass.h): SCF parallel loop to
   GPU launch conversion pass declarations.
-- `mlir/include/mlir/Conversion/SCFToSPIRV/SCFToSPIRVPass.h`: SCF to SPIR-V
+- [`mlir/include/mlir/Conversion/SCFToSPIRV/SCFToSPIRVPass.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/SCFToSPIRV/SCFToSPIRVPass.h): SCF to SPIR-V
   pass declaration.
-- `mlir/include/mlir/Conversion/SCFToEmitC/SCFToEmitC.h`: SCF to EmitC
+- [`mlir/include/mlir/Conversion/SCFToEmitC/SCFToEmitC.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/SCFToEmitC/SCFToEmitC.h): SCF to EmitC
   conversion patterns.
-- `mlir/include/mlir/Conversion/SCFToOpenMP/SCFToOpenMP.h`: SCF parallel loop
+- [`mlir/include/mlir/Conversion/SCFToOpenMP/SCFToOpenMP.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/SCFToOpenMP/SCFToOpenMP.h): SCF parallel loop
   to OpenMP conversion patterns.

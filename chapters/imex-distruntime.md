@@ -1,59 +1,100 @@
 # Intel IMEX `distruntime` Dialect
 
-The Intel IMEX `distruntime` dialect represents distributed-runtime operations for SPMD-style programs. It is meant to sit between higher-level distributed array semantics and lower-level runtime library calls.
+Transposing a small matrix can be as cheap as swapping two
+strides. Transposing a *distributed* matrix can require waiting
+for another machine. Shape alone will not tell you the cost.
+Ask **who owns each element before and after the operation**.
 
-For a beginner, the useful mental model is this: `distruntime` describes operations that require coordination between members of a distributed team. In the local checkout, the implemented surface is focused on asynchronous redistribution copies for ranked tensors: one operation for reshaping distributed data, one operation for permuting distributed data, and one operation for waiting on the asynchronous result.
+IMEX uses `distruntime` at the point where a compiler can
+describe each participant's piece of a larger tensor, but still
+wants the runtime to decide how to move the data. Read this
+after [sharding](shard.md) if you want to follow an ownership
+decision toward executable code.
 
-The local checkout defines 3 `distruntime` operations, one custom async-handle type, one async-operation interface, and 1 DistRuntime lowering pass.
+## Transpose without losing half the data
 
-## When DistRuntime Is Important
+Two processes, called ranks 0 and 1, split a four-by-two
+matrix by rows. Both run the same algorithm on different data.
+That is the idea behind single program, multiple data (SPMD).
 
-`distruntime` is important when IMEX is compiling code that manipulates distributed tensors or arrays and needs a runtime library to move data between team members. The dialect is especially relevant near the boundary between distributed tensor IR, NDArray-like representations, and calls into Intel's distributed tensor runtime.
+| Global row | Column 0 | Column 1 | Input owner |
+|--:|--:|--:|:--|
+| 0 | 1 | 2 | Rank 0 |
+| 1 | 3 | 4 | Rank 0 |
+| 2 | 5 | 6 | Rank 1 |
+| 3 | 7 | 8 | Rank 1 |
 
-Use this dialect when you need to answer questions like:
+The new matrix has two rows of four elements. Split it by rows
+again, one row per rank. Rank 0 now needs `[1, 3, 5, 7]` and
+rank 1 needs `[2, 4, 6, 8]`. A local transpose on rank 0 only
+produces `[[1, 3], [2, 4]]`. No choice of stride through those
+four values can produce 5 or 7.
 
-- Is this operation local tensor math, or does it require distributed communication?
-- What team owns the distributed array?
-- What global shape and local offset describe the current local shard?
-- What local output shard should be produced after a reshape or permutation?
-- Is communication asynchronous, and where is it waited on?
-- Has the operation been lowered to an IDTR runtime call?
+Track just the value 6. It starts at global coordinate `(2, 1)`,
+which is local `(0, 1)` on rank 1. It ends at global `(1, 2)`,
+local `(0, 2)` on **the same rank**. In contrast, 5 starts next to
+6 but ends up on rank 0. Each participant keeps two elements and
+needs two from its peer. With 64-bit values that is **16 bytes of
+remote payload per rank**, excluding protocol overhead. It is a
+data requirement, not a prediction of packet counts.
 
-You usually inspect this dialect after distributed array lowering has introduced runtime-facing operations, and before `lower-distruntime-to-idtr` converts those operations into `func.call` operations.
+## Read the request from the first rank
 
-## Why It Is Needed
+[transpose-shard.mlir](../examples/ecosystem/transpose-shard.mlir)
+builds rank 0's local tensor from four arguments. Supply 1, 2,
+3 and 4 mentally. The other rank's numbers never appear here.
 
-Distributed array compilers often need operations that are neither ordinary tensor math nor low-level MPI calls. A reshape or permutation of a distributed tensor may require moving data between processes. Encoding that directly as low-level runtime calls too early would hide important shape, offset, team, and dependency information.
+```mlir
+func.func @row0(%a: i64, %b: i64, %c: i64, %d: i64) -> tensor<?x?xi64> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c4 = arith.constant 4 : index
+  %local = tensor.from_elements %a, %b, %c, %d : tensor<2x2xi64>
+  %ready, %row = distruntime.copy_permute team 22 : i64 %local
+      g_shape %c4, %c2 l_offs %c0, %c0
+      to n_offs %c0, %c0 n_shape %c1, %c4 axes [1, 0]
+      : (tensor<2x2xi64>, index, index, index, index,
+         index, index, index, index)
+      -> (!distruntime.asynchandle, tensor<?x?xi64>)
+  "distruntime.wait"(%ready) : (!distruntime.asynchandle) -> ()
+  return %row : tensor<?x?xi64>
+}
+```
 
-The `distruntime` dialect keeps this information in MLIR. Its operations say which team participates, what the global shape is, where the local shard starts, what the new local shape and offset should be, and what tensor value represents the local result.
+| Field | Rank 0 | Rank 1 | Coordinates in |
+|:--|:--|:--|:--|
+| `g_shape` | `4,2` | `4,2` | Whole input |
+| `l_offs` | `0,0` | `2,0` | Origin of this input shard |
+| `axes` | `[1,0]` | `[1,0]` | Input axes in output order |
+| `n_offs` | `0,0` | `1,0` | Origin of this output shard |
+| `n_shape` | `1,4` | `1,4` | Size of this output shard |
 
-The dialect also models asynchronous communication. Asynchronous operations return `!distruntime.asynchandle`. The user must wait on that handle before consuming dependent results. This makes communication/computation overlap visible to the compiler while still allowing later lowering to a concrete runtime.
+The input type gives the **local** size. The axes determine
+the new **global** size, `2,4`. Confusing it with `n_shape`
+would ask each rank for the entire answer. Team 22 is an
+identifier shared by the participants, not the rank, a group
+size or an axis.
 
-The implication is that `distruntime` is a runtime-boundary dialect. It is higher-level than raw calls and lower-level than a distributed tensor algebra dialect.
+The operation has two results for a reason. `%row` identifies
+what to return; `%ready` identifies what to wait for. Independent
+work can go between the copy and the wait. Reading `%row` there
+would rely on data that might still be in flight. The quoted
+spelling of `"distruntime.wait"` is MLIR's generic operation
+syntax.
 
-## Implemented Scope Versus RFC Scope
-
-The local repository includes an RFC describing a broader DistRuntime dialect with operations such as team size, team member, allreduce, and halo exchange. Those are useful design context, but they are not all implemented in the local TableGen operation inventory.
-
-The implemented local dialect surface contains:
-
-- `distruntime.copy_reshape`
-- `distruntime.copy_permute`
-- `distruntime.wait`
-
-This chapter describes the implemented dialect, while using the RFC only to explain the intended role of the dialect.
-
-## Types And Interfaces
+## Types and Interfaces
 
 `!distruntime.asynchandle` is the custom type used to represent an asynchronous operation or communication handle. The type is opaque: the dialect does not define how it is implemented. The runtime lowering gives it concrete meaning.
 
-`AsyncOpInterface` marks asynchronous operations and exposes the values that depend on completion. In this checkout, `distruntime.copy_reshape` and `distruntime.copy_permute` implement the interface and report their output tensor as dependent.
+`AsyncOpInterface` marks asynchronous operations and exposes the values that depend on completion. In this revision, `distruntime.copy_reshape` and `distruntime.copy_permute` implement the interface and report their output tensor as dependent.
 
-The main data payloads are ranked tensors. Shape and offset information is passed as variadic `index` operands. The `team` is an attribute, commonly shown as an integer attribute in tests, such as `{team = 22 : i64}`. It is up to the lowering and runtime to interpret the team identifier.
+The main data payloads are ranked tensors. Shape and offset information is passed as variadic `index` operands. The `team` is an attribute, commonly shown as an integer attribute in tests, such as `team 22 : i64`. It is up to the lowering and runtime to interpret the team identifier.
 
-## Operation Inventory
+## Operation reference
 
-This checkout defines 3 `distruntime` operations.
+::: {.op-index dialect="distruntime"}
+:::
 
 ### `distruntime.copy_reshape`
 
@@ -103,17 +144,7 @@ It returns an async handle and the new local tensor.
 
 The semantic rule is simple: results of an asynchronous operation must be preceded by a wait before first use or consumption. In practice, this is the operation that makes async dependencies explicit in the IR.
 
-### Complete Op List
-
-For reference, the exact implemented operation names in this checkout are:
-
-```text
-distruntime.copy_permute, distruntime.copy_reshape, distruntime.wait
-```
-
-## Transformations And Conversions
-
-The local checkout defines 1 DistRuntime pass.
+## Transformations and conversions
 
 `lower-distruntime-to-idtr` lowers DistRuntime operations to calls into IDTR, the Intel Distributed Tensor Runtime. The pass also inserts private runtime function declarations at module scope.
 
@@ -130,52 +161,51 @@ For `distruntime.copy_reshape`, the lowering:
 
 For `distruntime.copy_permute`, the lowering is similar. It creates the output tensor, converts shape, offset, input, output, and axes data into runtime-call operands, selects a typed function name such as `_idtr_copy_permute_i64`, and replaces the operation with the runtime handle and output tensor.
 
-The pass inserts declarations for several runtime entry points, including `_idtr_nprocs`, `_idtr_prank`, typed `_idtr_reduce_all_*` declarations, typed `_idtr_copy_reshape_*` declarations, `_idtr_update_halo_*` declarations, `_idtr_wait`, and typed `_idtr_copy_permute_*` declarations. Some of those declarations support the broader runtime interface even if the local implemented operation set only lowers reshape, permute, and wait.
+The pass inserts declarations for several runtime entry points, including `_idtr_nprocs`, `_idtr_prank`, typed `_idtr_reduce_all_*` declarations, typed `_idtr_copy_reshape_*` declarations, `_idtr_update_halo_*` declarations, `_idtr_wait`, and typed `_idtr_copy_permute_*` declarations. Some of those declarations support the broader runtime interface even if the dialect only lowers reshape, permute, and wait.
 
-The exact pass name covered in this chapter is:
+## Inspect two different outcomes
 
-```text
-lower-distruntime-to-idtr
+Run both commands **on the original input**. They answer
+different questions.
+
+```bash
+imex-opt examples/ecosystem/transpose-shard.mlir --canonicalize
+imex-opt examples/ecosystem/transpose-shard.mlir \
+  --lower-distruntime-to-idtr -o calls.mlir
 ```
 
-## What It Implies
+**What is known at compile time?** In the first output,
+`n_shape` has become `tensor<1x4xi64>` on the copy result.
+A `tensor.cast` keeps the dynamic return type of the function.
+The cast changes the type information, not the availability
+of 5 and 7. The wait still matters.
 
-Seeing `distruntime.copy_reshape` means a reshape of distributed data is not purely local. The compiler expects a runtime-mediated redistribution to produce the local result shard.
+**What must run?** In `calls.mlir` skip the private declarations
+and find `@row0`. Follow the operand of `call @_idtr_wait`
+back to `call @_idtr_copy_permute_i64`. It is an `i64` handle.
+The data itself goes through a separate output descriptor.
+The function returns the tensor associated with that storage,
+not the integer returned by the runtime call.
 
-Seeing `distruntime.copy_permute` means a dimension permutation of distributed data is not purely local. The `axes` attribute describes the logical permutation, and the runtime is responsible for moving the necessary data.
+On the pinned build, running canonicalization **before** this
+IDTR lowering produces a verifier diagnostic: `tensor.empty`
+receives two dynamic sizes for a now-static shape. This is
+a limitation of that lowering, not evidence that the transpose
+requires a different local shape. Keep the two experiments
+separate. Neither command starts a second rank or supplies a
+runtime. The rows above are the expected ownership calculation.
 
-Seeing `!distruntime.asynchandle` means an operation has started but may not be complete. Look for `distruntime.wait` before trusting dependent results.
+Finally, change the *output partition* on paper. Give rank 0
+both rows of the first two columns, and rank 1 both rows of
+the last two columns. Each rank can now transpose just its
+own square. This is why a compiler choosing the next layout
+can save more communication than one optimizing the local
+transpose alone.
 
-Seeing `distruntime.wait` means the compiler is making an asynchronous dependency explicit. After `lower-distruntime-to-idtr`, this becomes a call to `_idtr_wait`.
+## Sources and tests
 
-Seeing `lower-distruntime-to-idtr` in a pipeline means the compiler is leaving the DistRuntime abstraction and committing to IDTR function calls and unranked memref descriptors.
-
-## How To Read DistRuntime IR
-
-Start with the team attribute. That identifies the group of processes or participants involved in the distributed operation.
-
-Next, read the shape operands. `gShape` describes the global input tensor, `lOffsets` describes where the local input shard sits, and `nlShape` plus `nlOffsets` describe the local output shard.
-
-Then inspect the async handle. The first result is the handle, and the second result is the local output tensor. A correct consumer should wait on the handle before using the output value.
-
-Finally, check whether the op has already been lowered. Runtime-call IR will contain typed `_idtr_copy_reshape_*`, `_idtr_copy_permute_*`, or `_idtr_wait` calls instead of `distruntime` operations.
-
-## Minimal Example
-
-This simplified example starts a distributed reshape copy, waits for completion, and returns the local output tensor:
-
-```mlir
-%handle, %out = distruntime.copy_reshape %local
-  g_shape %g0, %g1
-  l_offs %o0, %o1
-  to n_g_shape %ng0
-  n_offs %no0
-  n_shape %ns0
-  {team = 22 : i64}
-  : (tensor<?x?xi64>, index, index, index, index, index, index, index)
-  -> (!distruntime.asynchandle, tensor<?xi64>)
-
-distruntime.wait %handle : !distruntime.asynchandle
-```
-
-Read this as "for team 22, copy the local shard of a globally shaped input into the local shard of a reshaped output, then wait for the asynchronous runtime operation to finish."
+- [Dialect definitions](https://github.com/intel/mlir-extensions/blob/5ffe22e0705cea0024c6040395df276b25c3f60e/include/imex/Dialect/DistRuntime/IR/DistRuntimeOps.td)
+- [Shape refinement and folding](https://github.com/intel/mlir-extensions/blob/5ffe22e0705cea0024c6040395df276b25c3f60e/lib/Dialect/DistRuntime/IR/CopyPermuteOp.cpp)
+- [Reshape and permutation call signatures](https://github.com/intel/mlir-extensions/blob/5ffe22e0705cea0024c6040395df276b25c3f60e/test/Dialect/DistRuntime/Transforms/DistRuntimeToIDTR.mlir)
+- [Output descriptors and runtime declarations](https://github.com/intel/mlir-extensions/blob/5ffe22e0705cea0024c6040395df276b25c3f60e/lib/Dialect/DistRuntime/Transforms/DistRuntimeToIDTR.cpp)
+- [Broader proposal](https://github.com/intel/mlir-extensions/blob/5ffe22e0705cea0024c6040395df276b25c3f60e/docs/rfcs/DistRuntimeDialect.md) The RFC discusses further collectives; a runtime declaration alone does not define a dialect operation.

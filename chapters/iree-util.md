@@ -1,30 +1,85 @@
 # IREE `util` Dialect
 
-The IREE `util` dialect is the common support dialect used across IREE's compiler pipeline. It provides shared types, attributes, structural operations, globals, lists, byte buffers, compiler hints, and runtime-facing utility operations that other IREE dialects build on.
+In the [HAL dump](iree-hal.md) a function loads a command
+buffer from a global instead of recording the same dispatch
+on every call. Who put the command buffer there? Why can a
+function trust the value it finds?
 
-For a beginner, the easiest way to understand `util` is to think of it as IREE's bridge between generic MLIR and IREE's runtime model. A frontend may start with `func.func`, tensors, memrefs, constants, and ordinary MLIR control flow. IREE eventually needs module initialization, global state, callable functions with ABI details, byte buffers, status checks, resource constants, and enough metadata to drive codegen and runtime serialization. The `util` dialect carries those concepts.
+The `util` dialect carries parts of an IREE program that live
+outside any one kernel: functions and calls, startup work,
+persistent state, lists, byte buffers and error handling. These
+operations can coexist with tensor computations near the start
+of compilation and with device handles much later. To understand
+them, separate **what happens once when a module instance is
+initialized** from **what can happen on every invocation**.
 
-This dialect is not a high-level math dialect. It does not describe neural network layers, tensor algebra, GPU kernels, or executable binaries by itself. Instead, it supplies the common infrastructure that lets higher-level and lower-level IREE dialects cooperate.
+## Where does a row start?
 
-## Why This Dialect Exists
+A tightly packed row contains three elements of four bytes each.
+To reach the next row from the current one, advance 12 bytes.
+Here is a deliberately indirect way to compute that stride,
+[row-bytes.mlir](../examples/ecosystem/row-bytes.mlir):
 
-MLIR has many generic dialects, but IREE needs a portable runtime-facing layer. For example, MLIR `memref` is a compiler abstraction for memory references; IREE's runtime often wants a byte buffer with explicit offsets and lengths. MLIR `func.func` is a generic function; IREE needs a function operation that can carry tied operand information, ABI reflection, inlining policy, and runtime interop metadata. MLIR attributes can inline large dense constants; IREE needs resource-backed and serializable forms that do not explode compiler memory use.
+```mlir
+util.global private @width = 3 : i32
+util.global private @stride : i32
+util.initializer {
+  %n = util.global.load @width : i32
+  %four = arith.constant 4 : i32
+  %bytes = arith.muli %n, %four : i32
+  util.global.store %bytes, @stride : i32
+  util.return
+}
+util.func public @row_bytes() -> i32 {
+  %size = util.global.load @stride : i32
+  util.return %size : i32
+}
+```
 
-The `util` dialect exists to express those cross-cutting ideas in one place. It is deliberately broad. It has function-like operations, global variables, list and buffer operations, type conversion helpers, compiler assumptions, and debug-only operations. Many IREE passes depend on it because it provides a stable shared vocabulary.
+There are two kinds of names here. `@width` and `@stride` are
+[symbols](terminology/symbol.md) that different bodies can
+refer to. `%n` and `%bytes` are local SSA values. You cannot
+refer to `%bytes` directly from `@row_bytes`. The initializer
+stores the computed integer in a module global; the function
+loads it when called.
 
-The dialect also gives IREE a place to encode analyses and decisions. `util.assume.int` stores integer range and divisibility assumptions. `util.numeric.optional_narrow` records that a numeric narrowing is valid but optional. `util.hoistable_conversion` marks conversions that can be moved into globals. `util.optimization_barrier` blocks otherwise tempting rewrites when preserving a value boundary matters.
+Notice what the declarations **omit**. There is no `mutable`
+on either global. `@width` already has an initial value.
+`@stride` has none at its declaration, so the initialization
+store supplies it. That store is compatible with an immutable
+global. Arbitrary later writes from a public function would not be.
 
-## When To Use It
+## How much of this code must run?
 
-You will usually read `util` IR when you are looking at IREE before or after input conversion, global optimization, executable packaging, or VM/runtime lowering. It appears in modules that need initialization order, global constants, imported resources, serialized data, or runtime callable functions.
+```bash
+iree-opt examples/ecosystem/row-bytes.mlir \
+  --iree-util-verify-initialization-order --iree-util-fold-globals
+```
 
-Use `util` when you need to understand how IREE represents host-side program structure. A `util.initializer` describes module initialization. A `util.global` describes state or constant storage. A `util.func` describes an IREE function. `util.call` and `util.return` describe calls and returns in that structural world.
+In this case the two globals and initializer disappear. The
+remaining function contains an `arith.constant 12 : i32` and
+a `util.return`. Work backwards from the load. No call can
+replace the stride. The stride comes from a product whose two
+inputs are constants. The private globals have no other
+observable use. Once the product is folded there is nothing
+left to initialize.
 
-Use the buffer operations when the compiler has moved from typed memory references to byte-addressed runtime storage. A `!util.buffer` is a reference-counted byte buffer. Operations such as `util.buffer.load`, `util.buffer.store`, `util.buffer.copy`, and `util.buffer.fill` operate in byte offsets and lengths.
+You can check the answer independently of the textual rewrite:
 
-Avoid reading `util` as though it were one cohesive source language. It is more like a toolbox. The operations are grouped by purpose, and many only make sense in a particular compiler phase.
+```bash
+iree-compile examples/ecosystem/row-bytes.mlir \
+  --iree-hal-target-backends=vmvx -o row.vmfb
+iree-run-module --module=row.vmfb --device=local-task --function=row_bytes
+```
 
-## Core Types And Attributes
+The result is `i32=12`. There is no device kernel to find in
+this particular computation. The VM can return the integer
+directly. A real device selection or command buffer creation,
+by contrast, may need information that only exists at runtime.
+“Initialized once” and “known at compile time” are different
+properties.
+
+## Runtime types and attributes
 
 The major `util` types are:
 
@@ -53,9 +108,12 @@ The common `util` attributes are:
 
 These types and attributes explain much of the dialect's design. The dialect is concerned with object references, buffers, serialization, globals, initialization, and compiler/runtime metadata.
 
-## Operation Inventory
+## Operation reference
 
-### Type And Value Utilities
+::: {.op-index dialect="util"}
+:::
+
+### Type and Value Utilities
 
 | Operation | What It Means |
 | --- | --- |
@@ -131,7 +189,7 @@ These types and attributes explain much of the dialect's design. The dialect is 
 | `util.buffer.store` | Stores a typed value into a byte buffer using buffer size, byte offset, and byte length. |
 | `util.buffer.hash` | Computes a hash over a byte range of a buffer. |
 
-### Strings And Status
+### Strings and Status
 
 | Operation | What It Means |
 | --- | --- |
@@ -139,7 +197,7 @@ These types and attributes explain much of the dialect's design. The dialect is 
 | `util.string.itoa` | Converts an integer to its decimal string representation. |
 | `util.status.check_ok` | Raises a global failure if a status value is not OK. |
 
-## Transformations And Passes
+## Transformations
 
 | Pass | Role |
 | --- | --- |
@@ -168,7 +226,7 @@ These types and attributes explain much of the dialect's design. The dialect is 
 | `iree-util-test-float-range-analysis` | Tests floating-point range analysis. |
 | `iree-util-test-integer-divisibility-analysis` | Tests integer divisibility analysis. |
 
-## Conversion Paths
+## Conversions
 
 The util conversion helpers are as important as the operations themselves.
 
@@ -180,19 +238,44 @@ The util conversion helpers are as important as the operations themselves.
 
 `populateGenericStructuralConversionPatterns` rewrites structural operations in `util`, `func`, `cf`, `arith`, and `scf` when type conversion changes their operand, result, or region types. This is why util is common in cross-dialect conversion: it helps keep structure valid while types are changing.
 
-## How To Read Util IR
+## Break one assumption at a time
 
-Start with the module-level structure. Look for `util.global` and `util.initializer` first. They tell you what persistent state exists and how that state is initialized. If initialization-order verification fails, the problem is usually an initializer touching a global too early, writing an immutable global more than once, or mutating a global that should only receive its initial value.
+First change the declaration to `util.global private @stride = 0 : i32`
+and run the initialization-order verifier on its own. Zero
+seems like a harmless fallback, but the diagnostic says that
+the immutable global has **both** an initial value and a store
+in an initializer. Remove the redundant initialization. Making
+the global mutable would change the program's contract to hide
+an error in the example.
 
-Next, read callable structure. `util.func` and `util.call` behave like ordinary functions and calls, but they often carry ABI, inlining, reflection, tied operand, or VM interop metadata. Those attributes are often more important than the body when you are debugging import or runtime boundary behavior.
+Next inspect [mutable-stride.mlir](../examples/ecosystem/mutable-stride.mlir).
+This variant really does allow writes: it declares a mutable
+stride and adds a public setter.
 
-Then inspect globals and resources. `util.global.load`, `util.global.store`, `util.global.address`, and their indirect forms are the access points. If constants are large, `iree-util-import-resources`, `iree-util-hoist-into-globals`, `iree-util-fold-globals`, and `iree-util-fuse-globals` may change where data lives without changing the visible program result.
+```bash
+iree-opt examples/ecosystem/mutable-stride.mlir \
+  --iree-util-verify-initialization-order --iree-util-fold-globals
+```
 
-Finally, read buffers as byte-addressed storage. `util.buffer.load` and `util.buffer.store` are not high-level tensor operations. They are byte-buffer operations with explicit sizes and offsets. If you see them after memref conversion, the original typed memory abstraction has already been lowered.
+The product still folds to 12. The load **doesn't** fold.
+After a call to `set_stride(20)`, a later call to `row_bytes`
+in the same module instance must observe 20. A test that starts
+a fresh process for each call would test initialization twice
+and miss this behavior.
 
-## What It Implies
+Finally, imagine making only `@width` mutable and exposing a
+setter for it. Would the stride automatically track the new
+width? No. The initializer read a value once. It did not create
+a live formula between the globals. If the intended behavior
+is a stride that tracks width, compute it at the read or update
+the stored stride along with the width. This same distinction
+matters when a cached [HAL](iree-hal.md) object depends on
+the device chosen at initialization.
 
-Seeing `util` usually means the compiler is crossing an infrastructure boundary. It may be importing source IR into IREE, preserving ABI metadata, lowering generic memory into runtime buffers, moving constants into globals, or preparing module state for later serialization.
+## Sources and tests
 
-The implication for beginners is that `util` is less about one execution model and more about IREE's shared contracts. The structural ops define how IREE modules call and initialize. The global ops define how state is stored and accessed. The buffer ops define how byte storage is represented. The hint ops tell optimizers what they may assume or must avoid. The passes keep those contracts consistent while other dialects do the domain-specific work.
-
+- [Dialect definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/Util/IR/UtilOps.td)
+- [Legal stores, duplicate initialization and indirect calls](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/Util/Transforms/test/verify_initialization_order.mlir)
+- [Uniform and nonuniform writes](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/Util/Transforms/test/fold_globals.mlir)
+- [Constant propagation across global uses](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/Util/Transforms/FoldGlobals.cpp)
+- [Moving suitable expressions to initialization](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/src/iree/compiler/Dialect/Util/Transforms/HoistIntoGlobals.cpp)

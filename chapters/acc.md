@@ -1,107 +1,133 @@
 # `acc` Dialect
 
-## Beginner Summary
+A loop adds one to each of eight measurements. It contains one load
+and one store per element. After compiling for an accelerator, the
+program moves the entire array to the device and back. Where did
+those transfers come from if the source never mentioned a copy?
 
-`acc` is the MLIR dialect for OpenACC.
+OpenACC lets a programmer describe a computation and its data
+environment using directives. The `acc` dialect preserves those
+choices long enough for a compiler to make implicit data rules
+explicit, analyze the loop, and prepare host and device code. A
+compiler that jumped directly to a [GPU launch](gpu.md) would
+already have needed to decide which copy of each array the kernel
+should use.
 
-OpenACC is a directive-based programming model. A C, C++, or Fortran frontend
-can use it to say "this region can run in parallel", "this data should be
-available on the device", or "this loop has gang, worker, or vector
-parallelism" without immediately choosing a final GPU or CPU implementation.
+## Read the loop before looking for transfers
 
-The `acc` dialect preserves those OpenACC meanings in MLIR. It is not just a
-runtime-call dialect. It models high-level OpenACC constructs, decomposed data
-clauses, loop parallelism, atomic operations, routines, privatization recipes,
-and lower-level code-generation forms used on the path toward GPU and LLVM IR.
+In [offload.mlir](../examples/offload.mlir), assume the caller
+supplies a host array. The loop has no enclosing data region
+establishing a device copy in advance.
 
-You usually see `acc` after a frontend has parsed OpenACC directives and before
-the compiler has fully lowered offload regions to GPU, SCF, LLVM, and runtime
-calls.
+```mlir
+func.func @offset(%samples: memref<8xf32>) {
+  %lo = arith.constant 0 : index
+  %hi = arith.constant 8 : index
+  %step = arith.constant 1 : index
+  acc.parallel {
+    acc.loop gang vector control(%i : index) =
+        (%lo : index) to (%hi : index) step (%step : index) {
+      %x = memref.load %samples[%i] : memref<8xf32>
+      %one = arith.constant 1.0 : f32
+      %next = arith.addf %x, %one : f32
+      memref.store %next, %samples[%i] : memref<8xf32>
+      acc.yield
+    } independent
+    acc.yield
+  }
+  return
+}
+```
 
-## Why This Dialect Exists
+The loop covers positions 0 through 7. At position 3, if the
+old measurement was 6.5 the new one is 7.5. The loop reads and
+writes only its own element. That is why the independence claim
+is reasonable. Changing the load to read an element concurrently
+written by another iteration would require new reasoning.
 
-OpenACC carries source-level intent that would be lost if a frontend lowered
-directly to runtime calls.
+`gang` and `vector` describe levels of parallel work. They do
+not tell us whether a device allocation already exists, which
+values it initially contains, or when the host will see the result.
+Those are data-environment questions.
 
-For example, these source concepts need to remain visible to the compiler:
+## Expose the hidden data policy
 
-- compute constructs such as `parallel`, `kernels`, and `serial`;
-- loop parallelism clauses such as `gang`, `worker`, `vector`, `seq`,
-  `independent`, `auto`, `collapse`, and `tile`;
-- structured and unstructured data lifetimes;
-- entry and exit behavior for data clauses such as `copy`, `copyin`,
-  `copyout`, `create`, `present`, `deviceptr`, `attach`, and `delete`;
-- implicit data mapping rules;
-- privatization, firstprivate, and reduction semantics;
-- `routine` directives for functions called from accelerator code;
-- host fallback behavior when an `if` clause disables device execution.
+```bash
+mlir-opt examples/offload.mlir --acc-implicit-data
+```
 
-The dialect makes those semantics inspectable and transformable. That lets MLIR
-run analysis, verification, canonicalization, region rewriting, GPU preparation,
-and LLVM IR translation without throwing away OpenACC structure too early.
+Follow the buffer, not the arithmetic. The transformation introduces
+an `acc.copyin` before the parallel region and an `acc.copyout` after
+it. The parallel operation now carries an explicit data operand.
+Inside the loop, the load and store refer to the accelerator-side
+value produced by the entry operation. The original host argument
+is still the destination of the exit operation.
 
-## When It Matters
+This explains both directions. The initial value matters because the
+loop increments rather than overwrites. The result matters on the
+host because we intend to observe the updated array there. Removing
+the entry transfer could lose the 6.5. Removing the exit transfer
+could leave the host observing 6.5 even after the device computed
+7.5. Actual movement depends on the runtime data environment and
+whether a suitable mapping already exists.
 
-`acc` matters when compiling OpenACC-enabled source code.
+## Lower the computation separately
 
-You are likely to see it when:
+```bash
+mlir-opt examples/offload.mlir \
+  --pass-pipeline='builtin.module(acc-implicit-data,func.func(acc-compute-lowering))'
+```
 
-- a frontend lowers OpenACC pragmas or directives to MLIR;
-- data clauses are decomposed into explicit entry and exit operations;
-- implicit data attributes need to be generated;
-- OpenACC compute regions are prepared for device execution;
-- OpenACC loops are converted to `scf.for` or `scf.parallel`;
-- routines are specialized for accelerator execution;
-- host fallback code is created for OpenACC `if` clauses;
-- OpenACC data operations are translated to LLVM IR runtime mapper calls.
+The two passes run at different levels. `acc-implicit-data`
+operates on the module. `acc-compute-lowering` operates on a
+function-like operation. Running both directly on the module
+can produce an "unable to schedule pass" error on this revision.
 
-It is less relevant for programs that do not use OpenACC. It is also not the
-final GPU dialect. In a full offload pipeline, `acc` cooperates with `scf`,
-`gpu`, `memref`, `llvm`, and target-specific dialects.
+Look for `acc.kernel_environment` around `acc.compute_region`.
+The region has an explicit input bound to the mapped buffer. In
+this example the loop becomes `scf.parallel` with
+`acc.par_dims` naming block and thread dimensions. The copy
+operations remain outside the compute environment. We have changed
+how work is expressed without losing the source's data intent.
 
-## When To Use It
+This is a good point to inspect a performance problem. For eight
+`f32` values, a separate-memory system that copies everything in
+both directions would transfer 32 bytes each way for eight
+additions, plus launch overhead. Repeating the whole region a
+hundred times could make movement dominate the computation.
 
-Use `acc` when the source program has OpenACC semantics that should survive into
-MLIR.
+## Keep the right version resident
 
-This includes:
+Suppose a second device loop consumes the updated measurements
+before the host needs them. An enclosing data region can let both
+computations share a device mapping and postpone the transfer back.
+That is correct only if every host read and write in between is
+accounted for. A host update may require a transfer to the device;
+a host observation may require a transfer in the other direction.
 
-- frontend lowering from C, C++, or Fortran OpenACC;
-- compiler passes that reason about OpenACC data mapping or offload regions;
-- transformations that prepare OpenACC loops for GPU-like parallel execution;
-- lowering flows that must preserve source-level directive information for
-  diagnostics or later decisions.
+Use a presence requirement when a surrounding contract guarantees
+the mapping exists. Do not replace a required copy with `present`
+merely to hide a transfer in the IR. For asynchronous regions also
+identify the wait that makes the result available before the host
+reads it or destroys the mapping.
 
-Do not use `acc` as a generic parallel programming dialect. If your input is
-already target-independent loop IR, use `scf`, `affine`, `linalg`, or `gpu` as
-appropriate. Use `acc` when the OpenACC programming model itself is part of the
-meaning.
-
-## Core Concepts
+## Core concepts
 
 ### High-Level Constructs
 
-The dialect has operations that directly correspond to OpenACC constructs:
+Start by looking for the directive that owns the computation.
+`acc.parallel` carries parallelism specified by the programmer.
+`acc.kernels` gives the compiler more freedom to find parallel
+work, while `acc.serial` describes serial execution on the device.
+An `acc.loop` inside a construct carries a more local decision
+about a particular loop.
 
-```mlir
-acc.parallel
-acc.kernels
-acc.serial
-acc.loop
-acc.data
-acc.enter_data
-acc.exit_data
-acc.host_data
-acc.update
-acc.init
-acc.shutdown
-acc.set
-acc.wait
-acc.routine
-```
-
-These are useful early because they look like the original program. A beginner
-should read them as "OpenACC syntax, represented in MLIR form."
+Then find the lifetime of the mapping. An `acc.data` region can
+enclose two compute regions, so leaving the first need not copy
+the array back. `acc.enter_data` and `acc.exit_data` can separate
+those lifetime boundaries across functions. A host observation
+between them may require an `acc.update`. None of these names
+alone tells you whether a transfer occurred on a particular run.
 
 ### Decomposed Data Clauses
 
@@ -126,22 +152,37 @@ OpenACC data clauses can map array slices. `acc.bounds` records normalized
 zero-based bounds information so the dialect does not need to understand every
 source language's array model.
 
-The type for a bounds value is:
+An array has ten elements. The host selects four consecutive
+elements starting at offset 2. Which number is the length and
+which is the last selected position? Read the four queries before
+looking at the answer.
 
 ```mlir
-!acc.data_bounds_ty
+func.func @slice() -> (index, index, index, index) {
+  %two = arith.constant 2 : index
+  %four = arith.constant 4 : index
+  %bounds = acc.bounds lowerbound(%two : index) extent(%four : index)
+  %lo = acc.get_lowerbound %bounds : (!acc.data_bounds_ty) -> index
+  %hi = acc.get_upperbound %bounds : (!acc.data_bounds_ty) -> index
+  %len = acc.get_extent %bounds : (!acc.data_bounds_ty) -> index
+  %step = acc.get_stride %bounds : (!acc.data_bounds_ty) -> index
+  return %lo, %hi, %len, %step : index, index, index, index
+}
 ```
 
-Accessor operations expose parts of a bounds value:
+The selected offsets are 2, 3, 4 and 5. The lower bound is 2,
+the inclusive upper bound is 5 and the extent is 4. The missing
+stride defaults to 1. Passing the extent as an inclusive upper
+bound instead would omit the last element. `!acc.data_bounds_ty`
+keeps these related quantities together. A consumer can query
+the descriptor without knowing which fields the frontend supplied.
 
-```mlir
-acc.get_lowerbound
-acc.get_upperbound
-acc.get_extent
-acc.get_stride
-```
+On this build `--canonicalize` leaves all four queries in the IR.
+Their meaning follows from the
+[accessor definitions](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/OpenACC/OpenACCOps.td#L643),
+not from a guarantee that the optimizer evaluates them here.
 
-### Structured And Unstructured Data
+### Structured and Unstructured Data
 
 Structured data operations are tied to a lexical region, such as `acc.data` or
 data clauses on `acc.parallel`. Unstructured data operations are standalone
@@ -182,50 +223,57 @@ parallel dimensions with attributes such as:
 
 ```mlir
 #acc.par_dim<thread_x>
-#acc.par_dims[block_x, thread_x]
+#acc<par_dims[block_x, thread_x]>
 ```
 
-The codegen mapping uses these to attach GPU-style execution dimensions to
-SCF loops and compute regions.
+In the `offload.mlir` example, look just after the closing brace
+of `scf.parallel` for
+`acc.par_dims = #acc<par_dims[block_x, thread_x]>`. The left side
+is the key on the loop. The right side is a single attribute
+containing two dimensions. The list does not specify a block or
+thread **count**. The same two names could describe a much larger
+iteration space. In contrast, `acc.par_width` takes the singular
+`#acc.par_dim<thread_x>` when it describes a width for just one
+dimension. Notice the different placement of the angle brackets.
 
 ### Recipes
 
-Privatization, firstprivate, and reduction can require source-language-specific
-initialization, copying, combining, or destruction. The `acc` dialect stores
-those rules in recipe operations:
+Suppose four workers each increment a private copy of a counter.
+A private scratch counter needs storage for each worker. A
+firstprivate counter also needs its initial value copied from the
+enclosing scope. A reduction needs a rule for combining the workers'
+partial answers. Four partial counts of 3, 0, 2 and 1 should give
+6, not the last worker's 1.
 
-```mlir
-acc.private.recipe
-acc.firstprivate.recipe
-acc.reduction.recipe
-```
-
-Recipe materialization later clones those regions into the construct that uses
-them. This keeps the high-level OpenACC operation clean while still allowing
-complex C++, Fortran, or frontend-specific behavior.
+The corresponding definitions are `acc.private.recipe`,
+`acc.firstprivate.recipe` and `acc.reduction.recipe`. A recipe
+stores regions describing the work, which may involve constructors
+or cleanup for a source-language object. Recipe materialization
+clones those regions where the private copies are needed. Look for
+a combiner when a result must survive the parallel region; separate
+storage alone cannot produce that result.
 
 ### Compute Lowering
 
-High-level compute constructs can be lowered to:
+Read the lowered example from the outside in. Which mappings
+surround the computation? Look at `acc.kernel_environment`.
+Which values enter the device body? Follow the input bindings of
+`acc.compute_region`. Which parallel dimension has a launch width?
+Look for `acc.par_width` and its dimension attribute. The width
+can still be unknown.
 
-```mlir
-acc.kernel_environment
-acc.compute_region
-acc.par_width
-```
-
-`acc.kernel_environment` captures the data environment. `acc.compute_region`
-contains the code intended for device execution. `acc.par_width` describes a
-known or unknown launch width for a parallel dimension.
-
-This is an intermediate OpenACC code-generation form. It is closer to GPU
-execution than `acc.parallel`, but it is still in the `acc` dialect.
+These operations retain OpenACC information even though the
+source construct has disappeared. Seeing `acc.compute_region`
+does not mean a target kernel has been emitted.
 
 ## Operations
 
-The `acc` dialect defines 64 generated operations.
+::: {.op-index dialect="acc"}
+:::
 
-### Compute And Control Constructs
+The `acc` dialect defines 71 operations.
+
+### Compute and Control Constructs
 
 | Operation | Purpose |
 |---|---|
@@ -320,6 +368,12 @@ These are lower-level than the frontend-like constructs.
 
 | Operation | Purpose |
 |---|---|
+| `acc.alloc`, `acc.free` | Allocate device storage and end its lifetime. Allocating it does not initialize it from the host. |
+| `acc.map_info` | Record mapping information for offload lowering. |
+| `acc.on_device` | Query the execution environment via the runtime. |
+| `acc.gpu_shared_memory` | Request storage shared by the workgroup inside a compute region. |
+| `acc.reduction_accumulate_array` | Accumulate array elements using the specified bounds and parallel dimension. |
+| `acc.reduction_destroy` | Finish the lifetime of a private reduction variable. |
 | `acc.kernel_environment` | Captures the data environment around a lowered compute region. |
 | `acc.compute_region` | Isolated region prepared for device execution. Carries launch arguments and captured inputs. |
 | `acc.par_width` | Represents the launch width for a GPU parallel dimension such as `thread_x` or `block_x`. |
@@ -332,7 +386,7 @@ These are lower-level than the frontend-like constructs.
 | `acc.reduction_combine` | Combines a private reduction value into a shared reduction value. |
 | `acc.reduction_accumulate` | Accumulates a partial value into a private reduction value. |
 
-## Attributes And Types
+## Attributes and Types
 
 ### Types
 
@@ -345,7 +399,7 @@ These are lower-level than the frontend-like constructs.
 `acc.compute_region` can also use `!gpu.async.token` as an optional stream
 operand. That type comes from the `gpu` dialect, not from `acc`.
 
-### Important Attributes And Enums
+### Important Attributes and Enums
 
 | Attribute or enum | Important values |
 |---|---|
@@ -360,13 +414,13 @@ operand. That type comes from the `gpu` dialect, not from `acc`.
 | `CombinedConstructsType` | `kernels_loop`, `parallel_loop`, `serial_loop`. |
 | `Construct` | IDs for OpenACC constructs such as parallel, kernels, loop, data, enter data, exit data, host data, atomic, declare, init, shutdown, set, update, routine, wait, runtime API, and serial. |
 | `#acc.par_dim<...>` | One GPU parallel dimension used during codegen. |
-| `#acc.par_dims[...]` | Ordered list of GPU parallel dimensions. |
+| `#acc<par_dims[...]>` | Ordered list of GPU parallel dimensions. |
 | `#acc.var_name<...>` | Carries a source variable name for diagnostics and analysis. |
 | `#acc.declare<...>` and `#acc.declare_action<...>` | Carry declare metadata on globals and declare actions. |
 
 ## Transformations
 
-### Data And Semantic Completion
+### Data and Semantic Completion
 
 | Pass | Purpose |
 |---|---|
@@ -376,11 +430,11 @@ operand. That type comes from the `gpu` dialect, not from `acc`.
 | `openacc-legalize-data-values` | Rewrites uses in compute regions to use the accelerator values produced by data-clause operations. |
 | `offload-target-verifier` | Verifies that values and symbols used in offload regions are legal for the chosen execution model. |
 
-The implicit-data pass is especially important for beginners. OpenACC lets many
-variables get data attributes implicitly. In MLIR, those implicit choices become
+OpenACC allows data attributes to be inferred from the construct
+and the values used inside it. In MLIR, those implicit choices become
 explicit `acc.copyin`, `acc.firstprivate`, `acc.present`, or related operations.
 
-### Region And Loop Rewriting
+### Region and Loop Rewriting
 
 | Pass | Purpose |
 |---|---|
@@ -390,7 +444,7 @@ explicit `acc.copyin`, `acc.firstprivate`, `acc.present`, or related operations.
 | `offload-livein-value-canonicalization` | Sinks or rematerializes live-in values for regions that will be outlined. |
 | `acc-emit-remarks-loop` | Emits optimization remarks explaining loop parallelism mapping. |
 
-### Recipe And Privatization Lowering
+### Recipe and Privatization Lowering
 
 | Pass | Purpose |
 |---|---|
@@ -400,7 +454,7 @@ This pass turns symbolic recipe references into actual IR. It may introduce
 operations such as `acc.firstprivate_map`, `acc.reduction_init`, and
 `acc.reduction_combine_region`.
 
-### Compute And Device Specialization
+### Compute and Device Specialization
 
 | Pass | Purpose |
 |---|---|
@@ -416,7 +470,7 @@ operations such as `acc.firstprivate_map`, `acc.reduction_init`, and
 constructs. It is where high-level OpenACC compute regions become the
 intermediate `acc.compute_region` representation.
 
-## Conversions / Lowering Paths
+## Conversions and lowering
 
 ### `convert-openacc-to-scf`
 
@@ -446,12 +500,12 @@ It rewrites:
 - launch-related clauses to `acc.par_width`;
 - `acc.loop` to `scf.parallel`, `scf.for`, or `scf.execute_region` depending
   on its context and parallelism mode;
-- loop parallelism to `#acc.par_dims[...]` attributes.
+- loop parallelism to `#acc<par_dims[...]>` attributes.
 
 This is where the IR stops looking like source-level OpenACC and starts looking
 like a compiler-managed offload region.
 
-### Host And Device Specialization
+### Host and Device Specialization
 
 OpenACC `if` clauses and separate host/device compilation require
 specialization.
@@ -469,7 +523,7 @@ These passes are why the dialect has both high-level operations and helper
 operations. The compiler needs a place to stand while it splits one source
 construct into different execution paths.
 
-### Routine And GPU Lowering
+### Routine and GPU Lowering
 
 OpenACC routines are handled by a sequence of transforms:
 
@@ -520,9 +574,9 @@ Real pipelines vary. The main principle is stable: preserve OpenACC meaning
 early, make implicit clauses explicit, lower compute regions structurally, then
 specialize for host/device and translate runtime data operations late.
 
-## Example IR
+## More examples
 
-### A Simple Parallel Region With A Loop
+### A Simple Parallel Region with a Loop
 
 ```mlir
 module {
@@ -533,7 +587,7 @@ module {
       acc.loop gang vector control(%i : index) =
           (%c0 : index) to (%n : index) step (%c1 : index) {
         acc.yield
-      } attributes {independent = [#acc.device_type<none>]}
+      } independent
       acc.yield
     }
     return
@@ -559,7 +613,7 @@ module {
 }
 ```
 
-`acc.copyin` creates the accelerator-side value. `acc.data` uses that value in
+`acc.copyin` provides the accelerator-side value. `acc.data` uses that value in
 its data operand list. `acc.delete` models the exit action.
 
 ### A Lowered Compute Region
@@ -567,11 +621,11 @@ its data operand list. `acc.delete` models the exit action.
 ```mlir
 module {
   func.func @compute_region(%data : memref<1024xf32>, %width : index) {
-    %w = acc.par_width %width {par_dim = #acc.par_dim<thread_x>}
+    %w = acc.par_width %width par_dim(#acc.par_dim<thread_x>)
     acc.compute_region launch(%tid = %w)
         ins(%arg0 = %data) : (memref<1024xf32>) {
       acc.yield
-    } {origin = "acc.parallel"}
+    } <{origin = "acc.parallel"}>
     return
   }
 }
@@ -580,7 +634,7 @@ module {
 This is no longer a source-like `acc.parallel`. It is an isolated offload region
 with an explicit launch-width operand and explicit captured inputs.
 
-### Standalone Data With An `if` Clause
+### Standalone Data with an `if` Clause
 
 ```mlir
 module {
@@ -595,33 +649,20 @@ module {
 `convert-openacc-to-scf` can lower this to an `scf.if` containing an
 unconditional `acc.enter_data`.
 
-## Mental Model
+## Test the data contract
 
-Think of `acc` as a staged representation of OpenACC.
+Use an input that is neither zero nor uniform. For example,
+`[0, 1, 2, 3, 4, 5, 6, 7]` should produce `[1, 2, 3, 4, 5, 6, 7, 8]`.
+Running twice on the same array should produce values starting at
+2. This catches an implementation that repeatedly uses a stale
+initial copy. Change one host element between the two calls to
+test the other direction of synchronization.
 
-At the beginning, it looks like the source program:
+The [implicit-data tests](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/OpenACC/acc-implicit-data.mlir)
+also show why an array and a scalar can receive different default
+treatment in different compute constructs.
 
-```text
-parallel, kernels, serial, loop, data, update, routine
-```
-
-In the middle, it makes hidden OpenACC semantics explicit:
-
-```text
-copyin, create, present, copyout, delete, bounds, recipes, implicit clauses
-```
-
-Later, it becomes an offload-oriented form:
-
-```text
-kernel_environment, compute_region, par_width, par_dims, reduction helpers
-```
-
-At the end, the remaining OpenACC data/runtime operations are translated to
-LLVM IR runtime calls, while compute code is handled through SCF, GPU, and
-target-specific lowering.
-
-## Gotchas
+## Common mistakes
 
 - `acc` is semantic IR, not just syntax. A simple source clause may become
   multiple operations.
@@ -641,53 +682,51 @@ target-specific lowering.
 - Host fallback and device specialization can produce very different IR from
   the same source directive.
 
-## Source Map
+## Source references
 
-Primary source files:
-
-- `mlir/include/mlir/Dialect/OpenACC/OpenACCBase.td`
-- `mlir/include/mlir/Dialect/OpenACC/OpenACCOps.td`
-- `mlir/include/mlir/Dialect/OpenACC/OpenACCCGOps.td`
-- `mlir/include/mlir/Dialect/OpenACC/OpenACCOpsTypes.td`
-- `mlir/include/mlir/Dialect/OpenACC/OpenACCAttributes.td`
-- `mlir/include/mlir/Dialect/OpenACC/OpenACCCGAttributes.td`
-- `mlir/include/mlir/Dialect/OpenACC/OpenACCOpsInterfaces.td`
-- `mlir/include/mlir/Dialect/OpenACC/OpenACCTypeInterfaces.td`
-- `mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp`
-- `mlir/lib/Dialect/OpenACC/IR/OpenACCCG.cpp`
+- [`mlir/include/mlir/Dialect/OpenACC/OpenACCBase.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/OpenACC/OpenACCBase.td)
+- [`mlir/include/mlir/Dialect/OpenACC/OpenACCOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/OpenACC/OpenACCOps.td)
+- [`mlir/include/mlir/Dialect/OpenACC/OpenACCCGOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/OpenACC/OpenACCCGOps.td)
+- [`mlir/include/mlir/Dialect/OpenACC/OpenACCOpsTypes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/OpenACC/OpenACCOpsTypes.td)
+- [`mlir/include/mlir/Dialect/OpenACC/OpenACCAttributes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/OpenACC/OpenACCAttributes.td)
+- [`mlir/include/mlir/Dialect/OpenACC/OpenACCCGAttributes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/OpenACC/OpenACCCGAttributes.td)
+- [`mlir/include/mlir/Dialect/OpenACC/OpenACCOpsInterfaces.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/OpenACC/OpenACCOpsInterfaces.td)
+- [`mlir/include/mlir/Dialect/OpenACC/OpenACCTypeInterfaces.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/OpenACC/OpenACCTypeInterfaces.td)
+- [`mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp)
+- [`mlir/lib/Dialect/OpenACC/IR/OpenACCCG.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/IR/OpenACCCG.cpp)
 
 Transform source files:
 
-- `mlir/include/mlir/Dialect/OpenACC/Transforms/Passes.td`
-- `mlir/lib/Dialect/OpenACC/Transforms/ACCImplicitData.cpp`
-- `mlir/lib/Dialect/OpenACC/Transforms/ACCImplicitDeclare.cpp`
-- `mlir/lib/Dialect/OpenACC/Transforms/ACCImplicitRoutine.cpp`
-- `mlir/lib/Dialect/OpenACC/Transforms/ACCRecipeMaterialization.cpp`
-- `mlir/lib/Dialect/OpenACC/Transforms/ACCComputeLowering.cpp`
-- `mlir/lib/Dialect/OpenACC/Transforms/ACCLegalizeSerial.cpp`
-- `mlir/lib/Dialect/OpenACC/Transforms/ACCLoopTiling.cpp`
-- `mlir/lib/Dialect/OpenACC/Transforms/ACCIfClauseLowering.cpp`
-- `mlir/lib/Dialect/OpenACC/Transforms/ACCSpecializeForDevice.cpp`
-- `mlir/lib/Dialect/OpenACC/Transforms/ACCSpecializeForHost.cpp`
-- `mlir/lib/Dialect/OpenACC/Transforms/ACCRoutineLowering.cpp`
-- `mlir/lib/Dialect/OpenACC/Transforms/ACCRoutineToGPUFunc.cpp`
-- `mlir/lib/Dialect/OpenACC/Transforms/ACCBindRoutine.cpp`
-- `mlir/lib/Dialect/OpenACC/Transforms/ACCDeclareGPUModuleInsertion.cpp`
-- `mlir/lib/Dialect/OpenACC/Transforms/ACCEmitRemarksLoop.cpp`
-- `mlir/lib/Dialect/OpenACC/Transforms/OffloadLiveInValueCanonicalization.cpp`
-- `mlir/lib/Dialect/OpenACC/Transforms/OffloadTargetVerifier.cpp`
-- `mlir/lib/Dialect/OpenACC/Transforms/LegalizeDataValues.cpp`
+- [`mlir/include/mlir/Dialect/OpenACC/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/OpenACC/Transforms/Passes.td)
+- [`mlir/lib/Dialect/OpenACC/Transforms/ACCImplicitData.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/ACCImplicitData.cpp)
+- [`mlir/lib/Dialect/OpenACC/Transforms/ACCImplicitDeclare.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/ACCImplicitDeclare.cpp)
+- [`mlir/lib/Dialect/OpenACC/Transforms/ACCImplicitRoutine.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/ACCImplicitRoutine.cpp)
+- [`mlir/lib/Dialect/OpenACC/Transforms/ACCRecipeMaterialization.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/ACCRecipeMaterialization.cpp)
+- [`mlir/lib/Dialect/OpenACC/Transforms/ACCComputeLowering.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/ACCComputeLowering.cpp)
+- [`mlir/lib/Dialect/OpenACC/Transforms/ACCLegalizeSerial.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/ACCLegalizeSerial.cpp)
+- [`mlir/lib/Dialect/OpenACC/Transforms/ACCLoopTiling.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/ACCLoopTiling.cpp)
+- [`mlir/lib/Dialect/OpenACC/Transforms/ACCIfClauseLowering.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/ACCIfClauseLowering.cpp)
+- [`mlir/lib/Dialect/OpenACC/Transforms/ACCSpecializeForDevice.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/ACCSpecializeForDevice.cpp)
+- [`mlir/lib/Dialect/OpenACC/Transforms/ACCSpecializeForHost.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/ACCSpecializeForHost.cpp)
+- [`mlir/lib/Dialect/OpenACC/Transforms/ACCRoutineLowering.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/ACCRoutineLowering.cpp)
+- [`mlir/lib/Dialect/OpenACC/Transforms/ACCRoutineToGPUFunc.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/ACCRoutineToGPUFunc.cpp)
+- [`mlir/lib/Dialect/OpenACC/Transforms/ACCBindRoutine.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/ACCBindRoutine.cpp)
+- [`mlir/lib/Dialect/OpenACC/Transforms/ACCDeclareGPUModuleInsertion.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/ACCDeclareGPUModuleInsertion.cpp)
+- [`mlir/lib/Dialect/OpenACC/Transforms/ACCEmitRemarksLoop.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/ACCEmitRemarksLoop.cpp)
+- [`mlir/lib/Dialect/OpenACC/Transforms/OffloadLiveInValueCanonicalization.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/OffloadLiveInValueCanonicalization.cpp)
+- [`mlir/lib/Dialect/OpenACC/Transforms/OffloadTargetVerifier.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/OffloadTargetVerifier.cpp)
+- [`mlir/lib/Dialect/OpenACC/Transforms/LegalizeDataValues.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/OpenACC/Transforms/LegalizeDataValues.cpp)
 
 Conversion and translation source files:
 
-- `mlir/include/mlir/Conversion/OpenACCToSCF/ConvertOpenACCToSCF.h`
-- `mlir/lib/Conversion/OpenACCToSCF/OpenACCToSCF.cpp`
-- `mlir/include/mlir/Target/LLVMIR/Dialect/OpenACC/OpenACCToLLVMIRTranslation.h`
-- `mlir/lib/Target/LLVMIR/Dialect/OpenACC/OpenACCToLLVMIRTranslation.cpp`
+- [`mlir/include/mlir/Conversion/OpenACCToSCF/ConvertOpenACCToSCF.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Conversion/OpenACCToSCF/ConvertOpenACCToSCF.h)
+- [`mlir/lib/Conversion/OpenACCToSCF/OpenACCToSCF.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/OpenACCToSCF/OpenACCToSCF.cpp)
+- [`mlir/include/mlir/Target/LLVMIR/Dialect/OpenACC/OpenACCToLLVMIRTranslation.h`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Target/LLVMIR/Dialect/OpenACC/OpenACCToLLVMIRTranslation.h)
+- [`mlir/lib/Target/LLVMIR/Dialect/OpenACC/OpenACCToLLVMIRTranslation.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Target/LLVMIR/Dialect/OpenACC/OpenACCToLLVMIRTranslation.cpp)
 
 Tests:
 
-- `mlir/test/Dialect/OpenACC`
-- `mlir/test/Conversion/OpenACCToSCF`
-- `mlir/test/lib/Dialect/OpenACC`
-- `mlir/unittests/Dialect/OpenACC`
+- [`mlir/test/Dialect/OpenACC`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/OpenACC)
+- [`mlir/test/Conversion/OpenACCToSCF`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/OpenACCToSCF)
+- [`mlir/test/lib/Dialect/OpenACC`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/lib/Dialect/OpenACC)
+- [`mlir/unittests/Dialect/OpenACC`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/unittests/Dialect/OpenACC)

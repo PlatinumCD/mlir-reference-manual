@@ -1,92 +1,83 @@
 # Intel IMEX `region` Dialect
 
-## Beginner Summary
+Imagine two identical loops. One fills a buffer on the host;
+the other should run on a GPU. Both contain the same index
+arithmetic and the same store. What will tell a later pass
+which one to turn into a kernel?
 
-The Intel IMEX `region` dialect is a small annotation dialect. It wraps a group
-of operations and attaches an environment to that group. The most important
-environment in IMEX is a GPU environment, written as `#region.gpu_env<...>`.
+IMEX can carry this decision on an enclosing operation.
+`region.env_region` marks **where a piece of work belongs**.
+A rewrite may replace the arithmetic inside without having
+to copy a device label onto every new instruction.
 
-For a beginner, the useful mental model is:
+There are two uses of the word *region* here. A
+[region in MLIR](terminology/region.md) is a structural part
+of an operation that contains blocks. The IMEX `region`
+**dialect** defines a particular operation with such a body,
+an environment attribute and a way to return values.
+An `scf.if` also contains regions, but it has no obligation to
+understand an IMEX device label.
 
-```text
-ordinary MLIR operations
-  inside region.env_region
-  with an environment attribute
-  later passes interpret that environment
+## Follow a value through two environments
+
+[placement.mlir](../examples/ecosystem/placement.mlir) computes
+`x * scale + bias`. Use 5, 8 and 2. At which point does 40
+become visible outside the first set of braces?
+
+```mlir
+func.func @tag(%x: i32, %scale: i32, %bias: i32) -> i32 {
+  %product = region.env_region #region.gpu_env<device = "XeGPU"> -> i32 {
+    %p = arith.muli %x, %scale : i32
+    region.env_region_yield %p : i32
+  }
+  %result = region.env_region #region.gpu_env<device = "XeGPU"> -> i32 {
+    %y = arith.addi %product, %bias : i32
+    region.env_region_yield %y : i32
+  }
+  return %result : i32
+}
 ```
 
-The dialect does not define arithmetic, tensor operations, memory operations, or
-device kernels. Instead, it preserves meaning across lowering. For example, an
-NDArray value may say that its data lives on a GPU. As the program lowers into
-Linalg, MemRef, SCF, and GPU dialects, the original high-level NDArray operation
-may disappear. A `region.env_region` can keep the placement fact visible long
-enough for later passes to allocate memory differently, convert parallel loops
-to GPU launches, insert GPU copies, or erase the wrapper once it has served its
-purpose.
+1. The first body reads `%x` and `%scale` directly. Both
+   definitions dominate the wrapper. This operation does not
+   isolate its body from the surrounding scope.
+2. The multiply defines `%p` **inside**. It cannot be named
+   outside the braces. Yielding it makes 40 available through
+   the wrapper result `%product`. The yield does not return
+   from the function.
+3. The second body uses `%product` and `%bias`. It yields
+   42 to `%result`; `func.return` passes that to the caller.
 
-## Why This Dialect Exists
+The wrapper runs its body once. Nothing here describes block
+counts, transfers, a stream or a launch. With or without these
+annotations, the arithmetic still has one multiply and one add.
 
-MLIR already has attributes and SSA values, but neither is always convenient for
-marking a whole group of operations with information that must survive unrelated
-passes. Plain attributes can be dropped when operations are rewritten. Encoding
-annotations only through use-def chains can be persistent, but it can also make
-IR harder to build and harder to read.
+## Watch a boundary disappear
 
-The `region` dialect gives IMEX a simple middle ground: wrap the operations in a
-single-block region and attach an environment attribute plus optional SSA
-arguments. The operations inside the region execute exactly once. They are not
-isolated from above, so they can use values that dominate the region operation.
-Values needed after the region are returned with `region.env_region_yield`.
+```bash
+imex-opt examples/ecosystem/placement.mlir --canonicalize
+imex-opt examples/ecosystem/placement.mlir --drop-regions
+```
 
-This is especially useful for the compute-follows-data model. If a tensor is
-known to live on a GPU, computations over that tensor should usually happen in
-the same device environment. The `region` dialect lets IMEX carry that
-placement intent through intermediate rewrites until device-specific lowering
-can act on it.
+The first command keeps **one** wrapper. The two environments
+are equal, the operations are adjacent and their explicit
+argument lists are both empty. The add now uses the result of
+the multiply directly. The intermediate product no longer
+needs to cross a boundary, so only 42 has to leave the body.
 
-## When It Matters
+The second command starts again from the original file. It
+leaves **zero** wrappers and returns the add directly. The
+mathematical result is the same. The information available to
+a subsequent placement pass is quite different.
 
-You will see `region` when IMEX needs to preserve execution-environment
-information while other dialects are being lowered. It matters when:
+As a control, change only the first environment from
+`#region.gpu_env<device = "XeGPU">` to `"XeGPU"`. The file
+still parses, but canonicalization now leaves **two** wrappers.
+A string and a GPU attribute containing that string are distinct
+objects. This also explains why the `"protect_copy_op"` marker
+used by [NDArray](imex-ndarray.md) is not a device request.
 
-- NDArray operations over GPU-resident arrays are being wrapped by
-  `add-gpu-regions`;
-- Linalg, tensor, or memref operations still need to remember that they belong
-  to a GPU environment;
-- `scf.parallel` operations should become `gpu.launch` only inside GPU-marked
-  regions;
-- memref allocations or copies should be replaced by GPU-aware operations only
-  for work inside a GPU environment;
-- the placement annotation is no longer needed and the region can be erased.
-
-Use the dialect when a group of operations needs a durable environment marker.
-Do not use it as a general structured-control-flow dialect. For loops, branches,
-and execution regions without environment meaning, use the standard MLIR
-dialects such as SCF, CF, Func, or GPU directly.
-
-## Core Model
-
-`region.env_region` is the wrapper operation. It takes one required
-`environment` attribute and optional SSA arguments. It may produce any number of
-results. Its body is a single region, and that region is terminated by
-`region.env_region_yield`.
-
-The operation is intentionally not isolated from above. Code inside the body can
-use values from the surrounding lexical scope. The body has its own lexical
-scope, so values defined inside the region are not visible after the region
-unless they are yielded.
-
-The environment attribute is deliberately general. IMEX defines
-`#region.gpu_env<device = "...">`, but `region.env_region` can also carry other
-attributes, including string attributes used in tests. The dialect itself does
-not decide what an environment means. Later passes decide whether to interpret,
-preserve, or ignore a particular environment.
-
-Nested regions are allowed. A generic region may contain a GPU region, or GPU
-regions may appear next to each other. Interpretation of nesting is left to the
-passes that consume the regions.
-
-## Attribute Inventory
+## Recognizing GPU placement
 
 The dialect defines one concrete attribute:
 
@@ -105,14 +96,10 @@ recognize GPU regions by checking whether the `environment` attribute is a
 valid `region.env_region`, but GPU-specific passes will not treat it as a GPU
 placement marker unless the environment is a `#region.gpu_env`.
 
-## Operation Inventory
+## Operation reference
 
-The current `region` dialect defines two operations:
-
-```text
-region.env_region
-region.env_region_yield
-```
+::: {.op-index dialect="region"}
+:::
 
 `region.env_region` groups operations under an environment. It has:
 
@@ -124,7 +111,7 @@ region.env_region_yield
 
 Its assembly shape is:
 
-```mlir
+```text
 %result = region.env_region #region.gpu_env<device = "XeGPU">
     %arg0 : index -> tensor<16xf32> {
   ...
@@ -137,22 +124,7 @@ operands become the parent region operation's results. If the parent has no
 results, the yield may have no operands and the custom printer can omit it in
 simple cases.
 
-## Canonicalization
-
-`region.env_region` has canonicalization patterns. These run through MLIR's
-normal `canonicalize` infrastructure.
-
-The first pattern merges adjacent `region.env_region` operations when they have
-the same environment and the same operands. This turns several consecutive
-regions with identical placement into one larger region.
-
-The second pattern cleans up yield values. It removes unused yielded results and
-deduplicates repeated yielded values. This matters because regions are often
-introduced mechanically by passes. Without cleanup, they can accumulate extra
-results that make the IR harder to read and harder for later rewrites to
-process.
-
-## Bufferization Behavior
+## Bufferization behavior
 
 IMEX registers external bufferization interfaces for both region operations.
 This lets the region wrapper survive tensor-to-buffer lowering.
@@ -169,18 +141,7 @@ results and must bufferize in place. In beginner terms, bufferization keeps the
 environment wrapper but changes the values crossing its boundary from tensors
 to memrefs when needed.
 
-## Transformations And Conversions
-
-The main passes directly related to this dialect are:
-
-```text
-drop-regions
-convert-region-parallel-loops-to-gpu
-add-gpu-regions
-insert-gpu-allocs
-insert-gpu-copy
-convert-ndarray-to-linalg
-```
+## Transformations and conversions
 
 `drop-regions` removes `region.env_region` operations. It inlines the body into
 the parent block, erases the `region.env_region_yield`, and replaces the region
@@ -209,57 +170,61 @@ inside an environment region.
 lowering may need to preserve environment placement while replacing high-level
 array operations with Linalg, Tensor, MemRef, and bufferization constructs.
 
-## What The Dialect Implies
+## Does the order of passes matter?
 
-Seeing `region.env_region` means the compiler is carrying information that is
-not represented by the inner operations alone. The inner operations may look
-ordinary, but the enclosing environment changes how later passes should treat
-them.
+[placed-loop.mlir](../examples/ecosystem/placed-loop.mlir)
+contains the four-element fill. The mapping assigns the single
+loop dimension to the GPU's x block index. The GPU environment
+selects *which loop* is eligible; the mapping specifies *which
+index* should execute one iteration.
 
-Seeing `#region.gpu_env` specifically implies device placement. It does not, by
-itself, allocate GPU memory or launch a GPU kernel. It says that the enclosed
-work belongs to a GPU environment, so later passes are allowed to make
-GPU-specific decisions.
+```mlir
+func.func @fill(%dst: memref<4xi32>, %value: i32) {
+  %zero = arith.constant 0 : index
+  %one = arith.constant 1 : index
+  %four = arith.constant 4 : index
+  region.env_region #region.gpu_env<device = "XeGPU"> {
+    scf.parallel (%i) = (%zero) to (%four) step (%one) {
+      memref.store %value, %dst[%i] : memref<4xi32>
+    } {mapping = [#gpu.loop_dim_map<processor = block_x,
+         map = (d0) -> (d0), bound = (d0) -> (d0)>]}
+    region.env_region_yield
+  }
+  return
+}
+```
 
-A region also implies a lifetime boundary for local SSA values. Values produced
-inside the body do not escape unless they are yielded. This gives the wrapper a
-clear interface even though it can still read values from the surrounding scope.
+Compare these pipelines. In each case the wrapper itself will
+be gone by the time you read the output.
 
-## How To Use It In Practice
+```bash
+imex-opt examples/ecosystem/placed-loop.mlir \
+  --convert-region-parallel-loops-to-gpu --drop-regions --canonicalize
+imex-opt examples/ecosystem/placed-loop.mlir \
+  --drop-regions --convert-region-parallel-loops-to-gpu --canonicalize
+```
 
-When reading IMEX IR, first ask what the environment attribute is. A
-`#region.gpu_env` region is a GPU placement marker. A string or other attribute
-may simply be a generic annotation or a temporary protection marker used by a
-specific pass.
+| Order | What remains | How to read the index |
+|:--|:--|:--|
+| Convert, then drop | `gpu.launch` | Four blocks of one thread each. Block 2 writes slot 2. |
+| Drop, then convert | `scf.parallel` | Iteration 2 still writes slot 2, with no GPU launch specified. |
 
-Then inspect the yielded values. Results of the `region.env_region` are exactly
-the operands of `region.env_region_yield`. If a value from inside the region is
-used afterward, it must appear in the yield.
+The specialized conversion searches for GPU environments.
+Removing the wrapper first removes its selection criterion.
+A surviving loop can therefore be a consequence of **pass
+order**, even with a perfectly good mapping.
 
-For lowering questions, find the next consumer. If the goal is GPU launch
-creation, look for `convert-region-parallel-loops-to-gpu`. If the goal is GPU
-memory behavior, look for `insert-gpu-allocs` or `insert-gpu-copy`. If the
-environment marker has already done its job, look for `drop-regions`.
+What has the first pipeline *not* proved? It says nothing
+about whether the host's buffer is accessible on that device.
+Look for allocation and transfer decisions separately, then
+follow [GPU](gpu.md) or [GPUX](imex-gpux.md) lowering. Printing
+a launch is not a device execution test.
 
-## Common Mistakes
+## Sources and tests
 
-Do not assume that every `region.env_region` is a GPU region. GPU-specific logic
-checks for `#region.gpu_env`; a plain string environment is not enough.
-
-Do not assume the region launches work by itself. It only marks and scopes work.
-The launch conversion happens later and only for supported patterns such as
-mapped `scf.parallel` inside a GPU region.
-
-Do not forget that the region is single-block and terminator-based. Values that
-must escape need to be yielded, and yielded operands must match the parent
-operation's result types.
-
-## Source Pointers
-
-The core definitions are in
-`include/imex/Dialect/Region/IR/RegionOps.td` and
-`lib/Dialect/Region/IR/RegionOps.cpp`. Region helper predicates are in
-`include/imex/Dialect/Region/RegionUtils.h`. Bufferization support is in
-`lib/Dialect/Region/Transforms/BufferizableOpInterfaceImpl.cpp`. The main
-conversion implementations are in `lib/Conversion/DropRegions` and
-`lib/Conversion/RegionParallelLoopToGpu`.
+- [Dialect definitions](https://github.com/intel/mlir-extensions/blob/5ffe22e0705cea0024c6040395df276b25c3f60e/include/imex/Dialect/Region/IR/RegionOps.td)
+- [Checks that guard adjacent-region merging](https://github.com/intel/mlir-extensions/blob/5ffe22e0705cea0024c6040395df276b25c3f60e/lib/Dialect/Region/IR/RegionOps.cpp#L102)
+- [Yield cleanup and merge tests](https://github.com/intel/mlir-extensions/blob/5ffe22e0705cea0024c6040395df276b25c3f60e/test/Dialect/Region/Transforms/RegionCanonicalize.mlir)
+- [Bufferizing the boundary](https://github.com/intel/mlir-extensions/blob/5ffe22e0705cea0024c6040395df276b25c3f60e/lib/Dialect/Region/Transforms/BufferizableOpInterfaceImpl.cpp)
+- [Mapped loops with and without placement](https://github.com/intel/mlir-extensions/blob/5ffe22e0705cea0024c6040395df276b25c3f60e/test/Conversion/SCFToGPU/RegionParallelLoopToGpu.mlir)
+- [Replacing results while removing a wrapper](https://github.com/intel/mlir-extensions/blob/5ffe22e0705cea0024c6040395df276b25c3f60e/lib/Conversion/DropRegions/DropRegions.cpp)

@@ -1,32 +1,66 @@
 # IREE `rocm` Dialect
 
-The IREE `rocm` dialect is the AMD GPU target-support dialect used by IREE's ROCM backend. It is not a general-purpose tensor dialect, and it is not where most computation is written. Instead, it gives the ROCM target backend a place to store AMD-specific code generation metadata, embedded tuning modules, specialization patterns, and microkernel providers.
+A GPU target can change how the compiler implements an operation without
+changing the operation itself. Suppose you are comparing two builds of the
+same matrix multiplication. One carries a reference to a tuning file you
+never wrote. Why is it there? Does that mean the compiler used a special
+matrix kernel?
 
-For a beginner, the important idea is that `rocm` is a bridge between high-level IREE GPU codegen and the final AMD GPU executable. Earlier dialects describe what the program computes. The IREE GPU and codegen dialects describe tiling, workgroups, layouts, and lowering strategies. The `rocm` dialect adds target-specific facts such as "use this embedded tuning spec" or "this executable can use ROCM microkernels." Those facts are then consumed by IREE passes before the program is translated through LLVM GPU lowering, ROCDL, LLVM IR, and finally HSACO or a ROCM-compatible SPIR-V bundle.
+IREE's `rocm` dialect lets the AMD GPU backend attach **available choices**
+to the target. A tuning module contains rules for choosing configurations.
+A microkernel provider knows how to supply a particular implementation of
+a small computation. Seeing either on a target is different from seeing a
+rule match a particular dispatch. Check the target first, then the dispatch,
+then the generated code.
 
-This dialect matters because AMD GPU codegen is shaped by hardware details. The target architecture, such as `gfx942`, controls available MFMA instructions, subgroup size choices, memory limits, and the tuning specs that should be tried. The `rocm` dialect keeps those backend choices explicit in MLIR instead of hiding them completely inside command-line options or C++ side tables.
+## One multiplication, two targets
 
-## Operation Inventory
+Use [product.mlir](../examples/ecosystem/product.mlir), which multiplies
+two `f32` matrices of shapes `128x64` and `64x96`. From the manual root,
+stop the compiler just after it has configured the executable. This is
+a **cross-compilation** experiment; you do not need either GPU to inspect
+the output. You do need `rocm` in `iree-compile --iree-hal-list-target-backends`.
 
-The `rocm` dialect defines no operations in this checkout. There are no `rocm.*` operation names to list.
-
-Its public inventory is attribute-based:
-
-```text
-#rocm.builtin.tuning_module
-#rocm.ukernel_provider
-#rocm.tensor_ukernel_provider
-#rocm.ukernel_info
-#rocm.ukernel_iteration_size_constraint
+```bash
+for arch in gfx942 gfx90a; do
+  iree-compile examples/ecosystem/product.mlir \
+    --iree-hal-target-backends=rocm --iree-rocm-target="$arch" \
+    --compile-to=executable-configurations -o "$arch.mlir"
+  grep -oE '#rocm\.builtin\.tuning_module<[^>]+>|workgroup_size = \[[^]]+\]' \
+    "$arch.mlir" | sort -u
+done
 ```
 
-This is a useful dialect-design example. A dialect does not need operations to be important. It can exist mainly to define attributes, interfaces, parsing rules, and target-specific services used by other passes.
+For this example the `gfx942` file contains a reference to
+`iree_default_tuning_spec_gfx942.mlir`. The `gfx90a` file does not
+contain a `rocm.builtin.tuning_module`. Yet the matmul dispatch in
+**both** files uses a `[256, 1, 1]` workgroup and a subgroup size of
+64. That is four subgroups per workgroup. The absence of this tuning
+attribute does not mean the backend failed to pick a configuration.
+Nor does an identical workgroup size establish that two targets will
+execute the same instructions or take the same time.
 
-## Attribute Inventory
+The target, the chosen work distribution and the implementation each
+answer a different debugging question:
+
+| Evidence in a dump | What you can infer |
+|---|---|
+| `#hal.executable.target<"rocm", ...>` | Which backend must produce a device binary |
+| `#rocm.builtin.tuning_module<...>` | Which embedded rules are available by default |
+| `translation_info` on the function | Which lowering pipeline and workgroup settings were selected |
+| An actual call or embedded kernel body | Which implementation is used along that path |
+
+Use [IREE GPU](iree-iree_gpu.md) to understand the tile and subgroup
+decisions. Later, [ROCDL](rocdl.md) describes target operations such as
+intrinsics. Neither is a synonym for these backend attributes.
+
+## Attribute reference
+
+This dialect defines attributes but no operations. You will find these names after a `#`, often inside a HAL target dictionary.
 
 `#rocm.builtin.tuning_module<"...">` references an embedded MLIR tuning module. The filename mirrors files under IREE's ROCM builtin tuning directory, such as `iree_default_tuning_spec_gfx942.mlir`. The attribute implements IREE's stored-module interface, so a later pass can ask for the referenced module and get a parsed `module` operation. The dialect caches parsed builtin modules so repeated access does not repeatedly parse the same text.
 
-`#rocm.ukernel_provider` is the provider for bitcode-style ROCM microkernels. It implements IREE's ukernel provider interface and knows how to replace selected high-level ukernel descriptors with `iree_codegen.ukernel.generic` operations. In this checkout, the implementation handles argmax ukernels and a multi-MMA MFMA integer ukernel. These become calls into embedded AMDGPU bitcode with `vm.import.module = "rocm"`.
+`#rocm.ukernel_provider` is the provider for bitcode-style ROCM microkernels. It implements IREE's ukernel provider interface and knows how to replace selected high-level ukernel descriptors with `iree_codegen.ukernel.generic` operations. In this revision, the implementation handles argmax ukernels and a multi-MMA MFMA integer ukernel. These become calls into embedded AMDGPU bitcode with `vm.import.module = "rocm"`.
 
 `#rocm.tensor_ukernel_provider` is the provider for MLIR tensor-based ROCM microkernels. Instead of selecting an external bitcode symbol, it can look up a private MLIR function and use it as the implementation for a tensor ukernel. It also implements data-layout selection for ukernels by matching element types, iteration sizes, target architecture, and supported MMA intrinsics.
 
@@ -70,13 +104,13 @@ This design lets IREE ship target knowledge inside the compiler. The user does n
 
 ROCM supports two related microkernel paths.
 
-The first path is bitcode ukernels. A linalg or IREE codegen operation can carry an `iree_codegen.ukernel` descriptor whose implementation is bitcode. The `#rocm.ukernel_provider` can lower supported descriptors to `iree_codegen.ukernel.generic` operations. The concrete examples in this checkout include AMDGPU argmax variants for `f16`, `bf16`, and `f32` inputs with `i32` or `i64` indices, plus a multi-MMA MFMA `i8` to `i32` ukernel.
+The first path is bitcode ukernels. A linalg or IREE codegen operation can carry an `iree_codegen.ukernel` descriptor whose implementation is bitcode. The `#rocm.ukernel_provider` can lower supported descriptors to `iree_codegen.ukernel.generic` operations. The concrete examples in this revision include AMDGPU argmax variants for `f16`, `bf16`, and `f32` inputs with `i32` or `i64` indices, plus a multi-MMA MFMA `i8` to `i32` ukernel.
 
 The second path is tensor ukernels. These are MLIR functions embedded with the compiler. PDL patterns can annotate matching contractions with tensor ukernel descriptors, and the driver pass can then embed the required private `util.func` into the module. The tensor provider can select a data-tiled layout by scanning the built-in ukernel functions, reading their `#rocm.ukernel_info`, checking element types and shape constraints, and verifying that the target GPU supports the required MMA intrinsic.
 
 The implication is that `rocm` is not just a naming layer. It participates in choosing whether a high-level operation stays generic, gets a specialized lowering configuration, becomes a bitcode ukernel call, or gets replaced by an embedded tensor-level ukernel implementation.
 
-## Transformations And Passes
+## Transformations and Passes
 
 The dialect registers these ROCM-specific passes:
 
@@ -105,7 +139,7 @@ The backend adds IREE GPU target information to the configuration dictionary, ma
 
 During configuration, the backend can run builtin PDL patterns for runtime specialization and tensor ukernels. It then runs common IREE GPU codegen configuration, materializes tuning specs, materializes user configs, and selects the LLVM GPU lowering strategy. During translation, it runs the LLVM GPU codegen pipeline in ROCM mode.
 
-## Conversion And Serialization
+## Conversion and Serialization
 
 The `rocm` dialect itself does not define a standalone conversion pass such as `convert-rocm-to-llvm`. Instead, ROCM conversion happens through the IREE target backend pipeline.
 
@@ -115,12 +149,35 @@ For SPIR-V mode, the backend uses a `spirv64-amd-amdhsa` target, emits SPIR-V bi
 
 This means that by the time `rocm` attributes have done their job, most visible IR is no longer in the `rocm` dialect. The attributes have guided tuning, specialization, ukernel embedding, target feature selection, and executable serialization.
 
-## When To Use It
+## Why a microkernel did not match
 
-Use the `rocm` dialect when working inside IREE's AMD GPU backend. You will usually not author `rocm` IR by hand unless you are writing tests, adding tuning specs, or debugging target configuration. Instead, you will see its attributes appear on HAL executable targets and builtin ukernel functions.
+Here is a real selection problem you can solve without a profiler. In
+the linked `pingpong_dt_large_f16` implementation, the match information
+lists `gfx942`, types `[f16, f16, f32]` and three constraints on iteration
+sizes. The minima in index order are 512, 32832 and 512. Each size has
+to be divisible by 64.
 
-Inspect `rocm` attributes when an AMD GPU compilation behaves differently from expected. If a default tuning spec did not apply, check `iree_codegen.default_tuning_spec`. If a microkernel was not selected, check the `ukernels` configuration, the `iree_codegen.ukernel_provider`, and the target architecture. If a tensor ukernel did not materialize, check the PDL pattern match, the `rocm.builtin_name` marker before driver embedding, and the `#rocm.ukernel_info` constraints on the candidate ukernel function.
+* The product above uses `f32` inputs. Even if you chose the right GPU,
+  that alone rules out this implementation.
+* A candidate with the required types and iteration sizes
+  `[512, 32800, 512]` fails both the second minimum and divisibility.
+  Making that size 32833 satisfies the minimum but **still** fails
+  divisibility.
+* With `[512, 32832, 512]` the three size tests pass:
+  `32832 = 513 * 64`. The implementation is now a candidate on these
+  criteria. Layout compatibility, available instructions, enabled
+  providers and other candidates can still affect selection.
 
-Do not use `rocm` as a portable representation of GPU computation. Computation should remain in dialects such as `linalg`, `vector`, `gpu`, `iree_codegen`, `iree_gpu`, `amdgpu`, `rocdl`, and LLVM-related dialects. The `rocm` dialect's job is to carry AMD-target-specific decisions through IREE's compilation pipeline.
+Read the iteration order on the matched operation; do not assume the
+second number is the second dimension of the left input. In a conventional
+`(m, n, k)` matmul, that input is indexed by `(m, k)`. This distinction
+alone can explain why a seemingly suitable shape misses a rule.
+Enabling more kernels cannot make an incompatible operand type valid.
 
-The main implication is that ROCM compilation in IREE is not one monolithic lowering step. It is a sequence of target configuration, pattern annotation, tuning-spec materialization, ukernel selection, LLVM GPU lowering, device-library linking, and executable packaging. The `rocm` dialect is the small but important piece that lets those target-specific decisions stay visible and structured in MLIR.
+## Sources and tests
+
+- [Dialect definitions](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/plugins/target/ROCM/Dialect/ROCM/IR/ROCMDialect.td)
+- [Five backend attributes](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/plugins/target/ROCM/Dialect/ROCM/IR/ROCMAttrs.td)
+- [Target configuration and serialization](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/plugins/target/ROCM/ROCMTarget.cpp)
+- [The large half-precision kernel and its match constraints](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/plugins/target/ROCM/builtins/mlir_ukernel/iree_uk_amdgpu_dt_matmul_f16.mlir#L17)
+- [From a pattern match to an embedded implementation](https://github.com/iree-org/iree/blob/48232067cb37163aca47eb285d7e26e92e24de44/compiler/plugins/target/ROCM/Dialect/ROCM/Transforms/test/apply_builtin_ukernel_pdl_patterns_driver.mlir)

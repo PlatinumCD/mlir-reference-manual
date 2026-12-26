@@ -1,91 +1,101 @@
 # `index` Dialect
 
-## Beginner Summary
+Both inputs to a division are constants. The divisor is two. Yet
+`--canonicalize` leaves the division alone. Before filing a missed
+optimization, ask what width the operands will have when they finally
+execute.
 
-The `index` dialect contains operations for arithmetic on MLIR's builtin
-`index` type.
+The builtin `index` type is used for positions, dimensions and loop
+bounds. The `index` **dialect** supplies arithmetic that understands
+a particular complication of that type: the compiler may not yet
+know the eventual bit width. An expression can be constant at any
+one width without having one useful answer across widths.
 
-The builtin `index` type is used for loop bounds, induction variables, tensor
-dimensions, memref subscripts, offsets, sizes, and strides. It is similar to a
-machine pointer-sized integer, like `intptr_t`, but MLIR often manipulates it
-before the final target pointer width is known.
+## Predict two answers for the same input
 
-The `index` dialect exists for that exact problem. It lets the compiler express
-index arithmetic while preserving target-independent folding and analysis.
+Open [pairs.mlir](../examples/pairs.mlir). The large count is
+deliberate. It is two more than the number of distinct 32-bit
+patterns.
 
-Think of it as the dialect for scalar shape, loop, and subscript math when the
-values have MLIR's `index` type and the pipeline should not prematurely commit
-to `i32` or `i64`.
-
-## Why This Dialect Exists
-
-The `index` type is target-dependent. On one target it may lower to 32 bits; on
-another, it may lower to 64 bits.
-
-That creates a subtle compiler problem:
-
-```text
-index.constant 3000000000
+```mlir
+func.func @how_many_pairs() -> index {
+  %count = index.constant 4294967298
+  %two = index.constant 2
+  %pairs = index.divu %count, %two
+  return %pairs : index
+}
 ```
 
-This value has a different fixed-width interpretation depending on whether the
-eventual index width is 32 or 64 bits. A compiler still wants to fold,
-canonicalize, and reason about index expressions before that choice is final.
-
-The `index` dialect provides operations whose folding rules are aware of this.
-Constants are stored internally at the maximum supported index bitwidth, 64
-bits, but folders only fold when the result is valid for both 32-bit and 64-bit
-index interpretations.
-
-That makes the dialect safer than blindly lowering index math to ordinary
-fixed-width integer math too early.
-
-## When It Matters
-
-The `index` dialect matters whenever a pipeline is doing arithmetic on:
-
-- Loop bounds and induction variables.
-- Tensor or memref dimensions.
-- Linearized offsets.
-- Sizes, strides, and layout calculations.
-- Shape-related scalar math that has already become `index`.
-- Target-independent analysis of pointer-width-sized values.
-
-It commonly appears near structured control flow, tensor, memref, affine, and
-shape-related IR:
-
-```text
-tensor/memref/scf/affine/shape-like calculations
-  -> index arithmetic and canonicalization
-  -> convert-index-to-llvm or convert-index-to-spirv
-  -> target-width integer operations
+```bash
+mlir-opt examples/pairs.mlir --canonicalize
 ```
 
-It is especially important in libraries or compiler pipelines that must support
-both 32-bit and 64-bit targets.
+For this input the result still contains `index.divu`. Work through
+both interpretations of the dividend.
 
-## When To Use It
+| Chosen width | Value represented by `%count` | Unsigned quotient |
+|---|---|---|
+| 64 bits | 4,294,967,298 | 2,147,483,649 |
+| 32 bits | 2 | 1 |
 
-Use the `index` dialect when you are computing scalar values of builtin
-`index` type and want the operation semantics to remain target-independent.
+Why not compute the 64-bit answer and truncate it later? The value
+2,147,483,649 already fits in 32 **unsigned** bits. Truncating it
+keeps every bit. But lowering the input to 32 bits *before* the
+division gives 2 divided by 2, which is 1. Taking the low bits and
+dividing do not commute in this case.
 
-Use it for:
+Replace the first constant with 1026. Now both interpretations give
+513. The same canonicalization command replaces the division with
+`index.constant 513`. We changed the proof available to the folder,
+not the optimization level.
 
-- Adding, subtracting, and multiplying index values.
-- Signed or unsigned division and remainder on index values.
-- Ceil and floor division for bounds and tiling math.
-- Signed or unsigned min/max on index values.
-- Bitwise operations and shifts on index values.
-- Comparisons between index values.
-- Casts between `index` and fixed-width integer types.
-- Materializing `index` constants and querying the eventual index bitwidth.
+## Execute both choices
 
-Do not use it for vector or tensor elementwise arithmetic. The dialect is
-scalar-only. If you need elementwise tensor or vector arithmetic, use a dialect
-that models those container types and lower to scalar index operations only when
-appropriate.
+The runner can call the zero-argument function directly. Match its
+declared result width to the choice made during conversion.
 
-## Core Concepts
+```bash
+mlir-opt examples/pairs.mlir --convert-index-to-llvm='index-bitwidth=32' \
+  --convert-func-to-llvm='index-bitwidth=32' --reconcile-unrealized-casts |
+  mlir-runner -e how_many_pairs -entry-point-result=i32
+
+mlir-opt examples/pairs.mlir --convert-index-to-llvm='index-bitwidth=64' \
+  --convert-func-to-llvm='index-bitwidth=64' --reconcile-unrealized-casts |
+  mlir-runner -e how_many_pairs -entry-point-result=i64
+```
+
+The two outputs on the reference build are 1 and 2147483649.
+These commands change the representation of the index computation.
+They do not turn the host into a different processor. Notice that
+we give the *same* width to the operation conversion and the
+function conversion within each pipeline.
+[Type Conversion](terminology/type-conversion.md) shows the effect of
+choosing mismatched widths.
+
+## Decide which quantities may follow the target
+
+For a loop that walks a local memory view, it is useful for the loop
+counter and dimension queries to share the target's index type.
+For a file format whose header specifies an unsigned 64-bit record
+count, silently reducing the count to the target index width is a
+data-loss bug. Keep the fixed-width count in [`arith`](arith.md)
+until you can prove it fits, reject an oversized input, or process
+it in smaller windows.
+
+Signedness deserves a separate decision. Suppose a 32-bit input has
+all bits set. Widening with `index.casts` to a 64-bit index fills
+the upper bits with ones, preserving the signed interpretation -1.
+Widening with `index.castu` fills them with zeros, preserving the
+unsigned value 4,294,967,295. The type spelling `index` alone did
+not choose between them.
+
+A good review question for an address calculation is "what bounds
+the largest intermediate?" It is not enough that a row count and
+column count each fit in a word. Their product may not. Resolve
+that question before using a computed count to allocate a buffer
+or establish a loop bound.
+
+## Core concepts
 
 ### Builtin `index`, Dialect `index`
 
@@ -116,7 +126,7 @@ and unsigned min/max, and comparisons can be affected by high bits. Those folds
 are accepted only when the 32-bit and 64-bit interpretations agree for the
 specific operands.
 
-This is the most important reason the dialect exists.
+That is the distinction behind the two outcomes for `@how_many_pairs`.
 
 ### Signless Index Values
 
@@ -135,7 +145,7 @@ and unsigned forms:
 The `s` and `u` suffixes are part of the operation name because the type itself
 does not carry signedness.
 
-### Width Is Chosen At Conversion Time
+### Width is Chosen at Conversion Time
 
 The dialect does not decide whether `index` is 32 or 64 bits. That decision is
 made when lowering.
@@ -154,7 +164,7 @@ which convert between scalar `index` and scalar fixed-width integer types.
 There are no `vector<...xindex>` Index dialect ops and no tensor Index dialect
 ops.
 
-## Types And Attributes
+## Types and Attributes
 
 The dialect does not define a new type. It operates on MLIR's builtin `index`
 type.
@@ -183,9 +193,12 @@ The supported predicates are:
 
 ## Operations
 
+::: {.op-index dialect="index"}
+:::
+
 The dialect has 26 operations.
 
-### Constants And Size
+### Constants and Size
 
 | Operation | Purpose |
 | --- | --- |
@@ -208,7 +221,7 @@ The dialect has 26 operations.
 | `index.rems` | Signed remainder. |
 | `index.remu` | Unsigned remainder. |
 
-### Min, Max, Shifts, And Bitwise Operations
+### Min, Max, Shifts, and Bitwise Operations
 
 | Operation | Purpose |
 | --- | --- |
@@ -223,7 +236,7 @@ The dialect has 26 operations.
 | `index.or` | Bitwise or. |
 | `index.xor` | Bitwise xor. |
 
-### Comparisons And Casts
+### Comparisons and Casts
 
 | Operation | Purpose |
 | --- | --- |
@@ -362,7 +375,7 @@ fully lowering them. The implementation considers both 64-bit storage and the
 32-bit minimum index width where needed, so the inferred range remains useful
 before the final target width is known.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 The two main conversion passes are:
 
@@ -371,7 +384,7 @@ The two main conversion passes are:
 | `convert-index-to-llvm` | LLVM dialect | `index-bitwidth`, where `0` derives from data layout or machine word size. |
 | `convert-index-to-spirv` | SPIR-V dialect | `use-64bit-index`, false by default. |
 
-### Lowering To LLVM
+### Lowering to LLVM
 
 `convert-index-to-llvm` lowers index operations to LLVM dialect integer
 operations.
@@ -391,14 +404,14 @@ Most operations lower one-to-one:
 | `index.shrs` | `llvm.ashr` |
 | `index.shru` | `llvm.lshr` |
 
-The exotic divide operations `index.ceildivs`, `index.ceildivu`, and
+The rounded division operations `index.ceildivs`, `index.ceildivu`, and
 `index.floordivs` expand to multiple LLVM operations because LLVM does not have
 single instructions with those exact semantics.
 
 `index.casts`, `index.castu`, `index.constant`, and `index.sizeof` lower using
 the chosen index bitwidth.
 
-### Lowering To SPIR-V
+### Lowering to SPIR-V
 
 `convert-index-to-spirv` lowers index operations to SPIR-V integer operations.
 
@@ -409,9 +422,9 @@ sequences.
 The `use-64bit-index` option controls whether `index` becomes 32-bit or 64-bit
 SPIR-V integer operations.
 
-## Example IR
+## More examples
 
-### Shape And Offset Math
+### Shape and Offset Math
 
 ```mlir
 func.func @shape_math(%rows: index, %cols: index,
@@ -419,14 +432,18 @@ func.func @shape_math(%rows: index, %cols: index,
   %c4 = index.constant 4
   %row_offset = index.mul %i, %cols
   %linear = index.add %row_offset, %j
-  %rounded = index.ceildivu %linear, %c4
-  %total = index.mul %rows, %cols
-  %in_bounds = index.cmp ult(%linear, %total)
-  return %rounded, %in_bounds : index, i1
+  %group = index.divu %linear, %c4
+  %row_ok = index.cmp ult(%i, %rows)
+  %col_ok = index.cmp ult(%j, %cols)
+  %in_bounds = arith.andi %row_ok, %col_ok : i1
+  return %group, %in_bounds : index, i1
 }
 ```
 
-### Casts And Target Width
+The first result identifies the group of four containing the row-major
+offset. Use it only on the path where both coordinates passed the test.
+
+### Casts and Target Width
 
 ```mlir
 func.func @cast_example(%idx: index, %signed: i32,
@@ -447,32 +464,28 @@ func.func @index_bits() -> index {
 }
 ```
 
-## Mental Model
+## Check coordinates before linearizing
 
-Treat the Index dialect as arithmetic on "future pointer-width integers."
+In the shape example above, suppose there are three rows of four
+columns. The invalid coordinate `(0, 4)` and the valid coordinate
+`(1, 0)` both produce the linear offset 4. Comparing only that offset
+with the total of 12 cannot distinguish the two.
 
-While the IR is still target-independent:
+The example checks each coordinate separately. The index arithmetic
+still assumes the intended linear offset is representable. For a
+view with padding or a nonzero base offset, the simple row-major
+formula is also insufficient. Read the [memref layout](memref.md)
+before treating a logical position as an address.
 
-- The values have builtin type `index`.
-- Operations stay in the `index` dialect.
-- Folding and range inference avoid choices that would be wrong on a different
-  index width.
+## Common mistakes
 
-When the target becomes concrete:
-
-- `index` lowers to `i32`, `i64`, or the configured pointer-width integer type.
-- Index operations lower to LLVM or SPIR-V integer operations.
-- Constants are truncated or extended according to the chosen width.
-
-## Gotchas
-
-### `index` Is Not Always 64-Bit
+### `index` is Not Always 64-Bit
 
 Do not assume `index` means `i64`. The dialect stores constants with 64-bit
 internal precision so it can reason about the maximum supported width, but the
 lowered program may use 32-bit index values.
 
-### Signedness Is In The Operation
+### Signedness is in the Operation
 
 The type is signless. If signedness matters, choose the signed or unsigned
 operation explicitly.
@@ -480,7 +493,7 @@ operation explicitly.
 For example, `index.maxs` and `index.maxu` can produce different results for
 the same bit pattern.
 
-### Some Folds Are Intentionally Missing
+### Some Folds are Intentionally Missing
 
 If a constant expression does not fold, that may be deliberate. The folder may
 be preserving correctness across both 32-bit and 64-bit index targets.
@@ -491,29 +504,29 @@ A shift amount greater than or equal to the eventual index bitwidth is poison.
 Because that bitwidth may not be known yet, avoid generating questionable shift
 amounts in target-independent IR.
 
-### Casts Need A Signedness Choice
+### Casts Need a Signedness Choice
 
 `index.casts` and `index.castu` differ only when widening. Pick the one that
 matches the intended interpretation of the source value.
 
-### The Dialect Is Scalar
+### The Dialect is Scalar
 
 The Index dialect is not a replacement for tensor, vector, or arithmetic
 dialects. It is for scalar builtin `index` values.
 
-## Source Map
+## Source references
 
 Use these source files when you want to inspect or update the dialect:
 
 | Area | File |
 | --- | --- |
-| Dialect definition | `mlir/include/mlir/Dialect/Index/IR/IndexDialect.td` |
-| Operations | `mlir/include/mlir/Dialect/Index/IR/IndexOps.td` |
-| Comparison predicates | `mlir/include/mlir/Dialect/Index/IR/IndexEnums.td` |
-| Operation implementation and folding | `mlir/lib/Dialect/Index/IR/IndexOps.cpp` |
-| Integer range inference | `mlir/lib/Dialect/Index/IR/InferIntRangeInterfaceImpls.cpp` |
-| LLVM conversion | `mlir/lib/Conversion/IndexToLLVM/IndexToLLVM.cpp` |
-| SPIR-V conversion | `mlir/lib/Conversion/IndexToSPIRV/IndexToSPIRV.cpp` |
-| Dialect tests | `mlir/test/Dialect/Index/` |
-| LLVM conversion tests | `mlir/test/Conversion/IndexToLLVM/` |
-| SPIR-V conversion tests | `mlir/test/Conversion/IndexToSPIRV/` |
+| Dialect definition | [`mlir/include/mlir/Dialect/Index/IR/IndexDialect.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Index/IR/IndexDialect.td) |
+| Operations | [`mlir/include/mlir/Dialect/Index/IR/IndexOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Index/IR/IndexOps.td) |
+| Comparison predicates | [`mlir/include/mlir/Dialect/Index/IR/IndexEnums.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/Index/IR/IndexEnums.td) |
+| Operation implementation and folding | [`mlir/lib/Dialect/Index/IR/IndexOps.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Index/IR/IndexOps.cpp) |
+| Integer range inference | [`mlir/lib/Dialect/Index/IR/InferIntRangeInterfaceImpls.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/Index/IR/InferIntRangeInterfaceImpls.cpp) |
+| LLVM conversion | [`mlir/lib/Conversion/IndexToLLVM/IndexToLLVM.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/IndexToLLVM/IndexToLLVM.cpp) |
+| SPIR-V conversion | [`mlir/lib/Conversion/IndexToSPIRV/IndexToSPIRV.cpp`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/IndexToSPIRV/IndexToSPIRV.cpp) |
+| Dialect tests | [`mlir/test/Dialect/Index/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/Index) |
+| LLVM conversion tests | [`mlir/test/Conversion/IndexToLLVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/IndexToLLVM) |
+| SPIR-V conversion tests | [`mlir/test/Conversion/IndexToSPIRV/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/IndexToSPIRV) |

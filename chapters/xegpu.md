@@ -1,107 +1,103 @@
 # `xegpu` Dialect
 
-## Beginner Summary
+You need to copy an eight-row, sixteen-column rectangle out of a
+larger image. There are **three shapes** in the resulting code:
+the image is `24 x 32`, the rectangle is `8 x 16`, and each
+participating lane sees a vector of length 8. Which shape should
+the compiler use to find the start of the next row?
 
-The `xegpu` dialect models Intel Xe GPU operations inside MLIR. It is a
-target-specific GPU dialect used for high-performance kernels, especially GEMM
-and tile-based matrix code.
+The image shape, for a tightly packed image. Taking a rectangle
+out of the middle of a row doesn't make that row shorter. This
+difference between a tile and its backing storage is a central
+reason to have the Intel XeGPU dialect. Descriptors can describe
+a hardware access pattern without making the compiler forget the
+source layout. Other operations describe how a group distributes
+the work and how a matrix instruction consumes the pieces.
 
-Most beginners should not start with `xegpu`. You usually begin with portable
-IR such as `linalg`, `vector`, `memref`, `scf`, `arith`, and `gpu`. The
-`xegpu` dialect appears when the compiler chooses Intel Xe GPU concepts such as
-DPAS matrix instructions, tensor descriptors, block loads/stores, scattered
-loads/stores, subgroup distribution, lane distribution, and Xe memory behavior.
+## Copy a rectangle that doesn't start at zero
 
-The practical lowering shape is:
+The [tile.mlir](../examples/tile.mlir) example is at a stage where
+the result of the load is already a per-lane fragment. Think of
+one participating subgroup of 16 lanes, distinct source and
+destination buffers, and an untransposed copy. This conversion test
+does not provide a launch or enforce the subgroup size for you.
 
-```text
-linalg / vector / memref / gpu
-  -> convert-vector-to-xegpu or explicit XeGPU lowering
-xegpu
-  -> convert-xegpu-to-xevm
-xevm / spirv-like target forms
-  -> convert-xevm-to-llvm or GPU binary pipeline
+```mlir
+gpu.module @tiles {
+  gpu.func @copy(%src: memref<24x32xf32, 1>, %dst: memref<8x16xf32, 1>) kernel {
+    %s = memref.memory_space_cast %src :
+        memref<24x32xf32, 1> to memref<24x32xf32>
+    %d = memref.memory_space_cast %dst :
+        memref<8x16xf32, 1> to memref<8x16xf32>
+    %sd = xegpu.create_nd_tdesc %s :
+        memref<24x32xf32> -> !xegpu.tensor_desc<8x16xf32>
+    %dd = xegpu.create_nd_tdesc %d :
+        memref<8x16xf32> -> !xegpu.tensor_desc<8x16xf32>
+    %v = xegpu.load_nd %sd[8, 16] :
+        !xegpu.tensor_desc<8x16xf32> -> vector<8xf32>
+    xegpu.store_nd %v, %dd[0, 0] :
+        vector<8xf32>, !xegpu.tensor_desc<8x16xf32>
+    gpu.return
+  }
+}
 ```
 
-For a beginner, the main idea is that `xegpu` is the Intel GPU bridge between
-portable vector-like GPU computation and lower-level XeVM/SPIR-V/LLVM target
-code.
+The memory-space casts present the same storage to a different
+type interface. They don't copy data. The next two operations
+create access descriptors. They don't copy the rectangle either.
+The `load_nd` reads, and `store_nd` writes. Losing this distinction
+leads to a subtle bug in scheduling: moving the creation of a
+descriptor earlier doesn't mean the data has already been fetched.
 
-## Why This Dialect Exists
+Here is the source rectangle in ordinary array notation. The upper
+ends are exclusive:
 
-Intel Xe GPUs have hardware operations that are not naturally modeled by
-portable MLIR operations alone. The dialect documentation calls out two
-important examples: DPAS matrix instructions and 2-D block load/store.
+```text
+dst[0:8, 0:16] = src[8:16, 16:32]
+```
 
-The dialect exists so MLIR can:
+Let's fill the source with its linear index, `src[r, c] = 32*r + c`.
+Then we can predict the output without knowing the physical
+register for a single lane:
 
-- Represent Intel Xe GPU tensor descriptors.
-- Express block memory operations that operate on tiles of memory.
-- Express scattered load/store and prefetch operations.
-- Express DPAS and scaled DPAS matrix computations.
-- Carry layout information for workgroup, subgroup, instruction, and lane
-  distribution.
-- Lower vector operations to Intel GPU-specific operations before final target
-  lowering.
-- Support high-performance GEMM code generation with tile-level structure.
+| Destination | Source | Expected value |
+|---|---|---:|
+| `[0, 0]` | `[8, 16]` | 272 |
+| `[0, 15]` | `[8, 31]` | 287 |
+| `[1, 0]` | `[9, 16]` | 304 |
+| `[7, 15]` | `[15, 31]` | 511 |
 
-`xegpu` still uses MLIR `memref` and `vector` types around its operations. That
-makes it more structured than final target IR, but less portable than generic
-GPU/vector IR.
+The first destination row ends at 287, but the second starts at
+304. The missing 16 elements are the left half of the next
+source row. A single contiguous copy of 128 elements starting at
+272 would wrap around to the left edge instead. Testing only
+row zero would miss the error.
 
-## When It Matters
+### Where did the full tile go?
 
-`xegpu` matters when your compiler pipeline targets Intel Xe GPUs.
+The operation reads `8 * 16 = 128` values collectively.
+`vector<8xf32>` accounts for eight per lane; 16 lanes supply the
+total. This **count** does not specify a permutation. Two layouts
+can give each lane eight values and assign them to different
+coordinates. If a producer and consumer disagree about that
+assignment, an explicit layout conversion or a different
+distribution is needed. A bitcast alone cannot exchange data
+between lanes.
 
-You care about it when:
+If you encounter a full `vector<8x16xf32>` instead, check which
+stage you are reading. A logical tile before distribution and an
+instruction fragment after distribution are not interchangeable
+inputs to every pass.
 
-- You are generating Intel GPU GEMM kernels.
-- You need DPAS or scaled DPAS instructions.
-- You need 2-D or N-D block load/store/prefetch.
-- You need shared local memory descriptors.
-- You need explicit workgroup, subgroup, instruction, or lane distribution.
-- You are moving from `vector.contract` or `vector.transfer_*` into Intel GPU
-  hardware operations.
-- You are debugging `convert-vector-to-xegpu`, `xegpu-propagate-layout`, or
-  `convert-xegpu-to-xevm`.
-- You are using XeGPU Transform dialect operations to set layouts, insert
-  prefetches, or find load operations.
+## Core concepts
 
-It usually does not matter for target-independent frontend IR. At that level,
-prefer `linalg`, `vector`, `tensor`, `memref`, `scf`, and `gpu`.
-
-## When To Use It
-
-Use `xegpu` when the program is intentionally Intel Xe GPU-specific and needs
-operations that portable dialects do not model.
-
-Good uses:
-
-- Lowering vector contractions to DPAS operations.
-- Describing N-D tensor descriptors for block memory access.
-- Describing shared local memory through `!xegpu.mem_desc`.
-- Applying layout propagation and workgroup/subgroup/lane distribution passes.
-- Inserting block prefetches for Xe GPU memory access.
-- Writing tests for XeGPU-to-XeVM lowering.
-
-Avoid it when:
-
-- The program should remain portable across GPU vendors.
-- `vector.transfer_read`, `vector.transfer_write`, or `vector.contract` still
-  express the computation adequately.
-- You do not yet know the Intel GPU execution level you want to target:
-  workgroup, subgroup, or lane.
-- You are modeling host-side runtime APIs rather than device IR.
-
-## Core Concepts
-
-### XeGPU Is Tile-Oriented
+### XeGPU is Tile-Oriented
 
 The dialect is designed around tile-level code generation. A GEMM kernel is
 decomposed into blocks that map onto Xe GPU hardware instructions and register
 tiles.
 
-The most important operation family is DPAS:
+For matrix products, start with the DPAS family:
 
 ```text
 xegpu.dpas
@@ -152,7 +148,7 @@ Common levels:
 | Instruction | How much data one instruction covers. |
 | Lane | How each lane participates in the operation. |
 
-### XeGPU Lowers To XeVM
+### XeGPU Lowers to XeVM
 
 The target-specific path is not directly "XeGPU to LLVM" in one step. The
 important conversion is:
@@ -163,12 +159,12 @@ xegpu
   -> llvm or target binary pipeline
 ```
 
-`xevm` is another target dialect in this checkout and represents the lower
+`xevm` is another target dialect in this revision and represents the lower
 level Intel GPU target boundary.
 
 ## Types
 
-The current local LLVM checkout defines three XeGPU types.
+This revision defines three XeGPU types.
 
 | Type | Syntax | Meaning |
 | --- | --- | --- |
@@ -207,7 +203,7 @@ A mem descriptor describes data in shared local memory and can carry layout:
 
 ## Attributes
 
-The current local LLVM checkout defines eight XeGPU attributes.
+This revision defines eight XeGPU attributes.
 
 | Attribute | Meaning |
 | --- | --- |
@@ -230,9 +226,12 @@ fence_scope: workgroup, gpu
 
 ## Operations
 
-The current local LLVM checkout defines 20 `xegpu` operations.
+::: {.op-index dialect="xegpu"}
+:::
 
-### Tensor Descriptor And N-D Block Memory
+This revision defines 21 `xegpu` operations.
+
+### Tensor Descriptor and N-D Block Memory
 
 | Operation | What it does |
 | --- | --- |
@@ -255,7 +254,7 @@ and multidimensional blocks.
 
 Scatter/gather forms work with offset vectors or scalar offsets and masks.
 
-### Matrix And DPAS Operations
+### Matrix and DPAS Operations
 
 | Operation | What it does |
 | --- | --- |
@@ -265,7 +264,7 @@ Scatter/gather forms work with offset vectors or scalar offsets and masks.
 
 These operations are central to ML and GEMM kernels on Intel GPUs.
 
-### Named Barriers And Fences
+### Named Barriers and Fences
 
 | Operation | What it does |
 | --- | --- |
@@ -278,10 +277,11 @@ These operations are central to ML and GEMM kernels on Intel GPUs.
 These operations coordinate memory and execution around Xe GPU hardware
 features.
 
-### Layout And Shared-Memory Matrix Operations
+### Layout and Shared-Memory Matrix Operations
 
 | Operation | What it does |
 | --- | --- |
+| `xegpu.lane_shuffle` | Redistributes a subgroup's elements among lanes. The fragment type can stay the same even though different lanes now hold its elements. |
 | `xegpu.convert_layout` | Converts the layout of a vector value. |
 | `xegpu.create_mem_desc` | Creates a shared-local-memory descriptor. |
 | `xegpu.load_matrix` | Loads matrix data through a `!xegpu.mem_desc`. |
@@ -292,7 +292,7 @@ memory.
 
 ## Transformations
 
-XeGPU has several public transformation passes in this checkout.
+XeGPU has several public transformation passes in this revision.
 
 | Pass | Purpose |
 | --- | --- |
@@ -335,7 +335,7 @@ The XeGPU Transform dialect extension defines five operations.
 These are useful when a transform script controls XeGPU layout and prefetch
 decisions explicitly.
 
-## Conversions And Lowering Paths
+## Conversions and lowering
 
 ### `convert-vector-to-xegpu`
 
@@ -378,9 +378,9 @@ subgroup
 lane
 ```
 
-## Example IR
+## More examples
 
-### Tensor Descriptor And Block Load
+### Tensor Descriptor and Block Load
 
 ```mlir
 gpu.module @book {
@@ -396,8 +396,9 @@ gpu.module @book {
 }
 ```
 
-The tensor descriptor describes the block. The `xegpu.load_nd` operation turns
-that block into a vector value.
+This version shows a logical, undistributed block. Compare the full
+two-dimensional result with the per-lane vector in `tile.mlir`.
+The hints affect caching, not the rectangle's logical coordinates.
 
 ### Block Store
 
@@ -427,8 +428,9 @@ gpu.module @book {
 }
 ```
 
-This is the XeGPU matrix multiply-accumulate operation. It is already a
-hardware-specific choice.
+The inner extent 16 is the reduction. An 8-by-16 left input and a
+16-by-16 right input produce an 8-by-16 result. Notice the change
+from half inputs to single-precision results.
 
 ### Scaled DPAS
 
@@ -451,7 +453,7 @@ gpu.module @book {
 
 Scaled DPAS is used for MX-style low-precision computation.
 
-### Named Barrier And Fence
+### Named Barrier and Fence
 
 ```mlir
 gpu.module @book {
@@ -468,7 +470,7 @@ gpu.module @book {
 }
 ```
 
-### Shared Memory Descriptor And Matrix Load
+### Shared Memory Descriptor and Matrix Load
 
 ```mlir
 gpu.module @book {
@@ -482,7 +484,7 @@ gpu.module @book {
 
 `!xegpu.mem_desc` describes shared local memory rather than global memory.
 
-## How To Read XeGPU IR
+## How to Read XeGPU IR
 
 When reading `xegpu`, ask:
 
@@ -507,7 +509,36 @@ Examples:
 | `xegpu.convert_layout` | A value is being adapted between distribution layouts. |
 | `xegpu.nbarrier_wait` | The kernel is synchronizing with a named barrier. |
 
-## Gotchas
+## Verify the rectangle after lowering
+
+```bash
+mlir-opt examples/tile.mlir --convert-xegpu-to-xevm --canonicalize
+```
+
+Look first for `xevm.blockload2d` and `xevm.blockstore2d`, then
+trace their integer operands back to constants. You can ignore
+most of the descriptor assembly on a first reading.
+
+| Operation | Base width | Rows | Pitch | Origin `(x, y)` |
+|---|---:|---:|---:|---|
+| Load | 128 bytes | 24 | 128 bytes | `(16, 8)` |
+| Store | 64 bytes | 8 | 64 bytes | `(0, 0)` |
+
+The shape of the **instruction** is still eight rows by sixteen
+columns for both operations. Notice the reversed coordinate
+order: row then column has become x then y. The [XeVM
+chapter](xevm.md) explains why some operands count bytes while
+others count elements.
+
+Change the load origin to `[0, 0]` and repeat. The offsets change,
+but the source width and pitch should still be 128 bytes. A test
+with this origin alone could not catch a coordinate swap. An
+equally useful second change is to widen the base image while
+keeping the same rectangle. Only the stride between source rows
+should change for the corresponding coordinates; the tile shape
+and destination dimensions stay put.
+
+## Common mistakes
 
 - `xegpu` is Intel GPU-specific. It is not portable GPU IR.
 - Descriptor types are not data containers. They describe how memory is
@@ -523,7 +554,7 @@ Examples:
 - `xegpu.load` and `xegpu.load_nd` are different: one is scatter/gather-like,
   the other is block descriptor based.
 
-## What It Implies In A Compiler Pipeline
+## Pipeline decisions
 
 Introducing `xegpu` means the compiler has committed to an Intel Xe GPU path.
 
@@ -542,23 +573,21 @@ For beginners, the mental model is: `xegpu` is where portable vector/GPU code
 turns into Intel Xe GPU tile, memory, and matrix instructions while still
 remaining in MLIR.
 
-## Source Map
-
-Primary source files in the local LLVM checkout:
+## Source references
 
 | File | What to look for |
 | --- | --- |
-| `mlir/include/mlir/Dialect/XeGPU/IR/XeGPUDialect.td` | Dialect purpose and dependent dialects. |
-| `mlir/include/mlir/Dialect/XeGPU/IR/XeGPUOps.td` | XeGPU operation definitions and examples. |
-| `mlir/include/mlir/Dialect/XeGPU/IR/XeGPUTypes.td` | `TensorDescType`, `MemDescType`, and `NbarrierType`. |
-| `mlir/include/mlir/Dialect/XeGPU/IR/XeGPUAttrs.td` | Layout, memory, cache, fence, range, slice, and descriptor attributes. |
-| `mlir/include/mlir/Dialect/XeGPU/Transforms/Passes.td` | XeGPU transformation pass declarations. |
-| `mlir/include/mlir/Dialect/XeGPU/TransformOps/XeGPUTransformOps.td` | Transform dialect operations for XeGPU layout and prefetch control. |
-| `mlir/lib/Dialect/XeGPU/IR/` | Operation, type, attribute, parser, printer, verifier, and layout behavior. |
-| `mlir/lib/Dialect/XeGPU/Transforms/` | Layout propagation, blocking, distribution, linearization, and peephole passes. |
-| `mlir/lib/Conversion/VectorToXeGPU/` | Lowering from vector operations to XeGPU. |
-| `mlir/lib/Conversion/XeGPUToXeVM/` | Lowering from XeGPU to XeVM. |
-| `mlir/test/Dialect/XeGPU/` | Parser, verifier, transform, and pass tests. |
-| `mlir/test/Conversion/VectorToXeGPU/` | Vector-to-XeGPU conversion tests. |
-| `mlir/test/Conversion/XeGPUToXeVM/` | XeGPU-to-XeVM conversion tests. |
-| `mlir/test/Integration/Dialect/XeGPU/` | Integration tests for workgroup, subgroup, and lane XeGPU flows. |
+| [`mlir/include/mlir/Dialect/XeGPU/IR/XeGPUDialect.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/XeGPU/IR/XeGPUDialect.td) | Dialect purpose and dependent dialects. |
+| [`mlir/include/mlir/Dialect/XeGPU/IR/XeGPUOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/XeGPU/IR/XeGPUOps.td) | XeGPU operation definitions and examples. |
+| [`mlir/include/mlir/Dialect/XeGPU/IR/XeGPUTypes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/XeGPU/IR/XeGPUTypes.td) | `TensorDescType`, `MemDescType`, and `NbarrierType`. |
+| [`mlir/include/mlir/Dialect/XeGPU/IR/XeGPUAttrs.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/XeGPU/IR/XeGPUAttrs.td) | Layout, memory, cache, fence, range, slice, and descriptor attributes. |
+| [`mlir/include/mlir/Dialect/XeGPU/Transforms/Passes.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/XeGPU/Transforms/Passes.td) | XeGPU transformation pass declarations. |
+| [`mlir/include/mlir/Dialect/XeGPU/TransformOps/XeGPUTransformOps.td`](https://github.com/llvm/llvm-project/blob/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/include/mlir/Dialect/XeGPU/TransformOps/XeGPUTransformOps.td) | Transform dialect operations for XeGPU layout and prefetch control. |
+| [`mlir/lib/Dialect/XeGPU/IR/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/XeGPU/IR) | Operation, type, attribute, parser, printer, verifier, and layout behavior. |
+| [`mlir/lib/Dialect/XeGPU/Transforms/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Dialect/XeGPU/Transforms) | Layout propagation, blocking, distribution, linearization, and peephole passes. |
+| [`mlir/lib/Conversion/VectorToXeGPU/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/VectorToXeGPU) | Lowering from vector operations to XeGPU. |
+| [`mlir/lib/Conversion/XeGPUToXeVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/lib/Conversion/XeGPUToXeVM) | Lowering from XeGPU to XeVM. |
+| [`mlir/test/Dialect/XeGPU/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Dialect/XeGPU) | Parser, verifier, transform, and pass tests. |
+| [`mlir/test/Conversion/VectorToXeGPU/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/VectorToXeGPU) | Vector-to-XeGPU conversion tests. |
+| [`mlir/test/Conversion/XeGPUToXeVM/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Conversion/XeGPUToXeVM) | XeGPU-to-XeVM conversion tests. |
+| [`mlir/test/Integration/Dialect/XeGPU/`](https://github.com/llvm/llvm-project/tree/b45104688ad7a53d09c0ebecd2be14fca98fdaf4/mlir/test/Integration/Dialect/XeGPU) | Integration tests for workgroup, subgroup, and lane XeGPU flows. |
